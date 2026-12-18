@@ -1,0 +1,362 @@
+package taskstore
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// BDDolt implements TaskStore by shelling out to the classic bd CLI against Dolt.
+type BDDolt struct {
+	bin     string
+	dir     string
+	actor   string
+	timeout time.Duration
+}
+
+// NewBDDolt constructs a BDDolt adapter after locating the bd executable.
+func NewBDDolt(cfg Config) (*BDDolt, error) {
+	resolved := ResolveConfig(cfg)
+	bin, err := resolveBinary(resolved.Binary, "bd")
+	if err != nil {
+		return nil, err
+	}
+	return &BDDolt{
+		bin:     bin,
+		dir:     resolved.Path,
+		actor:   resolved.Actor,
+		timeout: resolved.Timeout,
+	}, nil
+}
+
+func (b *BDDolt) run(ctx context.Context, args ...string) ([]byte, error) {
+	fullArgs := make([]string, 0, len(args)+3)
+	fullArgs = append(fullArgs, args...)
+	if b.actor != "" {
+		fullArgs = append(fullArgs, "--actor", b.actor)
+	}
+	fullArgs = append(fullArgs, "--json")
+
+	stdout, stderr, exitCode, err := runSubprocess(ctx, b.dir, b.bin, fullArgs, nil, b.timeout)
+	if err == nil {
+		return stdout, nil
+	}
+	msg := strings.ToLower(strings.TrimSpace(string(stderr) + " " + string(stdout) + " " + err.Error()))
+	if exitCode == 13 || strings.Contains(msg, "already claimed") || strings.Contains(msg, "precondition") {
+		return nil, fmt.Errorf("%w: %s", ErrLostRace, msg)
+	}
+	if strings.Contains(msg, "not found") || strings.Contains(msg, "no issue") {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, msg)
+	}
+	if strings.Contains(msg, "cannot close") && strings.Contains(msg, "assignee") {
+		return nil, fmt.Errorf("%w: %s", ErrNotOwner, msg)
+	}
+	return nil, &AdapterError{Category: "bd_cli", Cause: fmt.Errorf("%w: %s", err, strings.TrimSpace(msg))}
+}
+
+// Capabilities reports supported optional operations for bd-dolt.
+func (b *BDDolt) Capabilities(ctx context.Context) (Capabilities, error) {
+	if _, _, _, err := runSubprocess(ctx, b.dir, b.bin, []string{"--version"}, nil, b.timeout); err != nil {
+		return Capabilities{}, &AdapterError{Category: "bd_cli", Cause: err}
+	}
+	return Capabilities{RenameTask: true}, nil
+}
+
+// List returns tasks matching query from bd list --json.
+func (b *BDDolt) List(ctx context.Context, query ListQuery) ([]Task, error) {
+	args := []string{"list", "--limit", "0"}
+	if query.IncludeClosed {
+		args = append(args, "--all")
+	}
+	out, err := b.run(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	tasks, err := parseSingleOrSliceIssues(out)
+	if err != nil {
+		return nil, fmt.Errorf("parse bd list: %w", err)
+	}
+	return filterTasks(tasks, query), nil
+}
+
+// Ready returns unblocked open tasks from bd ready --json.
+func (b *BDDolt) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
+	out, err := b.run(ctx, "ready")
+	if err != nil {
+		return nil, err
+	}
+	tasks, err := parseSingleOrSliceIssues(out)
+	if err != nil {
+		return nil, fmt.Errorf("parse bd ready: %w", err)
+	}
+	return filterTasks(tasks, query), nil
+}
+
+// Get retrieves a single task by ID via bd show --json.
+func (b *BDDolt) Get(ctx context.Context, id string) (Task, error) {
+	out, err := b.run(ctx, "show", id)
+	if err != nil {
+		return Task{}, err
+	}
+	tasks, err := parseSingleOrSliceIssues(out)
+	if err != nil {
+		return Task{}, fmt.Errorf("parse bd show: %w", err)
+	}
+	if len(tasks) == 0 {
+		return Task{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	return tasks[0], nil
+}
+
+// Create creates a new task via bd create --json.
+func (b *BDDolt) Create(ctx context.Context, input CreateInput) (Task, error) {
+	if strings.TrimSpace(input.Title) == "" {
+		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
+	}
+	args := []string{"create", input.Title}
+	if input.Description != "" {
+		args = append(args, "-d", input.Description)
+	}
+	if input.Type != "" {
+		args = append(args, "-t", input.Type)
+	}
+	if input.Priority != nil {
+		args = append(args, "-p", formatPriority(*input.Priority))
+	}
+	if input.Assignee != "" {
+		args = append(args, "-a", input.Assignee)
+	}
+	if len(input.Labels) > 0 {
+		args = append(args, "-l", strings.Join(input.Labels, ","))
+	}
+	if len(input.Metadata) > 0 {
+		metaJSON, err := json.Marshal(input.Metadata)
+		if err != nil {
+			return Task{}, err
+		}
+		args = append(args, "--metadata", string(metaJSON))
+	}
+	out, err := b.run(ctx, args...)
+	if err != nil {
+		return Task{}, err
+	}
+	tasks, err := parseSingleOrSliceIssues(out)
+	if err != nil {
+		return Task{}, fmt.Errorf("parse bd create: %w", err)
+	}
+	if len(tasks) == 0 {
+		return Task{}, errors.New("bd create returned no issue")
+	}
+	return tasks[0], nil
+}
+
+// Update modifies mutable task fields via bd update --json.
+func (b *BDDolt) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
+	args := []string{"update", id}
+	if input.Title != nil {
+		args = append(args, "--title", *input.Title)
+	}
+	if input.Description != nil {
+		args = append(args, "-d", *input.Description)
+	}
+	if input.Status != nil {
+		args = append(args, "-s", string(*input.Status))
+	}
+	if input.Priority != nil {
+		args = append(args, "-p", formatPriority(*input.Priority))
+	}
+	if input.Assignee != nil {
+		args = append(args, "-a", *input.Assignee)
+	}
+	if input.ClearDefer {
+		args = append(args, "--defer", "")
+	} else if input.DeferUntil != nil {
+		args = append(args, "--defer", input.DeferUntil.UTC().Format(time.RFC3339))
+	}
+	out, err := b.run(ctx, args...)
+	if err != nil {
+		return Task{}, err
+	}
+	tasks, err := parseSingleOrSliceIssues(out)
+	if err != nil {
+		return Task{}, fmt.Errorf("parse bd update: %w", err)
+	}
+	if len(tasks) == 0 {
+		return b.Get(ctx, id)
+	}
+	return tasks[0], nil
+}
+
+// Claim atomically claims a task via bd update --claim.
+func (b *BDDolt) Claim(ctx context.Context, id string) (Task, error) {
+	cur, err := b.Get(ctx, id)
+	if err != nil {
+		return Task{}, err
+	}
+	if cur.Status == StatusClosed || (cur.Assignee != "" && b.actor != "" && cur.Assignee != b.actor) {
+		return Task{}, fmt.Errorf("%w: task %s already assigned to %q (status %s)", ErrLostRace, id, cur.Assignee, cur.Status)
+	}
+	out, err := b.run(ctx, "update", id, "--claim")
+	if err != nil {
+		return Task{}, err
+	}
+	tasks, err := parseSingleOrSliceIssues(out)
+	if err != nil {
+		return Task{}, fmt.Errorf("parse bd claim: %w", err)
+	}
+	if len(tasks) == 0 {
+		return b.Get(ctx, id)
+	}
+	return tasks[0], nil
+}
+
+// Release releases a claimed task back to open if owned by the configured actor.
+func (b *BDDolt) Release(ctx context.Context, id string) error {
+	cur, err := b.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if b.actor != "" && cur.Assignee != "" && cur.Assignee != b.actor {
+		return fmt.Errorf("%w: task %s owned by %q", ErrNotOwner, id, cur.Assignee)
+	}
+	_, err = b.run(ctx, "update", id, "--status", "open", "--assignee", "", "--force")
+	return err
+}
+
+// Heartbeat verifies the task is still claimed by the configured actor.
+func (b *BDDolt) Heartbeat(ctx context.Context, id string) error {
+	cur, err := b.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if cur.Status != StatusInProgress {
+		return fmt.Errorf("%w: task %s is %s", ErrNotOwner, id, cur.Status)
+	}
+	if b.actor != "" && cur.Assignee != b.actor {
+		return fmt.Errorf("%w: task %s owned by %q", ErrNotOwner, id, cur.Assignee)
+	}
+	return nil
+}
+
+// Close closes a task via bd close --json.
+func (b *BDDolt) Close(ctx context.Context, id string, input CloseInput) error {
+	if input.IfAssignee != "" {
+		cur, err := b.Get(ctx, id)
+		if err != nil {
+			return err
+		}
+		if cur.Assignee != input.IfAssignee {
+			return fmt.Errorf("%w: assignee %q != %q", ErrLostRace, cur.Assignee, input.IfAssignee)
+		}
+	}
+	args := []string{"close", id}
+	if input.Reason != "" {
+		args = append(args, "--reason", input.Reason)
+	}
+	if input.Force {
+		args = append(args, "--force")
+	}
+	_, err := b.run(ctx, args...)
+	return err
+}
+
+// AddDependency records that id depends on dependsOnID.
+func (b *BDDolt) AddDependency(ctx context.Context, id, dependsOnID string) error {
+	_, err := b.run(ctx, "dep", "add", id, dependsOnID)
+	return err
+}
+
+// RemoveDependency removes a dependency edge between id and dependsOnID.
+func (b *BDDolt) RemoveDependency(ctx context.Context, id, dependsOnID string) error {
+	_, err := b.run(ctx, "dep", "remove", id, dependsOnID)
+	return err
+}
+
+// Dependencies lists dependencies for id.
+func (b *BDDolt) Dependencies(ctx context.Context, id string) ([]DependencyRef, error) {
+	out, err := b.run(ctx, "dep", "list", id)
+	if err != nil {
+		return nil, err
+	}
+	var raws []rawBeadsDep
+	if err := json.Unmarshal(bytesTrimSpace(out), &raws); err != nil {
+		return nil, fmt.Errorf("parse bd dep list: %w", err)
+	}
+	refs := make([]DependencyRef, 0, len(raws))
+	for _, d := range raws {
+		depID := d.DependsOnID
+		if depID == "" {
+			depID = d.ID
+		}
+		if depID == "" {
+			continue
+		}
+		typ := d.DepType
+		if typ == "" {
+			typ = d.Type
+		}
+		refs = append(refs, DependencyRef{ID: depID, Title: d.Title, Type: typ})
+	}
+	return refs, nil
+}
+
+// AddLabel attaches a label to a task.
+func (b *BDDolt) AddLabel(ctx context.Context, id, label string) error {
+	_, err := b.run(ctx, "label", "add", id, label)
+	return err
+}
+
+// RemoveLabel detaches a label from a task.
+func (b *BDDolt) RemoveLabel(ctx context.Context, id, label string) error {
+	_, err := b.run(ctx, "label", "remove", id, label)
+	return err
+}
+
+// AddComment appends a comment to a task.
+func (b *BDDolt) AddComment(ctx context.Context, id, body string) error {
+	_, err := b.run(ctx, "comments", "add", id, body)
+	return err
+}
+
+// Comments lists comments on a task.
+func (b *BDDolt) Comments(ctx context.Context, id string) ([]Comment, error) {
+	out, err := b.run(ctx, "comments", id)
+	if err != nil {
+		return nil, err
+	}
+	var raws []rawBeadsComment
+	if err := json.Unmarshal(bytesTrimSpace(out), &raws); err != nil {
+		return nil, fmt.Errorf("parse bd comments: %w", err)
+	}
+	outComments := make([]Comment, 0, len(raws))
+	for _, c := range raws {
+		outComments = append(outComments, c.toComment(id))
+	}
+	return outComments, nil
+}
+
+// GetMetadata reads a metadata key from bd show --json.
+func (b *BDDolt) GetMetadata(ctx context.Context, id, key string) (string, error) {
+	t, err := b.Get(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if t.Metadata == nil {
+		return "", nil
+	}
+	return t.Metadata[key], nil
+}
+
+// SetMetadata sets a metadata key=value via bd update --set-metadata.
+func (b *BDDolt) SetMetadata(ctx context.Context, id, key, value string) error {
+	_, err := b.run(ctx, "update", id, "--set-metadata", key+"="+value)
+	return err
+}
+
+// Events returns ErrJournalDisabled because bd CLI does not expose a sequence event stream.
+func (b *BDDolt) Events(ctx context.Context, since int64) ([]Event, error) {
+	return nil, ErrJournalDisabled
+}

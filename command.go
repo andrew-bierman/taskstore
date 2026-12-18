@@ -1,0 +1,396 @@
+package taskstore
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const commandProtocolVersion = 1
+
+// Command implements TaskStore over Lambe protocol v1 JSON-RPC on stdio.
+type Command struct {
+	argv    []string
+	dir     string
+	actor   string
+	timeout time.Duration
+}
+
+// NewCommand validates and resolves the configured command executable without invoking it.
+func NewCommand(cfg Config) (*Command, error) {
+	resolved := ResolveConfig(cfg)
+	if len(resolved.Command) == 0 || strings.TrimSpace(resolved.Command[0]) == "" {
+		return nil, fmt.Errorf("%w: command adapter requires non-empty command", ErrInvalidConfig)
+	}
+	for _, arg := range resolved.Command {
+		if strings.ContainsRune(arg, 0) {
+			return nil, fmt.Errorf("%w: command arguments must not contain NUL", ErrInvalidConfig)
+		}
+	}
+	exe := resolved.Command[0]
+	if strings.ContainsRune(exe, filepath.Separator) && !filepath.IsAbs(exe) {
+		abs, err := filepath.Abs(filepath.Join(resolved.Path, exe))
+		if err != nil {
+			return nil, fmt.Errorf("%w: resolve command %q: %v", ErrInvalidConfig, exe, err)
+		}
+		exe = abs
+	}
+	bin, err := exec.LookPath(exe)
+	if err != nil {
+		return nil, fmt.Errorf("%w: find command %q: %v", ErrInvalidConfig, exe, err)
+	}
+	argv := append([]string{bin}, resolved.Command[1:]...)
+	return &Command{
+		argv:    argv,
+		dir:     resolved.Path,
+		actor:   resolved.Actor,
+		timeout: resolved.Timeout,
+	}, nil
+}
+
+type rpcRequest[P any] struct {
+	Version int    `json:"version"`
+	Method  string `json:"method"`
+	Actor   string `json:"actor"`
+	Params  P      `json:"params"`
+}
+
+type rpcError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Floor   int64  `json:"floor"`
+	Head    int64  `json:"head"`
+}
+
+type rpcResponse struct {
+	Version int             `json:"version"`
+	Result  json.RawMessage `json:"result"`
+	Error   *rpcError       `json:"error"`
+}
+
+type rpcIssue struct {
+	ID          string            `json:"ID"`
+	Title       string            `json:"Title"`
+	Description string            `json:"Description"`
+	Status      string            `json:"Status"`
+	State       string            `json:"State"`
+	Priority    int               `json:"Priority"`
+	Assignee    string            `json:"Assignee"`
+	Labels      []string          `json:"Labels"`
+	Metadata    map[string]string `json:"Metadata"`
+	Revision    string            `json:"Revision"`
+	CreatedAt   string            `json:"CreatedAt"`
+	UpdatedAt   string            `json:"UpdatedAt"`
+	BlockedBy   []struct {
+		ID    string `json:"ID"`
+		Title string `json:"Title"`
+	} `json:"BlockedBy"`
+}
+
+func (r rpcIssue) toTask() Task {
+	t := Task{
+		ID:          r.ID,
+		Title:       r.Title,
+		Description: r.Description,
+		Status:      normalizeStatus(r.Status),
+		State:       r.State,
+		Priority:    r.Priority,
+		Assignee:    r.Assignee,
+		Labels:      normalizeLabels(r.Labels),
+		Metadata:    r.Metadata,
+		Revision:    r.Revision,
+		CreatedAt:   parseFlexibleTime(r.CreatedAt),
+		UpdatedAt:   parseFlexibleTime(r.UpdatedAt),
+	}
+	for _, b := range r.BlockedBy {
+		if b.ID != "" {
+			t.BlockedBy = append(t.BlockedBy, DependencyRef{ID: b.ID, Title: b.Title, Type: "blocks"})
+		}
+	}
+	return t
+}
+
+func rpcCall[R, P any](ctx context.Context, c *Command, method string, params P) (R, error) {
+	var out R
+	payload, err := json.Marshal(rpcRequest[P]{
+		Version: commandProtocolVersion,
+		Method:  method,
+		Actor:   c.actor,
+		Params:  params,
+	})
+	if err != nil {
+		return out, err
+	}
+	stdout, stderr, _, err := runSubprocess(ctx, c.dir, c.argv[0], c.argv[1:], append(payload, '\n'), c.timeout)
+	if err != nil {
+		return out, &AdapterError{
+			Category: "tracker_request",
+			Cause:    fmt.Errorf("command %s: %w (%s)", method, err, strings.TrimSpace(string(stderr))),
+		}
+	}
+	var resp rpcResponse
+	if err := json.Unmarshal(bytesTrimSpace(stdout), &resp); err != nil {
+		return out, &AdapterError{Category: "tracker_response", Cause: fmt.Errorf("decode %s response: %w", method, err)}
+	}
+	if resp.Version != commandProtocolVersion {
+		return out, &AdapterError{
+			Category: "tracker_response",
+			Cause:    fmt.Errorf("command %s: protocol version %d, expected %d", method, resp.Version, commandProtocolVersion),
+		}
+	}
+	if resp.Error != nil {
+		return out, mapProtocolError(resp.Error.Code, resp.Error.Message, resp.Error.Floor, resp.Error.Head)
+	}
+	if len(resp.Result) == 0 {
+		return out, nil
+	}
+	if err := json.Unmarshal(resp.Result, &out); err != nil {
+		return out, &AdapterError{Category: "tracker_response", Cause: fmt.Errorf("decode %s result: %w", method, err)}
+	}
+	return out, nil
+}
+
+type rpcQuery struct {
+	Statuses      []string          `json:"Statuses,omitempty"`
+	IDs           []string          `json:"IDs,omitempty"`
+	Metadata      map[string]string `json:"Metadata,omitempty"`
+	Labels        []string          `json:"Labels,omitempty"`
+	Unlimited     bool              `json:"Unlimited,omitempty"`
+	IncludeClosed bool              `json:"IncludeClosed,omitempty"`
+}
+
+func toRPCQuery(q ListQuery) rpcQuery {
+	statuses := make([]string, 0, len(q.Statuses))
+	for _, s := range q.Statuses {
+		statuses = append(statuses, string(s))
+	}
+	return rpcQuery{
+		Statuses:      statuses,
+		IDs:           q.IDs,
+		Metadata:      q.Metadata,
+		Labels:        q.Labels,
+		Unlimited:     q.Limit == 0,
+		IncludeClosed: q.IncludeClosed,
+	}
+}
+
+// Capabilities queries the command adapter's capabilities method.
+func (c *Command) Capabilities(ctx context.Context) (Capabilities, error) {
+	return rpcCall[Capabilities](ctx, c, "capabilities", struct{}{})
+}
+
+// List queries tasks via dispatchable.
+func (c *Command) List(ctx context.Context, query ListQuery) ([]Task, error) {
+	raws, err := rpcCall[[]rpcIssue](ctx, c, "dispatchable", map[string]any{"query": toRPCQuery(query)})
+	if err != nil {
+		return nil, err
+	}
+	tasks := make([]Task, 0, len(raws))
+	for _, r := range raws {
+		tasks = append(tasks, r.toTask())
+	}
+	return filterTasks(tasks, query), nil
+}
+
+// Ready queries ready tasks via dispatchable with StatusOpen.
+func (c *Command) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
+	if len(query.Statuses) == 0 {
+		query.Statuses = []Status{StatusOpen}
+	}
+	return c.List(ctx, query)
+}
+
+// Get fetches a single task by ID.
+func (c *Command) Get(ctx context.Context, id string) (Task, error) {
+	raws, err := rpcCall[[]rpcIssue](ctx, c, "dispatchable", map[string]any{
+		"query": rpcQuery{IDs: []string{id}, IncludeClosed: true, Unlimited: true},
+	})
+	if err != nil {
+		return Task{}, err
+	}
+	for _, r := range raws {
+		if r.ID == id {
+			return r.toTask(), nil
+		}
+	}
+	return Task{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+}
+
+// Create creates a task via create_task.
+func (c *Command) Create(ctx context.Context, input CreateInput) (Task, error) {
+	if strings.TrimSpace(input.Title) == "" {
+		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
+	}
+	raw, err := rpcCall[rpcIssue](ctx, c, "create_task", map[string]any{
+		"title":  input.Title,
+		"labels": input.Labels,
+	})
+	if err != nil {
+		return Task{}, err
+	}
+	task := raw.toTask()
+	for k, v := range input.Metadata {
+		if err := c.SetMetadata(ctx, task.ID, k, v); err != nil {
+			return task, err
+		}
+	}
+	return task, nil
+}
+
+// Update applies supported protocol v1 mutations (title via rename_task, defer via defer).
+func (c *Command) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
+	if input.Description != nil || input.Status != nil || input.Priority != nil || input.Assignee != nil {
+		return Task{}, fmt.Errorf("%w: command protocol v1 only supports title and defer updates", ErrUnsupported)
+	}
+	if input.Title != nil {
+		if _, err := rpcCall[map[string]any](ctx, c, "rename_task", map[string]any{
+			"id":          id,
+			"title":       *input.Title,
+			"if_status":   "open",
+			"if_assignee": "",
+		}); err != nil {
+			return Task{}, err
+		}
+	}
+	if input.DeferUntil != nil {
+		if _, err := rpcCall[map[string]any](ctx, c, "defer", map[string]any{
+			"id":     id,
+			"until":  input.DeferUntil.UTC().Format(time.RFC3339),
+			"reason": "deferred",
+		}); err != nil {
+			return Task{}, err
+		}
+	}
+	return c.Get(ctx, id)
+}
+
+// Claim atomically claims a task via claim.
+func (c *Command) Claim(ctx context.Context, id string) (Task, error) {
+	raw, err := rpcCall[rpcIssue](ctx, c, "claim", map[string]any{"id": id})
+	if err != nil {
+		return Task{}, err
+	}
+	return raw.toTask(), nil
+}
+
+// Release releases a claimed task via release.
+func (c *Command) Release(ctx context.Context, id string) error {
+	_, err := rpcCall[map[string]any](ctx, c, "release", map[string]any{"id": id})
+	return err
+}
+
+// Heartbeat renews a claim lease via heartbeat.
+func (c *Command) Heartbeat(ctx context.Context, id string) error {
+	_, err := rpcCall[map[string]any](ctx, c, "heartbeat", map[string]any{"id": id})
+	return err
+}
+
+// Close closes a task via close.
+func (c *Command) Close(ctx context.Context, id string, input CloseInput) error {
+	_, err := rpcCall[map[string]any](ctx, c, "close", map[string]any{
+		"id":          id,
+		"if_assignee": input.IfAssignee,
+		"reason":      input.Reason,
+	})
+	return err
+}
+
+// AddDependency returns ErrUnsupported in protocol v1.
+func (c *Command) AddDependency(ctx context.Context, id, dependsOnID string) error {
+	return fmt.Errorf("%w: add dependency", ErrUnsupported)
+}
+
+// RemoveDependency returns ErrUnsupported in protocol v1.
+func (c *Command) RemoveDependency(ctx context.Context, id, dependsOnID string) error {
+	return fmt.Errorf("%w: remove dependency", ErrUnsupported)
+}
+
+// Dependencies returns BlockedBy references from Get.
+func (c *Command) Dependencies(ctx context.Context, id string) ([]DependencyRef, error) {
+	t, err := c.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return t.BlockedBy, nil
+}
+
+// AddLabel adds a label via move_task.
+func (c *Command) AddLabel(ctx context.Context, id, label string) error {
+	_, err := rpcCall[map[string]any](ctx, c, "move_task", map[string]any{
+		"id":            id,
+		"label":         label,
+		"remove_labels": []string{},
+		"if_status":     "open",
+		"if_assignee":   "",
+	})
+	return err
+}
+
+// RemoveLabel removes a label via move_task.
+func (c *Command) RemoveLabel(ctx context.Context, id, label string) error {
+	_, err := rpcCall[map[string]any](ctx, c, "move_task", map[string]any{
+		"id":            id,
+		"label":         "",
+		"remove_labels": []string{label},
+		"if_status":     "open",
+		"if_assignee":   "",
+	})
+	return err
+}
+
+// AddComment appends a comment via comment.
+func (c *Command) AddComment(ctx context.Context, id, body string) error {
+	_, err := rpcCall[map[string]any](ctx, c, "comment", map[string]any{"id": id, "body": body})
+	return err
+}
+
+// Comments returns ErrUnsupported because protocol v1 does not define a comment-list method.
+func (c *Command) Comments(ctx context.Context, id string) ([]Comment, error) {
+	return nil, fmt.Errorf("%w: list comments", ErrUnsupported)
+}
+
+// GetMetadata reads metadata via get_metadata.
+func (c *Command) GetMetadata(ctx context.Context, id, key string) (string, error) {
+	return rpcCall[string](ctx, c, "get_metadata", map[string]any{"id": id, "key": key})
+}
+
+// SetMetadata writes metadata via put_metadata.
+func (c *Command) SetMetadata(ctx context.Context, id, key, value string) error {
+	_, err := rpcCall[map[string]any](ctx, c, "put_metadata", map[string]any{"id": id, "key": key, "value": value})
+	return err
+}
+
+// Events reads journal events since seq via events.
+func (c *Command) Events(ctx context.Context, since int64) ([]Event, error) {
+	type rpcEvent struct {
+		Seq     int64  `json:"Seq"`
+		At      string `json:"At"`
+		Op      string `json:"Op"`
+		IssueID string `json:"IssueID"`
+		Actor   string `json:"Actor"`
+	}
+	raws, err := rpcCall[[]rpcEvent](ctx, c, "events", map[string]any{"since": since})
+	if err != nil {
+		var trunc *TruncatedError
+		if errors.As(err, &trunc) {
+			return nil, err
+		}
+		return nil, err
+	}
+	events := make([]Event, 0, len(raws))
+	for _, r := range raws {
+		events = append(events, Event{
+			Seq:     r.Seq,
+			At:      parseFlexibleTime(r.At),
+			Op:      r.Op,
+			IssueID: r.IssueID,
+			Actor:   r.Actor,
+		})
+	}
+	return events, nil
+}
