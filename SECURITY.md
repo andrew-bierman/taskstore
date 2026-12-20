@@ -75,6 +75,10 @@ safely:
 - **Bounded responses & timeouts:** HTTP responses are capped at **16 MiB** and
   every request honors `Config.Timeout` (default `30s`) and the caller's
   `context.Context`.
-- **Auth header scoping:** `Authorization: Bearer` and `x-board-profile` are
-  omitted on unauthenticated `GET /` discovery calls, while Cloudflare Access
-  and static proxy headers are sent on all requests so edge access gates pass.
+- **Auth header scoping & redirect blocking:** `Authorization: Bearer` and
+  `x-board-profile` are omitted on unauthenticated `GET /` discovery calls (and
+  rejected in `BoardConfig.Headers`), while Cloudflare Access and static proxy
+  headers are sent on all requests so edge access gates pass. HTTP redirects
+  are disabled by default (`http.ErrUseLastResponse`) so credentials and proxy
+  headers cannot leak across redirect hops and redirected mutations cannot
+  succeed silently.

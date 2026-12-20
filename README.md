@@ -44,10 +44,11 @@ database files directly.
 
 Two core invariants keep adapters predictable:
 
-1. **The CLI owns its locks and storage.** Built-in adapters always shell out to
-   the tracker's own CLI rather than opening SQLite or Dolt files directly. Each
-   tracker retains full control over write locks, schema migrations, and crash
-   recovery.
+1. **Each backend owns its locks and storage.** Built-in CLI adapters always
+   shell out to the tracker's own CLI rather than opening SQLite or Dolt files
+   directly, while `board` communicates over `@vercel/board`'s HTTP API or an
+   injected `BoardBackend`. Each backend retains full control over write locks,
+   schema migrations, and crash recovery.
 2. **Runtime capability discovery.** Trackers differ in what they support
    (atomic claims, cross-host coordination, metadata, mutable labels, etc.).
    Call `Capabilities(ctx)` to inspect feature flags (`RenameTask`, `MoveTask`,
@@ -80,8 +81,10 @@ read-only via `BlockedBy` (`AddDependency`/`RemoveDependency` return
 go get github.com/andrew-bierman/taskstore
 ```
 
-The built-in adapter you select expects its CLI (`br`, `bd`, or `tk`) on `PATH`,
-or configured explicitly via `Config.Binary`.
+CLI adapters (`br-sqlite`, `bd-dolt`, `tk`) expect their binary (`br`, `bd`, or
+`tk`) on `PATH` or configured explicitly via `Config.Binary`. The `board`
+adapter talks to any `@vercel/board` HTTP endpoint or an injected
+`BoardBackend` with no CLI required.
 
 ### Worker Example
 
@@ -163,12 +166,12 @@ task_store:
   # binary: /usr/local/bin/br
   # command: [./custom-adapter, -file, .taskstore-custom.json]
   # board:
-  #   url: https://board.example.com/api/board # falls back to BOARD_URL
-  #   token: ${BOARD_TOKEN}                    # falls back to BOARD_TOKEN
+  #   url: https://board.example.com/api/board # omit to read BOARD_URL from env
   #   channel: tasks                           # default: tasks
-  #   lease: 5m
-  #   cf_access_client_id: ...                 # optional; falls back to CF_ACCESS_CLIENT_ID
-  #   cf_access_client_secret: ...             # optional; falls back to CF_ACCESS_CLIENT_SECRET
+  #   lease: 5m                                # 30s..1h (omit for server default)
+  #   # Omit token / cf_access_* here and supply BOARD_TOKEN, CF_ACCESS_CLIENT_ID,
+  #   # and CF_ACCESS_CLIENT_SECRET via environment variables (LoadConfig does not
+  #   # expand ${VAR} placeholders).
 ```
 
 ```json

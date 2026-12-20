@@ -27,7 +27,7 @@ const (
 	AdapterBoard AdapterKind = "board"
 )
 
-// DefaultTimeout is applied to CLI and adapter subprocess invocations when Config.Timeout <= 0.
+// DefaultTimeout is applied to CLI, command subprocess, and HTTP requests when Config.Timeout <= 0.
 const DefaultTimeout = 30 * time.Second
 
 // Config selects and configures a [TaskStore] backend.

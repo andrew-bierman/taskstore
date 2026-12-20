@@ -16,7 +16,7 @@
 //     (Vercel Board, Boardwalk / boardwalk-cf, board-beads, or local servers)
 //     over HTTP or via direct [BoardBackend] injection.
 //
-// # Pure-Go CLI and Stdio Model
+// # Pure-Go CLI, Stdio, and HTTP Model
 //
 // This package is pure Go with no CGo dependencies. Rather than opening
 // backend databases or ticket files directly, CLI and command adapters delegate
