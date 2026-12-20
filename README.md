@@ -1,39 +1,88 @@
 # taskstore
 
-A Go interface over local task trackers, so tools that read and update tasks
-are not locked to one tracker.
+A pluggable Go `TaskStore` library and adapter kit for local task trackers.
 
-`taskstore` defines a backend-neutral `TaskStore` interface (list, ready,
-create, update, claim, close, dependencies, labels, comments, metadata) and
-ships adapters for:
+`taskstore` gives worker pools, CLIs, and automation tools a single Go interface
+over multiple task backends—[beads_rust](https://github.com/Dicklesworthstone/beads_rust)
+(`br`), classic [Beads](https://github.com/steveyegge/beads) (`bd`) on Dolt,
+[ticket](https://github.com/wedow/ticket) (`tk`), and any custom executable
+speaking a small JSON protocol over stdio—so your application can switch
+trackers through configuration instead of rewriting CLI wrappers.
 
-- [beads_rust](https://github.com/Dicklesworthstone/beads_rust) (`br`)
-- classic beads (`bd`) on Dolt
-- [ticket](https://github.com/wedow/ticket) (`tk`)
-- any executable that speaks a small JSON protocol on stdin/stdout
-
-Adapters shell out to each tracker's CLI with timeouts. They never open a
-tracker's database directly, so the tracker keeps ownership of its own locks
-and writes. The library is pure Go and builds with `CGO_ENABLED=0`.
+It requires Go 1.23+, is pure Go (`CGO_ENABLED=0`), and never opens a tracker's
+database files directly.
 
 > **Status:** pre-1.0. Pin a version and expect breaking changes between minor
 > releases.
 
-## Install
+## Architecture
+
+```text
+  Your Go App / Worker
+          │
+          ▼
+   TaskStore interface        (Capabilities, List, Ready, Get, Create, Update,
+          │                    Claim, Release, Heartbeat, Close, Dependencies,
+          │                    Labels, Comments, Metadata)
+          ▼
+  ┌───────────────┬───────────────┬───────────────┬──────────────────────────┐
+  │   br-sqlite   │    bd-dolt    │      tk       │         command          │
+  │ (default)     │               │               │  (protocol v1 JSON-RPC)  │
+  └───────┬───────┴───────┬───────┴───────┬───────┴────────────┬─────────────┘
+          │               │               │                    │
+          ▼               ▼               ▼                    ▼
+     Subprocess transport (os/exec, no shell, per-call timeout, bounded stdio,
+                           Unix Setpgid + SIGKILL process-group cleanup)
+          │               │               │                    │
+          ▼               ▼               ▼                    ▼
+    br ... --json   bd ... --json      tk ...         custom executable (stdio)
+    (SQLite + lock) (Dolt server)   (Markdown+YAML)    (any language / store)
+```
+
+Two core invariants keep adapters predictable:
+
+1. **The CLI owns its locks and storage.** Built-in adapters always shell out to
+   the tracker's own CLI rather than opening SQLite or Dolt files directly. Each
+   tracker retains full control over write locks, schema migrations, and crash
+   recovery.
+2. **Runtime capability discovery.** Trackers differ in what they support
+   (atomic claims, cross-host coordination, metadata, mutable labels, etc.).
+   Call `Capabilities(ctx)` to inspect feature flags (`RenameTask`, `MoveTask`,
+   `DeleteTask`, `AtomicClaim`, `CrossHostClaim`, `Metadata`, `MutableLabels`,
+   `Dependencies`, `ListComments`) and handle `ErrUnsupported` when an optional
+   operation is unavailable.
+
+## Adapter Matrix
+
+| Adapter | Backend | Transport | `AtomicClaim` | `CrossHostClaim` | `RenameTask` | `Metadata` | `MutableLabels` | `Dependencies` | `ListComments` |
+| --- | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `br-sqlite` *(default)* | `beads_rust` (`br`), SQLite | `br ... --json` | Yes | No | Yes | No | Yes | Yes | Yes |
+| `bd-dolt` | classic Beads (`bd`), Dolt | `bd ... --json` | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| `tk` | `wedow/ticket` (`tk`), Markdown+YAML | `tk ...` | No | No | No | No | No | Yes | Yes |
+| `command` | Any executable (protocol v1) | JSON over stdin/stdout | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* |
+
+\* The `command` adapter reports capabilities dynamically at runtime via the
+`capabilities` RPC method (including `MoveTask` and `DeleteTask`).
+
+## Quickstart
+
+### Install
 
 ```sh
 go get github.com/andrew-bierman/taskstore
 ```
 
-The adapter you pick needs its tracker CLI on `PATH` (`br`, `bd`, or `tk`).
+The built-in adapter you select expects its CLI (`br`, `bd`, or `tk`) on `PATH`,
+or configured explicitly via `Config.Binary`.
 
-## Usage
+### Worker Example
 
 ```go
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 
@@ -42,8 +91,8 @@ import (
 
 func main() {
 	store, err := taskstore.Open(taskstore.Config{
-		Adapter: taskstore.AdapterBRSQLite, // the default when empty
-		Path:    ".",                       // repository that holds the tracker
+		Adapter: taskstore.AdapterBRSQLite, // default when empty
+		Path:    ".",                       // repository holding the tracker
 		Actor:   "worker-1",
 	})
 	if err != nil {
@@ -51,59 +100,147 @@ func main() {
 	}
 
 	ctx := context.Background()
-	task, err := store.Create(ctx, taskstore.CreateInput{Title: "Write docs"})
+
+	created, err := store.Create(ctx, taskstore.CreateInput{
+		Title:  "Ship release notes",
+		Labels: []string{"release"},
+	})
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	ready, err := store.Ready(ctx, taskstore.ListQuery{})
+	ready, err := store.Ready(ctx, taskstore.ListQuery{Labels: []string{"release"}})
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(task.ID, len(ready))
+	fmt.Printf("created %s (%d ready)\n", created.ID, len(ready))
+
+	claimed, err := store.Claim(ctx, created.ID)
+	if err != nil {
+		var lost *taskstore.LostRaceError
+		if errors.As(err, &lost) {
+			log.Fatalf("claim lost on %s to %q", lost.ID, lost.Owner)
+		}
+		log.Fatal(err)
+	}
+
+	if err := store.Heartbeat(ctx, claimed.ID); err != nil {
+		log.Fatal(err)
+	}
+
+	if err := store.Close(ctx, claimed.ID, taskstore.CloseInput{
+		Reason:     "published",
+		IfAssignee: "worker-1",
+	}); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
-You can also load the config from a YAML or JSON file with a `task_store`
-block:
+### Configuration File (`LoadConfig`)
+
+Load backend configuration from a YAML or JSON file containing a `task_store`
+block (an omitted `adapter` defaults to `br-sqlite`, and `timeout` defaults to
+`30s`):
 
 ```yaml
 task_store:
   adapter: br-sqlite # br-sqlite (default) | bd-dolt | tk | command
   path: /path/to/repo
   actor: worker-1
-  # command: [./my-adapter, --flag] # used when adapter is command
+  timeout: 30s
+  # binary: /usr/local/bin/br
+  # command: [./custom-adapter, -file, .taskstore-custom.json]
+```
+
+```json
+{
+  "task_store": {
+    "adapter": "bd-dolt",
+    "path": "/path/to/repo",
+    "actor": "worker-1"
+  }
+}
 ```
 
 ```go
 cfg, err := taskstore.LoadConfig("taskstore.yaml")
+if err != nil {
+	log.Fatal(err)
+}
 store, err := taskstore.Open(cfg)
 ```
 
-## Adapters
+### Error Handling
 
-| Adapter | Tracker | Transport |
-| --- | --- | --- |
-| `br-sqlite` (default) | beads_rust (`br`), SQLite | `br ... --json` |
-| `bd-dolt` | classic beads (`bd`), Dolt | `bd ... --json` |
-| `tk` | ticket (`tk`) | `tk ...` |
-| `command` | any executable | JSON request/response on stdio |
+Adapters normalize backend failures into standard sentinel and typed errors:
 
-Not every tracker supports every operation. Call `Capabilities` to check
-optional features at runtime.
+- `ErrNotFound` — task does not exist.
+- `ErrLostRace` / `*LostRaceError{ID, Owner}` — concurrent claim or guarded
+  mutation lost a race (`*LostRaceError` matches `ErrLostRace` via `errors.Is`).
+- `ErrNotOwner` — caller's `Actor` does not hold the active claim.
+- `ErrFrozen` — backing store is temporarily frozen (for example, during migration).
+- `ErrUnsupported` — operation is not supported by the active adapter.
+- `ErrInvalidConfig` — invalid config, missing binary, or NUL bytes in command.
+- `*AdapterError{Category, Cause}` — CLI exit, transport, or protocol decoding
+  failure.
 
-## Writing your own adapter
+## Migrating from Beads (`bd` / `br`)
 
-To support another tracker without changing this library, use the `command`
-adapter. Set `adapter: command` and point `command` at your executable. For
-each operation, taskstore runs the executable, writes one JSON request to its
-stdin (`version`, `method`, `actor`, `params`), and reads one JSON response
-from its stdout (`version`, `result` or `error`). Your program can be written
-in any language.
+If your Go tool currently shells out directly to `bd` or `br`, you can adopt
+`taskstore` incrementally without migrating your repository's storage.
 
-See [`command.go`](command.go) for the method names and payload shapes. The
-protocol will change along with the core interface before 1.0.
+### CLI to `TaskStore` Mapping
 
-## License
+| Direct `bd` / `br` CLI | `TaskStore` method |
+| --- | --- |
+| `bd list --json` / `br list --json` | `List(ctx, ListQuery{...})` |
+| `bd ready --json` / `br ready --json` | `Ready(ctx, ListQuery{...})` |
+| `bd show <id> --json` / `br show <id> --json` | `Get(ctx, id)` |
+| `bd create ... --json` / `br create ... --json` | `Create(ctx, CreateInput{...})` |
+| `bd update <id> ...` / `br update <id> ...` | `Update(ctx, id, UpdateInput{...})` |
+| `bd update <id> --claim` / `br update <id> --claim` | `Claim(ctx, id)` |
+| `bd update <id> --status open --assignee ""` | `Release(ctx, id)` |
+| Ownership / liveness check on `in_progress` claim | `Heartbeat(ctx, id)` |
+| `bd close <id> --reason ...` / `br close <id> --reason ...` | `Close(ctx, id, CloseInput{Reason, IfAssignee, Force})` |
+| `bd dep add\|remove\|list` / `br dep add\|remove\|list` | `AddDependency`, `RemoveDependency`, `Dependencies` |
+| `bd label add\|remove` / `br label add\|remove` | `AddLabel`, `RemoveLabel` |
+| `bd comments add` / `bd comments <id>` (`br comments list`) | `AddComment`, `Comments` |
+| `bd update <id> --set-metadata k=v` / `bd show` metadata | `SetMetadata`, `GetMetadata` (`bd-dolt`; returns `ErrUnsupported` on `br-sqlite`) |
 
-[MIT](LICENSE)
+### Step-by-Step Migration Path
+
+1. **Keep your existing `.beads/` repository as-is.** Point `taskstore.Open` at
+   it with `AdapterBDDolt` (if you run `bd` on Dolt) or `AdapterBRSQLite` (if
+   you run `br` on SQLite). Zero data migration is required.
+2. **Swap CLI wrappers for `TaskStore`.** Accept `taskstore.TaskStore` in your
+   worker and service packages instead of passing `exec.Command("bd", ...)`
+   helpers around.
+3. **Use typed errors and `Capabilities`.** Replace stderr string matching with
+   `errors.As(err, &lost)` (`*LostRaceError`), `errors.Is(err, ErrNotFound)`,
+   and `errors.Is(err, ErrNotOwner)`. Check `caps := store.Capabilities(ctx)` or
+   `errors.Is(err, ErrUnsupported)` around optional features such as `Metadata`
+   or `MutableLabels`.
+4. **Switch backends via config.** Once your code depends only on `TaskStore`,
+   changing `task_store.adapter` in YAML/JSON moves between `br-sqlite`,
+   `bd-dolt`, `tk`, or a `command` adapter with no Go code changes.
+
+See [`examples/beads-migration/main.go`](examples/beads-migration/main.go) for a
+complete runnable worker loop.
+
+## Custom Adapters
+
+To connect a tracker that is not built in (Linear, GitHub Issues, Jira, a custom
+service, etc.) without modifying this library, use `AdapterCommand`
+(`adapter: command`). `taskstore` executes your program once per call, writes a
+single JSON request to `stdin`, and reads a single JSON response from `stdout`.
+Your adapter can be written in any language.
+
+- Full wire specification: [`PROTOCOL.md`](PROTOCOL.md)
+- Copyable Go starter kit (stdlib only): [`examples/custom-adapter/`](examples/custom-adapter/)
+
+## Testing, Security, and License
+
+- Running unit, contract, and E2E tests and contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- Vulnerability reporting and subprocess trust model: [`SECURITY.md`](SECURITY.md)
+- License: [MIT](LICENSE)
