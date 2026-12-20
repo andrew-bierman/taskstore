@@ -150,6 +150,9 @@ Returned by `create_task`, `claim`, and as elements of `dispatchable`.
 | `ID` | `string` | Unique task identifier. |
 | `Title` | `string` | Task title. |
 | `Description` | `string` | Optional body text. |
+| `Design` | `string` | Optional design notes or architectural plan. |
+| `Notes` | `string` | Optional supplemental working notes. |
+| `AcceptanceCriteria` | `string` | Optional acceptance criteria or checklist. |
 | `Status` | `string` | Normalized by `taskstore`: `open`/`ready` → `open`, `in_progress`/`in-progress` → `in_progress`, `blocked` → `blocked`, `deferred` → `deferred`, `closed` → `closed`, `needs-human`/`needs_human` → `needs-human`. |
 | `State` | `string` | Optional raw tracker state preserved alongside normalized `Status`. |
 | `Priority` | `int` | Integer priority (lower numbers are typically higher priority). |
@@ -640,7 +643,7 @@ Returns an opaque non-empty store-level revision token that changes whenever any
 The `Command` adapter returns `ErrUnsupported` without spawning the subprocess for:
 
 - `AddDependency` and `RemoveDependency`
-- `Comments` (listing comments)
+- `Comments` (listing comments) and `List` with `ListQuery.IncludeComments: true`
 - `Update` calls that set `ClearDefer`, `Description`, `Status`, `Priority`, or `Assignee` (only `Title` and `DeferUntil` are supported in v1)
 
 ## Reference Implementation
