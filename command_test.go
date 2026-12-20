@@ -148,6 +148,26 @@ func runCommandHelper(args []string) int {
 			msg = args[2]
 		}
 		return writeHelperError(code, msg)
+	case "caps-overclaim":
+		return writeHelperResult(map[string]bool{
+			"rename_task":      true,
+			"move_task":        false,
+			"delete_task":      false,
+			"atomic_claim":     true,
+			"cross_host_claim": false,
+			"metadata":         false,
+			"mutable_labels":   true,
+			"dependencies":     true,
+			"list_comments":    true,
+		})
+	case "caps-legacy-v1":
+		return writeHelperResult(map[string]bool{
+			"rename_task":      true,
+			"move_task":        true,
+			"delete_task":      true,
+			"atomic_claim":     true,
+			"cross_host_claim": false,
+		})
 	case "state":
 		if len(args) < 2 {
 			fmt.Fprintln(os.Stderr, "missing state file")
@@ -780,6 +800,54 @@ func TestCommandProtocolV1Lifecycle(t *testing.T) {
 	if err != nil || len(closedList) != 1 || closedList[0].ID != created.ID {
 		t.Fatalf("List(StatusClosed) = %+v, %v", closedList, err)
 	}
+}
+
+func TestCommandCapabilitiesClampingAndLegacyDefaults(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("clamps_unsupported_v1_and_requires_move_task", func(t *testing.T) {
+		store := newTestCommandStore(t, "actor", "caps-overclaim")
+		caps, err := store.Capabilities(ctx)
+		if err != nil {
+			t.Fatalf("Capabilities: %v", err)
+		}
+		want := Capabilities{
+			RenameTask:     true,
+			MoveTask:       false,
+			DeleteTask:     false,
+			AtomicClaim:    true,
+			CrossHostClaim: false,
+			Metadata:       false,
+			MutableLabels:  false,
+			Dependencies:   false,
+			ListComments:   false,
+		}
+		if caps != want {
+			t.Fatalf("Capabilities = %+v, want %+v", caps, want)
+		}
+	})
+
+	t.Run("defaults_omitted_fields_for_legacy_v1", func(t *testing.T) {
+		store := newTestCommandStore(t, "actor", "caps-legacy-v1")
+		caps, err := store.Capabilities(ctx)
+		if err != nil {
+			t.Fatalf("Capabilities: %v", err)
+		}
+		want := Capabilities{
+			RenameTask:     true,
+			MoveTask:       true,
+			DeleteTask:     true,
+			AtomicClaim:    true,
+			CrossHostClaim: false,
+			Metadata:       true,
+			MutableLabels:  true,
+			Dependencies:   false,
+			ListComments:   false,
+		}
+		if caps != want {
+			t.Fatalf("Capabilities = %+v, want %+v", caps, want)
+		}
+	})
 }
 
 func TestCommandErrorMappingAndProtocolFailures(t *testing.T) {

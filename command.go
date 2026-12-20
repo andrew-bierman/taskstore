@@ -178,9 +178,44 @@ func toRPCQuery(q ListQuery) rpcQuery {
 	}
 }
 
-// Capabilities queries the command adapter's capabilities method.
+type rpcCapabilities struct {
+	RenameTask     bool  `json:"rename_task"`
+	MoveTask       bool  `json:"move_task"`
+	DeleteTask     bool  `json:"delete_task"`
+	AtomicClaim    bool  `json:"atomic_claim"`
+	CrossHostClaim bool  `json:"cross_host_claim"`
+	Metadata       *bool `json:"metadata"`
+	MutableLabels  *bool `json:"mutable_labels"`
+}
+
+// Capabilities queries the command adapter's capabilities method and clamps
+// the result to taskstore command protocol v1 bounds: Dependencies and
+// ListComments are always false (protocol v1 does not define those RPCs),
+// MutableLabels requires MoveTask (defaulting to MoveTask when omitted by a
+// legacy 5-key v1 adapter), and Metadata defaults to true when omitted.
 func (c *Command) Capabilities(ctx context.Context) (Capabilities, error) {
-	return rpcCall[Capabilities](ctx, c, "capabilities", struct{}{})
+	raw, err := rpcCall[rpcCapabilities](ctx, c, "capabilities", struct{}{})
+	if err != nil {
+		return Capabilities{}, err
+	}
+	caps := Capabilities{
+		RenameTask:     raw.RenameTask,
+		MoveTask:       raw.MoveTask,
+		DeleteTask:     raw.DeleteTask,
+		AtomicClaim:    raw.AtomicClaim,
+		CrossHostClaim: raw.CrossHostClaim,
+		Metadata:       true,
+		MutableLabels:  raw.MoveTask,
+		Dependencies:   false,
+		ListComments:   false,
+	}
+	if raw.Metadata != nil {
+		caps.Metadata = *raw.Metadata
+	}
+	if raw.MutableLabels != nil {
+		caps.MutableLabels = *raw.MutableLabels && caps.MoveTask
+	}
+	return caps, nil
 }
 
 // List queries tasks via dispatchable.
