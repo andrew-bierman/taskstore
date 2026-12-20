@@ -559,6 +559,21 @@ func runContractFakeTK(statePath string, args []string) int {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
+		// Mirror tickets into .tickets/<id>.md so TK.Revision inspects real ticket files.
+		ticketsDir := filepath.Join(filepath.Dir(statePath), ".tickets")
+		if err := os.MkdirAll(ticketsDir, 0o700); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		for _, id := range contractSortedIDs(st) {
+			t := st.Tasks[id]
+			content := fmt.Sprintf("---\nid: %s\nstatus: %s\nupdated: %s\n---\n# %s\n%s\nnotes: %d\ndeps: %d\n",
+				t.ID, t.Status, t.UpdatedAt, t.Title, t.Description, len(t.Comments), len(t.Deps))
+			if err := os.WriteFile(filepath.Join(ticketsDir, t.ID+".md"), []byte(content), 0o600); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+		}
 		return 0
 	}
 
@@ -1328,6 +1343,64 @@ func runTaskStoreContract(t *testing.T, newStore func(t *testing.T, actor string
 			t.Fatalf("AtomicClaim adapter produced %d winners for task %s, want exactly 1", wins, contested.ID)
 		}
 	})
+
+	// 9. Store-level Revisioner contract.
+	t.Run("revision", func(t *testing.T) {
+		revStore, implements := storeA.(Revisioner)
+		if caps.Revision {
+			if !implements {
+				t.Fatalf("adapter reported Capabilities.Revision=true but %T does not implement Revisioner", storeA)
+			}
+			rev1, err := revStore.Revision(ctx)
+			if err != nil {
+				t.Fatalf("Revision initial: %v", err)
+			}
+			if strings.TrimSpace(rev1) == "" {
+				t.Fatal("Revision returned empty token")
+			}
+
+			// Read-only List must not spuriously advance Revision.
+			if _, err := storeA.List(ctx, ListQuery{IncludeClosed: true}); err != nil {
+				t.Fatalf("List during revision check: %v", err)
+			}
+			revAfterList, err := revStore.Revision(ctx)
+			if err != nil {
+				t.Fatalf("Revision after List: %v", err)
+			}
+			if revAfterList != rev1 {
+				t.Fatalf("Revision changed across read-only List: before=%q after=%q", rev1, revAfterList)
+			}
+
+			// Creating a task must change Revision.
+			created, err := storeA.Create(ctx, CreateInput{Title: "Revision probe task"})
+			if err != nil {
+				t.Fatalf("Create for revision: %v", err)
+			}
+			revAfterCreate, err := revStore.Revision(ctx)
+			if err != nil {
+				t.Fatalf("Revision after Create: %v", err)
+			}
+			if revAfterCreate == rev1 {
+				t.Fatalf("Revision did not change after Create: %q", revAfterCreate)
+			}
+
+			// Closing a task must change Revision again.
+			if err := storeA.Close(ctx, created.ID, CloseInput{Reason: "done"}); err != nil {
+				t.Fatalf("Close for revision: %v", err)
+			}
+			revAfterClose, err := revStore.Revision(ctx)
+			if err != nil {
+				t.Fatalf("Revision after Close: %v", err)
+			}
+			if revAfterClose == revAfterCreate {
+				t.Fatalf("Revision did not change after Close: %q", revAfterClose)
+			}
+		} else if implements {
+			if _, err := revStore.Revision(ctx); !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("Revision with Capabilities.Revision=false = %v, want ErrUnsupported", err)
+			}
+		}
+	})
 }
 
 func containsTaskID(tasks []Task, id string) bool {
@@ -1336,6 +1409,7 @@ func containsTaskID(tasks []Task, id string) bool {
 
 func TestContractAdapters(t *testing.T) {
 	t.Run("br-sqlite", func(t *testing.T) {
+		clearTrackerEnv(t)
 		dir := t.TempDir()
 		statePath := filepath.Join(dir, "br-state.json")
 		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
@@ -1359,6 +1433,7 @@ func TestContractAdapters(t *testing.T) {
 	})
 
 	t.Run("bd-dolt", func(t *testing.T) {
+		clearTrackerEnv(t)
 		dir := t.TempDir()
 		statePath := filepath.Join(dir, "bd-state.json")
 		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
@@ -1382,6 +1457,7 @@ func TestContractAdapters(t *testing.T) {
 	})
 
 	t.Run("tk", func(t *testing.T) {
+		clearTrackerEnv(t)
 		dir := t.TempDir()
 		statePath := filepath.Join(dir, "tk-state.json")
 		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")

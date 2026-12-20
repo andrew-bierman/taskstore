@@ -39,6 +39,7 @@ func requireBinary(t *testing.T, name string) string {
 }
 
 func TestE2EBRSQLiteRoundTripAndConcurrency(t *testing.T) {
+	clearTrackerEnv(t)
 	brBin := requireBinary(t, "br")
 	dir := t.TempDir()
 	runSetupCmd(t, dir, brBin, "init")
@@ -63,9 +64,24 @@ func TestE2EBRSQLiteRoundTripAndConcurrency(t *testing.T) {
 		MutableLabels: true,
 		Dependencies:  true,
 		ListComments:  true,
+		Revision:      true,
 	}
 	if caps != wantCaps {
 		t.Fatalf("unexpected br-sqlite capabilities: got %+v, want %+v", caps, wantCaps)
+	}
+
+	revStore := store.(Revisioner)
+	// First List after `br init` may perform br's one-time initial auto-import;
+	// subsequent read-only Lists must leave Revision unchanged.
+	if _, err := store.List(ctx, ListQuery{IncludeClosed: true}); err != nil {
+		t.Fatalf("initial List: %v", err)
+	}
+	rev0 := mustRevision(t, ctx, revStore)
+	if _, err := store.List(ctx, ListQuery{IncludeClosed: true}); err != nil {
+		t.Fatalf("second List: %v", err)
+	}
+	if got := mustRevision(t, ctx, revStore); got != rev0 {
+		t.Fatalf("br-sqlite Revision changed across read-only List: before=%q after=%q", rev0, got)
 	}
 
 	p1 := 1
@@ -73,14 +89,17 @@ func TestE2EBRSQLiteRoundTripAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create blocker: %v", err)
 	}
+	rev1 := mustRevisionChanged(t, ctx, revStore, rev0, "Create blocker")
 	mainTask, err := store.Create(ctx, CreateInput{Title: "Main task", Priority: &p1, Labels: []string{"e2e"}})
 	if err != nil {
 		t.Fatalf("Create main: %v", err)
 	}
+	rev2 := mustRevisionChanged(t, ctx, revStore, rev1, "Create main")
 
 	if err := store.AddDependency(ctx, mainTask.ID, blocker.ID); err != nil {
 		t.Fatalf("AddDependency: %v", err)
 	}
+	rev3 := mustRevisionChanged(t, ctx, revStore, rev2, "AddDependency")
 	deps, err := store.Dependencies(ctx, mainTask.ID)
 	if err != nil {
 		t.Fatalf("Dependencies: %v", err)
@@ -92,6 +111,9 @@ func TestE2EBRSQLiteRoundTripAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List with dependency: %v", err)
 	}
+	if got := mustRevision(t, ctx, revStore); got != rev3 {
+		t.Fatalf("br-sqlite Revision changed across List with dep: before=%q after=%q", rev3, got)
+	}
 	mainIdx := slices.IndexFunc(listed, func(task Task) bool { return task.ID == mainTask.ID })
 	if mainIdx == -1 {
 		t.Fatalf("List missing main task %s", mainTask.ID)
@@ -101,6 +123,7 @@ func TestE2EBRSQLiteRoundTripAndConcurrency(t *testing.T) {
 	if err := store.RemoveDependency(ctx, mainTask.ID, blocker.ID); err != nil {
 		t.Fatalf("RemoveDependency: %v", err)
 	}
+	_ = mustRevisionChanged(t, ctx, revStore, rev3, "RemoveDependency")
 	listedAfterRemove, err := store.List(ctx, ListQuery{IncludeClosed: true})
 	if err != nil {
 		t.Fatalf("List after RemoveDependency: %v", err)
@@ -206,6 +229,7 @@ func assertDepRefsEqual(t *testing.T, got, want []DependencyRef) {
 }
 
 func TestE2EBRSQLiteListDependencies(t *testing.T) {
+	clearTrackerEnv(t)
 	brBin := requireBinary(t, "br")
 	ctx := context.Background()
 
@@ -534,6 +558,7 @@ func TestE2EBRSQLiteListDependencies(t *testing.T) {
 }
 
 func TestE2EBDDoltRoundTrip(t *testing.T) {
+	clearTrackerEnv(t)
 	bdBin := requireBinary(t, "bd")
 	dir := t.TempDir()
 	runSetupCmd(t, dir, bdBin, "init", "--non-interactive", "--prefix", "e2e")
@@ -561,18 +586,30 @@ func TestE2EBDDoltRoundTrip(t *testing.T) {
 		MutableLabels:  true,
 		Dependencies:   true,
 		ListComments:   true,
+		Revision:       true,
 	}
 	if caps != wantCaps {
 		t.Fatalf("unexpected bd-dolt capabilities: got %+v, want %+v", caps, wantCaps)
 	}
+	revStore := store.(Revisioner)
+	rev := mustRevision(t, ctx, revStore)
+	if _, err := store.List(ctx, ListQuery{IncludeClosed: true}); err != nil {
+		t.Fatalf("initial List: %v", err)
+	}
+	if afterList := mustRevision(t, ctx, revStore); afterList != rev {
+		t.Fatalf("bd-dolt Revision changed across read-only List: before=%q after=%q", rev, afterList)
+	}
+
 	p1 := 1
 	task, err := store.Create(ctx, CreateInput{Title: "Dolt task", Priority: &p1, Labels: []string{"dolt"}})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "Create")
 	if err := store.SetMetadata(ctx, task.ID, "lane", "e2e"); err != nil {
 		t.Fatalf("SetMetadata: %v", err)
 	}
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "SetMetadata")
 	val, err := store.GetMetadata(ctx, task.ID, "lane")
 	if err != nil || val != "e2e" {
 		t.Fatalf("GetMetadata got %q, err=%v", val, err)
@@ -582,12 +619,14 @@ func TestE2EBDDoltRoundTrip(t *testing.T) {
 	if err != nil || claimed.Status != StatusInProgress {
 		t.Fatalf("Claim: %+v, err=%v", claimed, err)
 	}
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "Claim")
 	if err := store.Heartbeat(ctx, task.ID); err != nil {
 		t.Fatalf("Heartbeat: %v", err)
 	}
 	if err := store.AddComment(ctx, task.ID, "dolt note"); err != nil {
 		t.Fatalf("AddComment: %v", err)
 	}
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "AddComment")
 	comments, err := store.Comments(ctx, task.ID)
 	if err != nil || len(comments) != 1 || comments[0].Body != "dolt note" {
 		t.Fatalf("Comments: %+v, err=%v", comments, err)
@@ -595,13 +634,87 @@ func TestE2EBDDoltRoundTrip(t *testing.T) {
 	if err := store.Close(ctx, task.ID, CloseInput{Reason: "done"}); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "Close")
+	if _, err := store.List(ctx, ListQuery{IncludeClosed: true}); err != nil {
+		t.Fatalf("List after close: %v", err)
+	}
+	if afterList := mustRevision(t, ctx, revStore); afterList != rev {
+		t.Fatalf("bd-dolt Revision changed across post-close List: before=%q after=%q", rev, afterList)
+	}
 	got, err := store.Get(ctx, task.ID)
 	if err != nil || got.Status != StatusClosed {
 		t.Fatalf("Get after close: %+v, err=%v", got, err)
 	}
 }
 
+func TestE2EBRSQLiteRevisionNoAutoFlush(t *testing.T) {
+	clearTrackerEnv(t)
+	brBin := requireBinary(t, "br")
+	dir := t.TempDir()
+	runSetupCmd(t, dir, brBin, "init", "--prefix", "rev")
+
+	store, err := Open(Config{Adapter: AdapterBRSQLite, Path: dir, Actor: "worker-rev", Timeout: 15 * time.Second})
+	if err != nil {
+		t.Fatalf("Open br-sqlite: %v", err)
+	}
+	ctx := context.Background()
+	revStore := store.(Revisioner)
+
+	t1, err := store.Create(ctx, CreateInput{Title: "First"})
+	if err != nil {
+		t.Fatalf("Create t1: %v", err)
+	}
+	t2, err := store.Create(ctx, CreateInput{Title: "Second"})
+	if err != nil {
+		t.Fatalf("Create t2: %v", err)
+	}
+	rev := mustRevision(t, ctx, revStore)
+
+	// Read-only List must not change Revision.
+	if _, err := store.List(ctx, ListQuery{IncludeClosed: true}); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if got := mustRevision(t, ctx, revStore); got != rev {
+		t.Fatalf("Revision changed on read-only List: before=%q after=%q", rev, got)
+	}
+
+	// Mutations with --no-auto-flush leave issues.jsonl untouched yet MUST advance Revision.
+	runSetupCmd(t, dir, brBin, "update", t1.ID, "--title", "First edited", "--no-auto-flush")
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "update --no-auto-flush")
+
+	runSetupCmd(t, dir, brBin, "label", "add", t1.ID, "urgent", "--no-auto-flush")
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "label add --no-auto-flush")
+
+	runSetupCmd(t, dir, brBin, "dep", "add", t2.ID, t1.ID, "--no-auto-flush")
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "dep add --no-auto-flush")
+
+	runSetupCmd(t, dir, brBin, "comments", "add", t1.ID, "unflushed note", "--no-auto-flush")
+	_ = mustRevisionChanged(t, ctx, revStore, rev, "comments add --no-auto-flush")
+}
+
+func mustRevision(t *testing.T, ctx context.Context, r Revisioner) string {
+	t.Helper()
+	rev, err := r.Revision(ctx)
+	if err != nil {
+		t.Fatalf("Revision: %v", err)
+	}
+	if strings.TrimSpace(rev) == "" {
+		t.Fatal("Revision returned empty token")
+	}
+	return rev
+}
+
+func mustRevisionChanged(t *testing.T, ctx context.Context, r Revisioner, prev, op string) string {
+	t.Helper()
+	next := mustRevision(t, ctx, r)
+	if next == prev {
+		t.Fatalf("Revision did not change after %s: still %q", op, next)
+	}
+	return next
+}
+
 func TestE2ETKRoundTrip(t *testing.T) {
+	clearTrackerEnv(t)
 	requireBinary(t, "tk")
 	dir := t.TempDir()
 
@@ -623,22 +736,35 @@ func TestE2ETKRoundTrip(t *testing.T) {
 	wantCaps := Capabilities{
 		Dependencies: true,
 		ListComments: true,
+		Revision:     true,
 	}
 	if caps != wantCaps {
 		t.Fatalf("unexpected tk capabilities: got %+v, want %+v", caps, wantCaps)
 	}
+	revStore := store.(Revisioner)
+	rev := mustRevision(t, ctx, revStore)
+
 	p2 := 2
 	blocker, err := store.Create(ctx, CreateInput{Title: "TK blocker", Priority: &p2})
 	if err != nil {
 		t.Fatalf("Create blocker: %v", err)
 	}
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "Create blocker")
+	if _, err := store.List(ctx, ListQuery{IncludeClosed: true}); err != nil {
+		t.Fatalf("List after first create: %v", err)
+	}
+	if afterList := mustRevision(t, ctx, revStore); afterList != rev {
+		t.Fatalf("tk Revision changed across read-only List: before=%q after=%q", rev, afterList)
+	}
 	task, err := store.Create(ctx, CreateInput{Title: "TK main", Priority: &p2, Labels: []string{"backend"}})
 	if err != nil {
 		t.Fatalf("Create main: %v", err)
 	}
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "Create main")
 	if err := store.AddDependency(ctx, task.ID, blocker.ID); err != nil {
 		t.Fatalf("AddDependency: %v", err)
 	}
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "AddDependency")
 	deps, err := store.Dependencies(ctx, task.ID)
 	if err != nil || len(deps) != 1 || deps[0].ID != blocker.ID {
 		t.Fatalf("Dependencies: %+v, err=%v", deps, err)
@@ -646,20 +772,24 @@ func TestE2ETKRoundTrip(t *testing.T) {
 	if err := store.RemoveDependency(ctx, task.ID, blocker.ID); err != nil {
 		t.Fatalf("RemoveDependency: %v", err)
 	}
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "RemoveDependency")
 
 	claimed, err := store.Claim(ctx, task.ID)
 	if err != nil || claimed.Status != StatusInProgress {
 		t.Fatalf("Claim: %+v, err=%v", claimed, err)
 	}
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "Claim")
 	if err := store.Heartbeat(ctx, task.ID); err != nil {
 		t.Fatalf("Heartbeat: %v", err)
 	}
 	if err := store.Release(ctx, task.ID); err != nil {
 		t.Fatalf("Release: %v", err)
 	}
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "Release")
 	if err := store.AddComment(ctx, task.ID, "tk note"); err != nil {
 		t.Fatalf("AddComment: %v", err)
 	}
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "AddComment")
 	comments, err := store.Comments(ctx, task.ID)
 	if err != nil || len(comments) == 0 {
 		t.Fatalf("Comments: %+v, err=%v", comments, err)
@@ -667,6 +797,7 @@ func TestE2ETKRoundTrip(t *testing.T) {
 	if err := store.Close(ctx, task.ID, CloseInput{Reason: "done"}); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	_ = mustRevisionChanged(t, ctx, revStore, rev, "Close")
 	got, err := store.Get(ctx, task.ID)
 	if err != nil || got.Status != StatusClosed {
 		t.Fatalf("Get after close: %+v, err=%v", got, err)

@@ -18,6 +18,11 @@ type BDDolt struct {
 	timeout time.Duration
 }
 
+var (
+	_ TaskStore  = (*BDDolt)(nil)
+	_ Revisioner = (*BDDolt)(nil)
+)
+
 // NewBDDolt constructs a BDDolt adapter after locating the bd executable.
 func NewBDDolt(cfg Config) (*BDDolt, error) {
 	resolved := ResolveConfig(cfg)
@@ -63,6 +68,7 @@ func (b *BDDolt) Capabilities(ctx context.Context) (Capabilities, error) {
 	if _, _, _, err := runSubprocess(ctx, b.dir, b.bin, []string{"--version"}, nil, b.timeout); err != nil {
 		return Capabilities{}, &AdapterError{Category: "bd_cli", Cause: err}
 	}
+	_, _, hasRevision := resolveBDDoltManifests(b.dir)
 	return Capabilities{
 		RenameTask:     true,
 		AtomicClaim:    true,
@@ -71,7 +77,27 @@ func (b *BDDolt) Capabilities(ctx context.Context) (Capabilities, error) {
 		MutableLabels:  true,
 		Dependencies:   true,
 		ListComments:   true,
+		Revision:       hasRevision,
 	}, nil
+}
+
+// Revision returns a cheap store-level revision fingerprint derived directly
+// from the local Dolt noms manifest and chunk-journal sizes without spawning a
+// subprocess. It returns ErrUnsupported when the tracker uses a remote or
+// shared Dolt server, or when no local manifest is found.
+func (b *BDDolt) Revision(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", &AdapterError{Category: "bd_cli", Cause: err}
+	}
+	manifests, reason, ok := resolveBDDoltManifests(b.dir)
+	if !ok {
+		return "", fmt.Errorf("%w: %s", ErrUnsupported, reason)
+	}
+	rev, err := computeBDDoltRevision(manifests)
+	if err != nil {
+		return "", &AdapterError{Category: "bd_cli", Cause: err}
+	}
+	return rev, nil
 }
 
 // List returns tasks matching query from bd list --json. Closed tasks are

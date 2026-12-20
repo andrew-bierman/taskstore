@@ -18,6 +18,11 @@ type TK struct {
 	timeout time.Duration
 }
 
+var (
+	_ TaskStore  = (*TK)(nil)
+	_ Revisioner = (*TK)(nil)
+)
+
 // NewTK constructs a TK adapter after locating the tk executable.
 func NewTK(cfg Config) (*TK, error) {
 	resolved := ResolveConfig(cfg)
@@ -155,7 +160,22 @@ func (t *TK) Capabilities(ctx context.Context) (Capabilities, error) {
 	return Capabilities{
 		Dependencies: true,
 		ListComments: true,
+		Revision:     true,
 	}, nil
+}
+
+// Revision returns a cheap store-level revision fingerprint derived directly
+// from ticket Markdown file sizes and modification times in .tickets without
+// spawning a subprocess.
+func (t *TK) Revision(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", &AdapterError{Category: "tk_cli", Cause: err}
+	}
+	rev, err := computeTKRevision(t.dir)
+	if err != nil {
+		return "", &AdapterError{Category: "tk_cli", Cause: err}
+	}
+	return rev, nil
 }
 
 // List returns tasks across ready, blocked, and (when query.IncludeClosed is

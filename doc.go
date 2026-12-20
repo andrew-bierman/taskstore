@@ -19,18 +19,20 @@
 // # Pure-Go CLI, Stdio, and HTTP Model
 //
 // This package is pure Go with no CGo dependencies. Rather than opening
-// backend databases or ticket files directly, CLI and command adapters delegate
-// reads and mutations to subprocesses with bounded timeouts and process-group
-// cleanup, while [Board] communicates over HTTP or an injected [BoardBackend].
-// Backends remain the sole owners of their storage formats, write locks, and
-// concurrency invariants.
+// backend database engines or mutating storage files directly, CLI and command
+// adapters delegate reads and mutations to subprocesses with bounded timeouts
+// and process-group cleanup (performing only lock-free, read-only metadata and
+// header inspection for [Revisioner]), while [Board] communicates over HTTP or
+// an injected [BoardBackend]. Backends remain the sole owners of their storage
+// formats, write locks, and concurrency invariants.
 //
 // # Capability Discovery
 //
 // Optional features vary across backends. Call Capabilities on a [TaskStore] to
 // inspect a [Capabilities] value at runtime before relying on operations such
 // as atomic claims, cross-host claims, key-value metadata, post-create label
-// mutation, dependency editing, or comment listing. Unsupported operations
+// mutation, dependency editing, comment listing, or store-level change
+// detection via the optional [Revisioner] interface. Unsupported operations
 // fail with an error matching [ErrUnsupported].
 //
 // # Error Semantics
