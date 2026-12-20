@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,11 @@ type Command struct {
 	actor   string
 	timeout time.Duration
 }
+
+var (
+	_ TaskStore  = (*Command)(nil)
+	_ Revisioner = (*Command)(nil)
+)
 
 // NewCommand validates and resolves the configured command executable without invoking it.
 func NewCommand(cfg Config) (*Command, error) {
@@ -185,6 +191,7 @@ type rpcCapabilities struct {
 	CrossHostClaim bool  `json:"cross_host_claim"`
 	Metadata       *bool `json:"metadata"`
 	MutableLabels  *bool `json:"mutable_labels"`
+	Revision       bool  `json:"revision"`
 }
 
 // Capabilities queries the command adapter's capabilities method and clamps
@@ -207,6 +214,7 @@ func (c *Command) Capabilities(ctx context.Context) (Capabilities, error) {
 		MutableLabels:  raw.MoveTask,
 		Dependencies:   false,
 		ListComments:   false,
+		Revision:       raw.Revision,
 	}
 	if raw.Metadata != nil {
 		caps.Metadata = *raw.Metadata
@@ -215,6 +223,48 @@ func (c *Command) Capabilities(ctx context.Context) (Capabilities, error) {
 		caps.MutableLabels = *raw.MutableLabels && caps.MoveTask
 	}
 	return caps, nil
+}
+
+// Revision queries the command adapter's optional "revision" RPC method.
+// Adapters that do not implement revision return an "unsupported" protocol
+// error, which maps to ErrUnsupported.
+func (c *Command) Revision(ctx context.Context) (string, error) {
+	raw, err := rpcCall[json.RawMessage](ctx, c, "revision", struct{}{})
+	if err != nil {
+		return "", err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", &AdapterError{
+			Category: "tracker_response",
+			Cause:    errors.New("command revision returned empty token"),
+		}
+	}
+	var token string
+	switch trimmed[0] {
+	case '"':
+		if err := json.Unmarshal(trimmed, &token); err != nil {
+			return "", &AdapterError{Category: "tracker_response", Cause: fmt.Errorf("decode revision result: %w", err)}
+		}
+	case '{':
+		var obj struct {
+			Revision string `json:"revision"`
+		}
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return "", &AdapterError{Category: "tracker_response", Cause: fmt.Errorf("decode revision result: %w", err)}
+		}
+		token = obj.Revision
+	default:
+		return "", &AdapterError{Category: "tracker_response", Cause: errors.New("decode revision result: expected JSON string or object")}
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", &AdapterError{
+			Category: "tracker_response",
+			Cause:    errors.New("command revision returned empty token"),
+		}
+	}
+	return token, nil
 }
 
 // List queries tasks via dispatchable.

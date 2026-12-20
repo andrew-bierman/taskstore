@@ -38,6 +38,11 @@ type BRSQLite struct {
 	jsonlPath string
 }
 
+var (
+	_ TaskStore  = (*BRSQLite)(nil)
+	_ Revisioner = (*BRSQLite)(nil)
+)
+
 type brWhereResponse struct {
 	JSONLPath string `json:"jsonl_path"`
 }
@@ -128,13 +133,33 @@ func (b *BRSQLite) Capabilities(ctx context.Context) (Capabilities, error) {
 	if _, _, _, err := runSubprocess(ctx, b.dir, b.bin, []string{"--version"}, nil, b.timeout); err != nil {
 		return Capabilities{}, &AdapterError{Category: "br_cli", Cause: err}
 	}
+	_, hasRevision := resolveBRRevisionPaths(b.dir)
 	return Capabilities{
 		RenameTask:    true,
 		AtomicClaim:   true,
 		MutableLabels: true,
 		Dependencies:  true,
 		ListComments:  true,
+		Revision:      hasRevision,
 	}, nil
+}
+
+// Revision returns a cheap store-level revision fingerprint derived directly
+// from the local br SQLite database and WAL/sidecar metadata without spawning
+// a subprocess. It returns ErrUnsupported if no local database file can be located.
+func (b *BRSQLite) Revision(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", &AdapterError{Category: "br_cli", Cause: err}
+	}
+	paths, ok := resolveBRRevisionPaths(b.dir)
+	if !ok {
+		return "", fmt.Errorf("%w: br-sqlite database not found on local disk", ErrUnsupported)
+	}
+	rev, err := computeBRSQLiteRevision(paths)
+	if err != nil {
+		return "", &AdapterError{Category: "br_cli", Cause: err}
+	}
+	return rev, nil
 }
 
 // List returns tasks matching query from br list --json, hydrating BlockedBy
