@@ -28,10 +28,10 @@ End-to-end tests invoke real tracker binaries on `PATH`:
 - **In CI (`CI` env var set):** missing required binaries fail the test run
   instead of skipping.
 
-To run only unit and config tests without tracker binaries installed:
+To run all unit and contract tests without tracker binaries installed:
 
 ```sh
-go test -race -run 'TestConfig|TestError|TestContract' ./...
+go test -race -skip '^TestE2E' ./...
 ```
 
 ## Pure-Go and Vet Checks

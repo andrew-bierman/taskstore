@@ -68,13 +68,13 @@ func main() {
 	for _, candidate := range ready {
 		task, err := store.Claim(ctx, candidate.ID)
 		if err != nil {
-			var lost *taskstore.LostRaceError
-			if errors.As(err, &lost) {
-				fmt.Printf("skipping %s: already claimed by %q\n", lost.ID, lost.Owner)
-				continue
-			}
 			if errors.Is(err, taskstore.ErrLostRace) {
-				fmt.Printf("skipping %s: lost claim race\n", candidate.ID)
+				var lost *taskstore.LostRaceError
+				if errors.As(err, &lost) && lost.Owner != "" {
+					fmt.Printf("skipping %s: already claimed by %q\n", lost.ID, lost.Owner)
+				} else {
+					fmt.Printf("skipping %s: lost claim race\n", candidate.ID)
+				}
 				continue
 			}
 			log.Fatalf("claim %s: %v", candidate.ID, err)
@@ -103,14 +103,20 @@ func main() {
 	}
 
 	if err := store.AddComment(ctx, claimed.ID, "Processed by worker"); err != nil {
-		_ = store.Release(ctx, claimed.ID)
+		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if relErr := store.Release(relCtx, claimed.ID); relErr != nil {
+			log.Printf("release %s after comment failure: %v", claimed.ID, relErr)
+		}
+		relCancel()
 		log.Fatalf("add comment on %s: %v", claimed.ID, err)
 	}
 
-	// Guard Close with IfAssignee so a stale worker never closes another worker's task.
+	// Guard Close with claimed.Assignee so a stale worker never closes another
+	// worker's task, while remaining compatible with adapters like tk where
+	// Claim leaves Assignee empty.
 	if err := store.Close(ctx, claimed.ID, taskstore.CloseInput{
 		Reason:     "completed by worker",
-		IfAssignee: cfg.Actor,
+		IfAssignee: claimed.Assignee,
 	}); err != nil {
 		log.Fatalf("close %s: %v", claimed.ID, err)
 	}
