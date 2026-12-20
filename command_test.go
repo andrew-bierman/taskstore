@@ -141,6 +141,27 @@ func runCommandHelper(args []string) int {
 	case "exit-fail":
 		fmt.Fprint(os.Stderr, "simulated helper failure")
 		return 1
+	case "sleep":
+		if len(args) > 1 && args[1] != "" {
+			_ = os.WriteFile(args[1], []byte("ready"), 0o600)
+		}
+		time.Sleep(30 * time.Second)
+		return 0
+	case "capture-dispatchable":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "missing capture path")
+			return 2
+		}
+		rawReq, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if err := os.WriteFile(args[1], rawReq, 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return writeHelperResult([]helperIssue{})
 	case "error":
 		code := ""
 		msg := "forced error"

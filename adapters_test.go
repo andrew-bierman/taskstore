@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,49 @@ func runFakeCLI(mode string, args []string) int {
 		line, _ := json.Marshal(args)
 		_, _ = f.Write(append(line, '\n'))
 		_ = f.Close()
+	}
+
+	if os.Getenv("TASKSTORE_FAKE_CLI_SLEEP") == "1" {
+		if ready := os.Getenv("TASKSTORE_FAKE_CLI_READY_FILE"); ready != "" {
+			_ = os.WriteFile(ready, []byte("ready"), 0o600)
+		}
+		time.Sleep(30 * time.Second)
+		return 0
+	}
+
+	if countFile := os.Getenv("TASKSTORE_FAKE_CLI_COUNT_FILE"); countFile != "" {
+		count := 0
+		if raw, err := os.ReadFile(countFile); err == nil {
+			count, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+		}
+		count++
+		_ = os.WriteFile(countFile, []byte(strconv.Itoa(count)), 0o600)
+		if failCountStr := os.Getenv("TASKSTORE_FAKE_CLI_FAIL_COUNT"); failCountStr != "" {
+			failCount, _ := strconv.Atoi(failCountStr)
+			if count <= failCount {
+				if ready := os.Getenv("TASKSTORE_FAKE_CLI_READY_FILE"); ready != "" {
+					_ = os.WriteFile(ready, []byte(strconv.Itoa(count)), 0o600)
+				}
+				if msg := os.Getenv("TASKSTORE_FAKE_CLI_ERR_MSG"); msg != "" {
+					fmt.Fprintln(os.Stderr, msg)
+				}
+				code := 1
+				if codeStr := os.Getenv("TASKSTORE_FAKE_CLI_EXIT_CODE"); codeStr != "" {
+					if parsed, err := strconv.Atoi(codeStr); err == nil {
+						code = parsed
+					}
+				}
+				return code
+			}
+		}
+	} else if codeStr := os.Getenv("TASKSTORE_FAKE_CLI_EXIT_CODE"); codeStr != "" {
+		if msg := os.Getenv("TASKSTORE_FAKE_CLI_ERR_MSG"); msg != "" {
+			fmt.Fprintln(os.Stderr, msg)
+		}
+		if code, err := strconv.Atoi(codeStr); err == nil {
+			return code
+		}
+		return 1
 	}
 
 	if len(args) == 0 {
@@ -453,12 +497,526 @@ func TestTKEdgeCases(t *testing.T) {
 	}
 
 	// TK.Close must propagate add-note failure and not invoke tk close.
-	if err := store.Close(ctx, "tk-open", CloseInput{Reason: "done"}); err == nil {
+	err = store.Close(ctx, "tk-open", CloseInput{Reason: "done"})
+	if err == nil {
 		t.Fatal("expected TK.Close to propagate add-note error")
+	}
+	var aerr *AdapterError
+	if !errors.As(err, &aerr) || aerr.Category != "tk_cli" || !strings.Contains(err.Error(), "disk full writing note") {
+		t.Fatalf("expected tk_cli AdapterError with note failure, got %v", err)
 	}
 	for _, argv := range readFakeCLILog(t, logPath) {
 		if len(argv) > 0 && argv[0] == "close" {
 			t.Fatalf("TK.Close invoked close after add-note failed: %v", argv)
 		}
+	}
+
+	// TK.Close with mismatched IfAssignee must fail with ErrLostRace before add-note or close.
+	callsBefore := len(readFakeCLILog(t, logPath))
+	if err := store.Close(ctx, "tk-open", CloseInput{IfAssignee: "other-actor", Reason: "done"}); !errors.Is(err, ErrLostRace) {
+		t.Fatalf("expected ErrLostRace for TK.Close IfAssignee mismatch, got %v", err)
+	}
+	for _, argv := range readFakeCLILog(t, logPath)[callsBefore:] {
+		if len(argv) > 0 && (argv[0] == "add-note" || argv[0] == "close") {
+			t.Fatalf("TK.Close unexpectedly invoked %q after IfAssignee mismatch: %v", argv[0], argv)
+		}
+	}
+}
+
+func TestIsTransientBRLock(t *testing.T) {
+	for _, msg := range []string{
+		"error: database is locked",
+		"sqlite_busy while acquiring lock",
+		"failed to acquire .write.lock",
+		"resource temporarily unavailable",
+	} {
+		if !isTransientBRLock(msg) {
+			t.Errorf("isTransientBRLock(%q) = false, want true", msg)
+		}
+	}
+	for _, msg := range []string{
+		"issue not found",
+		"already claimed by worker-b",
+		"context deadline exceeded",
+		"permission denied",
+	} {
+		if isTransientBRLock(msg) {
+			t.Errorf("isTransientBRLock(%q) = true, want false", msg)
+		}
+	}
+}
+
+func TestBRSQLiteTransientLockRetry(t *testing.T) {
+	t.Run("succeeds_on_second_attempt", func(t *testing.T) {
+		dir := t.TempDir()
+		countFile := filepath.Join(dir, "count")
+		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_MODE", "br")
+		t.Setenv("TASKSTORE_FAKE_CLI_COUNT_FILE", countFile)
+		t.Setenv("TASKSTORE_FAKE_CLI_FAIL_COUNT", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_ERR_MSG", "SQLITE_BUSY: database is locked")
+
+		store, err := NewBRSQLite(Config{
+			Adapter: AdapterBRSQLite,
+			Path:    dir,
+			Binary:  os.Args[0],
+			Actor:   "worker-a",
+			Timeout: 10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewBRSQLite: %v", err)
+		}
+
+		got, err := store.Get(context.Background(), "t-retry")
+		if err != nil {
+			t.Fatalf("Get failed after transient lock: %v", err)
+		}
+		if got.ID != "t-retry" {
+			t.Fatalf("got ID %q, want %q", got.ID, "t-retry")
+		}
+		rawCount, err := os.ReadFile(countFile)
+		if err != nil {
+			t.Fatalf("read count file: %v", err)
+		}
+		if strings.TrimSpace(string(rawCount)) != "2" {
+			t.Fatalf("attempts = %q, want 2", strings.TrimSpace(string(rawCount)))
+		}
+	})
+
+	t.Run("exhausts_max_attempts_on_persistent_lock", func(t *testing.T) {
+		dir := t.TempDir()
+		countFile := filepath.Join(dir, "count")
+		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_MODE", "br")
+		t.Setenv("TASKSTORE_FAKE_CLI_COUNT_FILE", countFile)
+		t.Setenv("TASKSTORE_FAKE_CLI_FAIL_COUNT", "99")
+		t.Setenv("TASKSTORE_FAKE_CLI_ERR_MSG", "database is locked")
+
+		store, err := NewBRSQLite(Config{
+			Adapter: AdapterBRSQLite,
+			Path:    dir,
+			Binary:  os.Args[0],
+			Actor:   "worker-a",
+			Timeout: 10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewBRSQLite: %v", err)
+		}
+
+		_, err = store.Get(context.Background(), "t-locked")
+		var aerr *AdapterError
+		if !errors.As(err, &aerr) || aerr.Category != "br_cli" {
+			t.Fatalf("expected br_cli AdapterError after max retries, got %v", err)
+		}
+		rawCount, readErr := os.ReadFile(countFile)
+		if readErr != nil {
+			t.Fatalf("read count file: %v", readErr)
+		}
+		if strings.TrimSpace(string(rawCount)) != "6" {
+			t.Fatalf("attempts = %q, want 6", strings.TrimSpace(string(rawCount)))
+		}
+	})
+
+	t.Run("aborts_promptly_when_context_canceled_during_backoff", func(t *testing.T) {
+		dir := t.TempDir()
+		countFile := filepath.Join(dir, "count")
+		readyFile := filepath.Join(dir, "ready")
+		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_MODE", "br")
+		t.Setenv("TASKSTORE_FAKE_CLI_COUNT_FILE", countFile)
+		t.Setenv("TASKSTORE_FAKE_CLI_FAIL_COUNT", "99")
+		t.Setenv("TASKSTORE_FAKE_CLI_READY_FILE", readyFile)
+		t.Setenv("TASKSTORE_FAKE_CLI_ERR_MSG", "failed to acquire write.lock: temporarily unavailable")
+
+		store, err := NewBRSQLite(Config{
+			Adapter: AdapterBRSQLite,
+			Path:    dir,
+			Binary:  os.Args[0],
+			Actor:   "worker-a",
+			Timeout: 10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewBRSQLite: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		go func() {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if raw, err := os.ReadFile(readyFile); err == nil && strings.TrimSpace(string(raw)) != "" {
+					// Small delay so br.run enters the backoff select after attempt 1 returns.
+					time.Sleep(15 * time.Millisecond)
+					cancel()
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			cancel()
+		}()
+
+		start := time.Now()
+		_, err = store.Get(ctx, "t-cancel-backoff")
+		elapsed := time.Since(start)
+
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled during backoff, got %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("retry loop did not abort promptly on cancel: elapsed=%v", elapsed)
+		}
+		rawCount, readErr := os.ReadFile(countFile)
+		if readErr != nil {
+			t.Fatalf("read count file: %v", readErr)
+		}
+		attempts, _ := strconv.Atoi(strings.TrimSpace(string(rawCount)))
+		if attempts < 1 || attempts >= 6 {
+			t.Fatalf("expected fewer than 6 attempts before cancel, got %d", attempts)
+		}
+	})
+}
+
+func TestBDDoltSetMetadataAndErrorMapping(t *testing.T) {
+	t.Run("set_metadata_valid_key_with_equals_in_value", func(t *testing.T) {
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, "bd.log")
+		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_MODE", "bd")
+		t.Setenv("TASKSTORE_FAKE_CLI_LOG", logPath)
+
+		store, err := NewBDDolt(Config{
+			Adapter: AdapterBDDolt,
+			Path:    dir,
+			Binary:  os.Args[0],
+			Actor:   "worker-bd",
+			Timeout: 10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewBDDolt: %v", err)
+		}
+
+		if err := store.SetMetadata(context.Background(), "bd-42", "k", "a=b=c"); err != nil {
+			t.Fatalf("SetMetadata: %v", err)
+		}
+		calls := readFakeCLILog(t, logPath)
+		if len(calls) != 1 {
+			t.Fatalf("expected 1 bd invocation, got %v", calls)
+		}
+		argv := calls[0]
+		if len(argv) < 4 || argv[0] != "update" || argv[1] != "bd-42" {
+			t.Fatalf("unexpected bd update argv: %v", argv)
+		}
+		idx := slices.Index(argv, "--set-metadata")
+		if idx == -1 || idx+1 >= len(argv) || argv[idx+1] != "k=a=b=c" {
+			t.Fatalf("expected --set-metadata k=a=b=c in %v", argv)
+		}
+	})
+
+	errCases := []struct {
+		name     string
+		exitCode string
+		errMsg   string
+		wantIs   error
+		wantCat  string
+	}{
+		{
+			name:     "exit_code_13_maps_to_lost_race",
+			exitCode: "13",
+			errMsg:   "cas conflict",
+			wantIs:   ErrLostRace,
+		},
+		{
+			name:     "not_found_maps_to_err_not_found",
+			exitCode: "1",
+			errMsg:   "Error: issue bd-999 not found",
+			wantIs:   ErrNotFound,
+		},
+		{
+			name:     "cannot_close_assignee_maps_to_err_not_owner",
+			exitCode: "1",
+			errMsg:   "cannot close issue: assignee belongs to worker-other",
+			wantIs:   ErrNotOwner,
+		},
+		{
+			name:     "generic_assignee_error_is_adapter_error",
+			exitCode: "1",
+			errMsg:   "invalid assignee syntax",
+			wantCat:  "bd_cli",
+		},
+		{
+			name:     "other_cli_error_is_adapter_error",
+			exitCode: "2",
+			errMsg:   "dolt remote unreachable",
+			wantCat:  "bd_cli",
+		},
+	}
+
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+			t.Setenv("TASKSTORE_FAKE_CLI_MODE", "bd")
+			t.Setenv("TASKSTORE_FAKE_CLI_EXIT_CODE", tc.exitCode)
+			t.Setenv("TASKSTORE_FAKE_CLI_ERR_MSG", tc.errMsg)
+
+			store, err := NewBDDolt(Config{
+				Adapter: AdapterBDDolt,
+				Path:    dir,
+				Binary:  os.Args[0],
+				Actor:   "worker-bd",
+				Timeout: 10 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("NewBDDolt: %v", err)
+			}
+
+			_, err = store.Get(context.Background(), "bd-1")
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if tc.wantIs != nil {
+				if !errors.Is(err, tc.wantIs) {
+					t.Fatalf("expected errors.Is(err, %v), got %v", tc.wantIs, err)
+				}
+				return
+			}
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrLostRace) || errors.Is(err, ErrNotOwner) {
+				t.Fatalf("unexpected sentinel match for %q: %v", tc.errMsg, err)
+			}
+			var aerr *AdapterError
+			if !errors.As(err, &aerr) || aerr.Category != tc.wantCat {
+				t.Fatalf("expected AdapterError(%q), got %v", tc.wantCat, err)
+			}
+		})
+	}
+}
+
+func TestDefaultListExcludesClosedAcrossAdapters(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("br_sqlite_omits_all_flag", func(t *testing.T) {
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, "br.log")
+		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_MODE", "br")
+		t.Setenv("TASKSTORE_FAKE_CLI_LOG", logPath)
+
+		store, err := NewBRSQLite(Config{Path: dir, Binary: os.Args[0], Timeout: 10 * time.Second})
+		if err != nil {
+			t.Fatalf("NewBRSQLite: %v", err)
+		}
+		tasks, err := store.List(ctx, ListQuery{})
+		if err != nil || len(tasks) != 1 || tasks[0].ID != "t-open" {
+			t.Fatalf("List({}) = %+v, %v", tasks, err)
+		}
+		calls := readFakeCLILog(t, logPath)
+		if len(calls) != 1 || calls[0][0] != "list" {
+			t.Fatalf("unexpected br calls: %v", calls)
+		}
+		if slices.Contains(calls[0], "--all") {
+			t.Fatalf("default BRSQLite.List unexpectedly passed --all: %v", calls[0])
+		}
+	})
+
+	t.Run("bd_dolt_omits_all_flag", func(t *testing.T) {
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, "bd.log")
+		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_MODE", "bd")
+		t.Setenv("TASKSTORE_FAKE_CLI_LOG", logPath)
+
+		store, err := NewBDDolt(Config{Adapter: AdapterBDDolt, Path: dir, Binary: os.Args[0], Timeout: 10 * time.Second})
+		if err != nil {
+			t.Fatalf("NewBDDolt: %v", err)
+		}
+		tasks, err := store.List(ctx, ListQuery{})
+		if err != nil || len(tasks) != 1 || tasks[0].ID != "t-open" {
+			t.Fatalf("List({}) = %+v, %v", tasks, err)
+		}
+		calls := readFakeCLILog(t, logPath)
+		if len(calls) != 1 || calls[0][0] != "list" {
+			t.Fatalf("unexpected bd calls: %v", calls)
+		}
+		if slices.Contains(calls[0], "--all") {
+			t.Fatalf("default BDDolt.List unexpectedly passed --all: %v", calls[0])
+		}
+	})
+
+	t.Run("tk_skips_closed_subcommand", func(t *testing.T) {
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, "tk.log")
+		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_MODE", "tk")
+		t.Setenv("TASKSTORE_FAKE_CLI_LOG", logPath)
+
+		store, err := NewTK(Config{Adapter: AdapterTK, Path: dir, Binary: os.Args[0], Timeout: 10 * time.Second})
+		if err != nil {
+			t.Fatalf("NewTK: %v", err)
+		}
+		tasks, err := store.List(ctx, ListQuery{})
+		if err != nil || len(tasks) != 1 || tasks[0].ID != "tk-open" {
+			t.Fatalf("List({}) = %+v, %v", tasks, err)
+		}
+		for _, argv := range readFakeCLILog(t, logPath) {
+			if len(argv) > 0 && argv[0] == "closed" {
+				t.Fatalf("default TK.List unexpectedly invoked tk closed: %v", argv)
+			}
+		}
+	})
+
+	t.Run("command_sends_include_closed_false", func(t *testing.T) {
+		capturePath := filepath.Join(t.TempDir(), "req.json")
+		store := newTestCommandStore(t, "worker-cmd", "capture-dispatchable", capturePath)
+
+		if _, err := store.List(ctx, ListQuery{}); err != nil {
+			t.Fatalf("Command.List({}): %v", err)
+		}
+		raw, err := os.ReadFile(capturePath)
+		if err != nil {
+			t.Fatalf("read captured request: %v", err)
+		}
+		var req struct {
+			Method string `json:"method"`
+			Params struct {
+				Query rpcQuery `json:"query"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Fatalf("decode captured request %q: %v", string(raw), err)
+		}
+		if req.Method != "dispatchable" {
+			t.Fatalf("method = %q, want dispatchable", req.Method)
+		}
+		if req.Params.Query.IncludeClosed {
+			t.Fatalf("expected IncludeClosed=false for default ListQuery{}, got %+v", req.Params.Query)
+		}
+		if !req.Params.Query.Unlimited {
+			t.Fatalf("expected Unlimited=true for Limit=0, got %+v", req.Params.Query)
+		}
+	})
+}
+
+func TestAdaptersTimeoutAndCancelWrapAdapterError(t *testing.T) {
+	adapters := []struct {
+		name         string
+		wantCategory string
+		open         func(t *testing.T, readyFile string, timeout time.Duration) TaskStore
+	}{
+		{
+			name:         "br-sqlite",
+			wantCategory: "br_cli",
+			open: func(t *testing.T, readyFile string, timeout time.Duration) TaskStore {
+				t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+				t.Setenv("TASKSTORE_FAKE_CLI_MODE", "br")
+				t.Setenv("TASKSTORE_FAKE_CLI_SLEEP", "1")
+				t.Setenv("TASKSTORE_FAKE_CLI_READY_FILE", readyFile)
+				s, err := NewBRSQLite(Config{Path: t.TempDir(), Binary: os.Args[0], Timeout: timeout})
+				if err != nil {
+					t.Fatalf("NewBRSQLite: %v", err)
+				}
+				return s
+			},
+		},
+		{
+			name:         "bd-dolt",
+			wantCategory: "bd_cli",
+			open: func(t *testing.T, readyFile string, timeout time.Duration) TaskStore {
+				t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+				t.Setenv("TASKSTORE_FAKE_CLI_MODE", "bd")
+				t.Setenv("TASKSTORE_FAKE_CLI_SLEEP", "1")
+				t.Setenv("TASKSTORE_FAKE_CLI_READY_FILE", readyFile)
+				s, err := NewBDDolt(Config{Adapter: AdapterBDDolt, Path: t.TempDir(), Binary: os.Args[0], Timeout: timeout})
+				if err != nil {
+					t.Fatalf("NewBDDolt: %v", err)
+				}
+				return s
+			},
+		},
+		{
+			name:         "tk",
+			wantCategory: "tk_cli",
+			open: func(t *testing.T, readyFile string, timeout time.Duration) TaskStore {
+				t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+				t.Setenv("TASKSTORE_FAKE_CLI_MODE", "tk")
+				t.Setenv("TASKSTORE_FAKE_CLI_SLEEP", "1")
+				t.Setenv("TASKSTORE_FAKE_CLI_READY_FILE", readyFile)
+				s, err := NewTK(Config{Adapter: AdapterTK, Path: t.TempDir(), Binary: os.Args[0], Timeout: timeout})
+				if err != nil {
+					t.Fatalf("NewTK: %v", err)
+				}
+				return s
+			},
+		},
+		{
+			name:         "command",
+			wantCategory: "tracker_request",
+			open: func(t *testing.T, readyFile string, timeout time.Duration) TaskStore {
+				t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+				s, err := NewCommand(Config{
+					Adapter: AdapterCommand,
+					Path:    t.TempDir(),
+					Command: []string{os.Args[0], commandHelperFlag, "sleep", readyFile},
+					Timeout: timeout,
+				})
+				if err != nil {
+					t.Fatalf("NewCommand: %v", err)
+				}
+				return s
+			},
+		},
+	}
+
+	assertWrappedCtxErr := func(t *testing.T, err error, wantCategory string, wantCtxErr error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected error wrapping %v, got nil", wantCtxErr)
+		}
+		var aerr *AdapterError
+		if !errors.As(err, &aerr) {
+			t.Fatalf("expected *AdapterError, got %T (%v)", err, err)
+		}
+		if aerr.Category != wantCategory {
+			t.Fatalf("AdapterError.Category = %q, want %q", aerr.Category, wantCategory)
+		}
+		if !errors.Is(aerr.Unwrap(), wantCtxErr) || !errors.Is(err, wantCtxErr) {
+			t.Fatalf("expected AdapterError.Unwrap() to match %v, got %v", wantCtxErr, err)
+		}
+		for _, sentinel := range []error{ErrNotFound, ErrLostRace, ErrNotOwner} {
+			if errors.Is(err, sentinel) {
+				t.Fatalf("timeout/cancel error misclassified as %v: %v", sentinel, err)
+			}
+		}
+	}
+
+	for _, ad := range adapters {
+		t.Run(ad.name+"/timeout", func(t *testing.T) {
+			readyFile := filepath.Join(t.TempDir(), "ready")
+			store := ad.open(t, readyFile, 150*time.Millisecond)
+			_, err := store.Get(context.Background(), "t-1")
+			assertWrappedCtxErr(t, err, ad.wantCategory, context.DeadlineExceeded)
+		})
+
+		t.Run(ad.name+"/cancel", func(t *testing.T) {
+			readyFile := filepath.Join(t.TempDir(), "ready")
+			store := ad.open(t, readyFile, 10*time.Second)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() {
+				deadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(deadline) {
+					if _, err := os.Stat(readyFile); err == nil {
+						cancel()
+						return
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				cancel()
+			}()
+
+			_, err := store.Get(ctx, "t-1")
+			assertWrappedCtxErr(t, err, ad.wantCategory, context.Canceled)
+		})
 	}
 }
