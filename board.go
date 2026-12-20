@@ -310,18 +310,8 @@ func (b *Board) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	}
 	filtered := filterTasks(tasks, query)
 	if query.IncludeComments {
-		for i := range filtered {
-			if repliesByID[filtered[i].ID] == 0 {
-				continue
-			}
-			comments, err := b.Comments(ctx, filtered[i].ID)
-			if err != nil {
-				if errors.Is(err, ErrNotFound) {
-					continue
-				}
-				return nil, err
-			}
-			filtered[i].Comments = comments
+		if err := b.hydrateComments(ctx, filtered, repliesByID); err != nil {
+			return nil, err
 		}
 	}
 	return filtered, nil
@@ -329,7 +319,7 @@ func (b *Board) List(ctx context.Context, query ListQuery) ([]Task, error) {
 
 // Ready returns unblocked, unclaimed, non-deferred open tasks (board state "ready") matching query.
 func (b *Board) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
-	tasks, _, err := b.listByState(ctx, "ready")
+	tasks, repliesByID, err := b.listByState(ctx, "ready")
 	if err != nil {
 		return nil, err
 	}
@@ -340,7 +330,30 @@ func (b *Board) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 		}
 		ready = append(ready, t)
 	}
-	return filterTasks(ready, query), nil
+	filtered := filterTasks(ready, query)
+	if query.IncludeComments {
+		if err := b.hydrateComments(ctx, filtered, repliesByID); err != nil {
+			return nil, err
+		}
+	}
+	return filtered, nil
+}
+
+func (b *Board) hydrateComments(ctx context.Context, tasks []Task, repliesByID map[string]int) error {
+	for i := range tasks {
+		if repliesByID[tasks[i].ID] == 0 {
+			continue
+		}
+		comments, err := b.Comments(ctx, tasks[i].ID)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			return err
+		}
+		tasks[i].Comments = comments
+	}
+	return nil
 }
 
 func (b *Board) listByState(ctx context.Context, state string) ([]Task, map[string]int, error) {

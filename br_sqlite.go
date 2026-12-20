@@ -92,12 +92,15 @@ func (b *BRSQLite) run(ctx context.Context, args ...string) ([]byte, error) {
 
 	const maxAttempts = 6
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		stdout, stderr, _, err := runSubprocess(ctx, b.dir, b.bin, fullArgs, nil, b.timeout)
+		stdout, stderr, exitCode, err := runSubprocess(ctx, b.dir, b.bin, fullArgs, nil, b.timeout)
 		if err == nil {
 			return stdout, nil
 		}
 		if ctx.Err() != nil {
 			return nil, &AdapterError{Category: "br_cli", Cause: ctx.Err()}
+		}
+		if errors.Is(err, context.DeadlineExceeded) || exitCode < 0 {
+			return nil, &AdapterError{Category: "br_cli", Cause: err}
 		}
 		msg := strings.ToLower(strings.TrimSpace(string(stderr) + " " + string(stdout) + " " + err.Error()))
 		if isTransientBRLock(msg) && attempt < maxAttempts-1 {
@@ -506,7 +509,13 @@ func (b *BRSQLite) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse br ready: %w", err)
 	}
-	return filterTasks(tasks, query), nil
+	filtered := filterTasks(tasks, query)
+	if query.IncludeComments && len(filtered) > 0 {
+		if err := b.hydrateListFields(ctx, filtered, nil, true); err != nil {
+			return nil, err
+		}
+	}
+	return filtered, nil
 }
 
 // Get retrieves a single task by ID via br show --json.

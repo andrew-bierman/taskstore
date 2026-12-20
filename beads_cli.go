@@ -266,16 +266,22 @@ func parseJSONLIssues(data []byte) ([]Task, error) {
 		line, readErr := reader.ReadBytes('\n')
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
-			var raw rawBeadsIssue
-			if err := json.Unmarshal(trimmed, &raw); err != nil {
+			var header struct {
+				RecordType string `json:"_type"`
+			}
+			if err := json.Unmarshal(trimmed, &header); err != nil {
 				return nil, err
 			}
-			if raw.RecordType != "" && raw.RecordType != "issue" {
-				// Ignore non-issue records (for example, config or metadata envelopes).
-			} else if raw.ID != "" {
-				t := raw.toTask()
-				titleByID[t.ID] = t.Title
-				tasks = append(tasks, t)
+			if header.RecordType == "" || header.RecordType == "issue" {
+				var raw rawBeadsIssue
+				if err := json.Unmarshal(trimmed, &raw); err != nil {
+					return nil, err
+				}
+				if raw.ID != "" {
+					t := raw.toTask()
+					titleByID[t.ID] = t.Title
+					tasks = append(tasks, t)
+				}
 			}
 		}
 		if readErr != nil {

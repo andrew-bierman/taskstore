@@ -201,10 +201,10 @@ type rpcCapabilities struct {
 }
 
 // Capabilities queries the command adapter's capabilities method and clamps
-// the result to taskstore command protocol v1 bounds: Dependencies and
-// ListComments are always false (protocol v1 does not define those RPCs),
-// MutableLabels requires MoveTask (defaulting to MoveTask when omitted by a
-// legacy 5-key v1 adapter), and Metadata defaults to true when omitted.
+// the result to taskstore command protocol v1 bounds: Dependencies,
+// ListComments, and BulkComments are always false (protocol v1 does not define
+// those RPCs), MutableLabels requires MoveTask (defaulting to MoveTask when
+// omitted by a legacy 5-key v1 adapter), and Metadata defaults to true when omitted.
 func (c *Command) Capabilities(ctx context.Context) (Capabilities, error) {
 	raw, err := rpcCall[rpcCapabilities](ctx, c, "capabilities", struct{}{})
 	if err != nil {

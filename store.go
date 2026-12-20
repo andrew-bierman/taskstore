@@ -47,7 +47,7 @@ type Capabilities struct {
 	// ListComments reports whether Comments returns existing comments.
 	ListComments bool `json:"list_comments"`
 	// BulkComments reports whether List with ListQuery.IncludeComments can
-	// hydrate Task.Comments in bulk without issuing one call per task.
+	// hydrate Task.Comments in bulk without issuing additional per-task comment calls.
 	BulkComments bool `json:"bulk_comments"`
 	// Revision reports whether the adapter implements [Revisioner] and can
 	// compute a cheap store-level revision token without a full List.
@@ -140,7 +140,7 @@ type ListQuery struct {
 	Metadata map[string]string `json:"metadata,omitempty"`
 	// IncludeClosed includes closed tasks when true; otherwise closed tasks are excluded unless StatusClosed is in Statuses.
 	IncludeClosed bool `json:"include_closed,omitempty"`
-	// IncludeComments populates Task.Comments on tasks returned by List when true.
+	// IncludeComments populates Task.Comments on tasks returned by List or Ready when true.
 	// Adapters without comment listing return ErrUnsupported.
 	IncludeComments bool `json:"include_comments,omitempty"`
 	// Limit caps the maximum number of returned tasks when greater than zero.

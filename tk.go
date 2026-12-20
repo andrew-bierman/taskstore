@@ -221,9 +221,12 @@ func (t *TK) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 	ids := parseTKListingIDs(out)
 	tasks := make([]Task, 0, len(ids))
 	for _, id := range ids {
-		task, _, err := t.getWithComments(ctx, id)
+		task, comments, err := t.getWithComments(ctx, id)
 		if err != nil {
 			return nil, err
+		}
+		if query.IncludeComments {
+			task.Comments = comments
 		}
 		tasks = append(tasks, task)
 	}

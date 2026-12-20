@@ -52,6 +52,9 @@ func (b *BDDolt) runRaw(ctx context.Context, args ...string) ([]byte, error) {
 	if ctx.Err() != nil {
 		return nil, &AdapterError{Category: "bd_cli", Cause: ctx.Err()}
 	}
+	if errors.Is(err, context.DeadlineExceeded) || exitCode < 0 {
+		return nil, &AdapterError{Category: "bd_cli", Cause: err}
+	}
 	msg := strings.ToLower(strings.TrimSpace(string(stderr) + " " + string(stdout) + " " + err.Error()))
 	if exitCode == 13 || strings.Contains(msg, "already claimed") || strings.Contains(msg, "precondition") {
 		return nil, fmt.Errorf("%w: %s", ErrLostRace, msg)
@@ -151,7 +154,29 @@ func (b *BDDolt) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse bd ready: %w", err)
 	}
-	return filterTasks(tasks, query), nil
+	filtered := filterTasks(tasks, query)
+	if query.IncludeComments && len(filtered) > 0 {
+		exportOut, err := b.runRaw(ctx, "--readonly", "export")
+		if err != nil {
+			return nil, err
+		}
+		exported, err := parseJSONLIssues(exportOut)
+		if err != nil {
+			return nil, fmt.Errorf("parse bd export: %w", err)
+		}
+		commentsByID := make(map[string][]Comment, len(exported))
+		for _, t := range exported {
+			if len(t.Comments) > 0 {
+				commentsByID[t.ID] = t.Comments
+			}
+		}
+		for i := range filtered {
+			if cs, ok := commentsByID[filtered[i].ID]; ok {
+				filtered[i].Comments = cs
+			}
+		}
+	}
+	return filtered, nil
 }
 
 // Get retrieves a single task by ID via bd show --json.
