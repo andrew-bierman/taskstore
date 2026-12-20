@@ -124,7 +124,7 @@ func handle(path string, req request) (any, *rpcError) {
 			RenameTask:     true,
 			MoveTask:       true,
 			DeleteTask:     false,
-			AtomicClaim:    false, // Set true if your backend enforces atomic compare-and-swap claims.
+			AtomicClaim:    atomicClaimSupported,
 			CrossHostClaim: false,
 			Metadata:       true,
 			MutableLabels:  true,
@@ -132,6 +132,12 @@ func handle(path string, req request) (any, *rpcError) {
 			ListComments:   false,
 		}, nil
 	}
+
+	unlock, err := lockStateFile(path)
+	if err != nil {
+		return nil, &rpcError{Code: "storage_error", Message: fmt.Sprintf("lock state: %v", err)}
+	}
+	defer unlock()
 
 	state, err := loadState(path)
 	if err != nil {
@@ -248,7 +254,7 @@ func handle(path string, req request) (any, *rpcError) {
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
-		if t.Status == "closed" || (t.Assignee != "" && req.Actor != "" && t.Assignee != req.Actor) || (t.Status == "in_progress" && t.Assignee != req.Actor) {
+		if t.Status == "closed" || (t.Assignee != "" && t.Assignee != req.Actor) || (t.Status == "in_progress" && (req.Actor == "" || t.Assignee != req.Actor)) {
 			return nil, &rpcError{Code: "lost_race", Message: fmt.Sprintf("task %s is %s (assignee %q)", t.ID, t.Status, t.Assignee)}
 		}
 		t.Status = "in_progress"
@@ -271,8 +277,8 @@ func handle(path string, req request) (any, *rpcError) {
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
-		if req.Actor != "" && t.Assignee != "" && t.Assignee != req.Actor {
-			return nil, &rpcError{Code: "not_owner", Message: fmt.Sprintf("task %s owned by %q", t.ID, t.Assignee)}
+		if t.Status != "in_progress" || (t.Assignee != "" && t.Assignee != req.Actor) {
+			return nil, &rpcError{Code: "not_owner", Message: fmt.Sprintf("task %s is %s (assignee %q)", t.ID, t.Status, t.Assignee)}
 		}
 		t.Status = "open"
 		t.State = "open"
@@ -294,7 +300,7 @@ func handle(path string, req request) (any, *rpcError) {
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
-		if t.Status != "in_progress" || (req.Actor != "" && t.Assignee != req.Actor) {
+		if t.Status != "in_progress" || (t.Assignee != "" && t.Assignee != req.Actor) {
 			return nil, &rpcError{Code: "not_owner", Message: fmt.Sprintf("task %s is %s (assignee %q)", t.ID, t.Status, t.Assignee)}
 		}
 		t.UpdatedAt = now
@@ -461,7 +467,7 @@ func checkGuards(t *issue, ifStatus, ifAssignee string) *rpcError {
 	if ifStatus != "" && t.Status != ifStatus {
 		return &rpcError{Code: "lost_race", Message: fmt.Sprintf("status %q != %q", t.Status, ifStatus)}
 	}
-	if ifAssignee != "" && t.Assignee != ifAssignee {
+	if t.Assignee != ifAssignee {
 		return &rpcError{Code: "lost_race", Message: fmt.Sprintf("assignee %q != %q", t.Assignee, ifAssignee)}
 	}
 	return nil
@@ -541,11 +547,20 @@ func saveState(path string, state *storeState) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func writeError(code, msg string) {
