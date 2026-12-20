@@ -1,0 +1,8 @@
+{
+  "name": "taskstore-board-local-e2e",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@vercel/board": "0.87.1"
+  }
+}
