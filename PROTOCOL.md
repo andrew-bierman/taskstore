@@ -13,7 +13,7 @@ Each `TaskStore` call spawns one subprocess invocation:
 - **Request framing:** `taskstore` writes one UTF-8 JSON object followed by a newline (`\n`) to the child's `stdin` and closes `stdin`.
 - **Response framing:** The child writes one UTF-8 JSON object to `stdout` (leading and trailing whitespace is ignored) and exits.
 - **Diagnostics:** Write logs or diagnostics to `stderr`, never `stdout`. `stderr` is ignored on exit code `0` and included in the returned error if the process exits non-zero.
-- **Output limits:** `stdout` is capped at **16 MiB** and `stderr` at **1 MiB**. Exceeding either limit fails the call.
+- **Output limits:** `stdout` is capped at `Config.MaxOutputBytes` (defaults to **16 MiB**, returning an error matching `ErrOutputLimit` when exceeded) and `stderr` at **1 MiB**. Exceeding either limit fails the call.
 - **Exit status:** Exit `0` for both successful results and structured protocol errors (when `"error"` is populated in the JSON response). A non-zero exit code is treated as a transport failure (`*AdapterError{Category: "tracker_request"}`).
 - **Timeouts and cleanup:** Each call is bounded by `Config.Timeout` (default `30s`) and the caller's `context.Context`. On Unix, the subprocess runs in its own process group (`Setpgid: true`) and the entire process group receives `SIGKILL` on timeout, cancellation, or after exit (`WaitDelay: 1s`).
 
