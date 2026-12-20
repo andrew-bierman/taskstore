@@ -28,6 +28,14 @@ type Capabilities struct {
 	// CrossHostClaim reports that AtomicClaim holds for claimers on
 	// different machines, not only for processes sharing one workspace.
 	CrossHostClaim bool `json:"cross_host_claim"`
+	// Metadata reports whether GetMetadata, SetMetadata, and CreateInput.Metadata are supported.
+	Metadata bool `json:"metadata"`
+	// MutableLabels reports whether AddLabel and RemoveLabel are supported post-create.
+	MutableLabels bool `json:"mutable_labels"`
+	// Dependencies reports whether AddDependency and RemoveDependency are supported.
+	Dependencies bool `json:"dependencies"`
+	// ListComments reports whether Comments returns existing comments.
+	ListComments bool `json:"list_comments"`
 }
 
 // DependencyRef describes an edge between two tasks.

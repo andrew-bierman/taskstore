@@ -151,7 +151,10 @@ func (t *TK) Capabilities(ctx context.Context) (Capabilities, error) {
 	if _, _, _, err := runSubprocess(ctx, t.dir, t.bin, []string{"help"}, nil, t.timeout); err != nil {
 		return Capabilities{}, &AdapterError{Category: "tk_cli", Cause: err}
 	}
-	return Capabilities{}, nil
+	return Capabilities{
+		Dependencies: true,
+		ListComments: true,
+	}, nil
 }
 
 // List returns tasks across ready, blocked, and (when IncludeClosed is true) closed tickets.

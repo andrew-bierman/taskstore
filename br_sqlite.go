@@ -88,7 +88,13 @@ func (b *BRSQLite) Capabilities(ctx context.Context) (Capabilities, error) {
 	if _, _, _, err := runSubprocess(ctx, b.dir, b.bin, []string{"--version"}, nil, b.timeout); err != nil {
 		return Capabilities{}, &AdapterError{Category: "br_cli", Cause: err}
 	}
-	return Capabilities{RenameTask: true, AtomicClaim: true}, nil
+	return Capabilities{
+		RenameTask:    true,
+		AtomicClaim:   true,
+		MutableLabels: true,
+		Dependencies:  true,
+		ListComments:  true,
+	}, nil
 }
 
 // List returns tasks matching query from br list --json.

@@ -62,7 +62,15 @@ func (b *BDDolt) Capabilities(ctx context.Context) (Capabilities, error) {
 	if _, _, _, err := runSubprocess(ctx, b.dir, b.bin, []string{"--version"}, nil, b.timeout); err != nil {
 		return Capabilities{}, &AdapterError{Category: "bd_cli", Cause: err}
 	}
-	return Capabilities{RenameTask: true, AtomicClaim: true, CrossHostClaim: true}, nil
+	return Capabilities{
+		RenameTask:     true,
+		AtomicClaim:    true,
+		CrossHostClaim: true,
+		Metadata:       true,
+		MutableLabels:  true,
+		Dependencies:   true,
+		ListComments:   true,
+	}, nil
 }
 
 // List returns tasks matching query from bd list --json.

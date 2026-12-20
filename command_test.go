@@ -560,8 +560,19 @@ func TestCommandProtocolV1Lifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Capabilities: %v", err)
 	}
-	if !caps.RenameTask || !caps.MoveTask || !caps.DeleteTask || !caps.AtomicClaim || !caps.CrossHostClaim {
-		t.Fatalf("unexpected capabilities: %+v", caps)
+	wantCaps := Capabilities{
+		RenameTask:     true,
+		MoveTask:       true,
+		DeleteTask:     true,
+		AtomicClaim:    true,
+		CrossHostClaim: true,
+		Metadata:       true,
+		MutableLabels:  true,
+		Dependencies:   false,
+		ListComments:   false,
+	}
+	if caps != wantCaps {
+		t.Fatalf("unexpected capabilities: got %+v, want %+v", caps, wantCaps)
 	}
 
 	// Create validation

@@ -52,8 +52,15 @@ func TestE2EBRSQLiteRoundTripAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Capabilities: %v", err)
 	}
-	if !caps.RenameTask {
-		t.Fatalf("expected RenameTask capability")
+	wantCaps := Capabilities{
+		RenameTask:    true,
+		AtomicClaim:   true,
+		MutableLabels: true,
+		Dependencies:  true,
+		ListComments:  true,
+	}
+	if caps != wantCaps {
+		t.Fatalf("unexpected br-sqlite capabilities: got %+v, want %+v", caps, wantCaps)
 	}
 
 	p1 := 1
@@ -169,8 +176,21 @@ func TestE2EBDDoltRoundTrip(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	if _, err := store.Capabilities(ctx); err != nil {
+	caps, err := store.Capabilities(ctx)
+	if err != nil {
 		t.Fatalf("Capabilities: %v", err)
+	}
+	wantCaps := Capabilities{
+		RenameTask:     true,
+		AtomicClaim:    true,
+		CrossHostClaim: true,
+		Metadata:       true,
+		MutableLabels:  true,
+		Dependencies:   true,
+		ListComments:   true,
+	}
+	if caps != wantCaps {
+		t.Fatalf("unexpected bd-dolt capabilities: got %+v, want %+v", caps, wantCaps)
 	}
 	p1 := 1
 	task, err := store.Create(ctx, CreateInput{Title: "Dolt task", Priority: &p1, Labels: []string{"dolt"}})
@@ -223,8 +243,16 @@ func TestE2ETKRoundTrip(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	if _, err := store.Capabilities(ctx); err != nil {
+	caps, err := store.Capabilities(ctx)
+	if err != nil {
 		t.Fatalf("Capabilities: %v", err)
+	}
+	wantCaps := Capabilities{
+		Dependencies: true,
+		ListComments: true,
+	}
+	if caps != wantCaps {
+		t.Fatalf("unexpected tk capabilities: got %+v, want %+v", caps, wantCaps)
 	}
 	p2 := 2
 	blocker, err := store.Create(ctx, CreateInput{Title: "TK blocker", Priority: &p2})
