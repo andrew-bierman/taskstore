@@ -63,3 +63,7 @@ locks and storage format.
   behavior.
 - Verify `gofmt -l .` is empty and `go test -race ./...`, `go vet ./...`, and
   `CGO_ENABLED=0 go build ./...` pass before opening a pull request.
+
+## Releases
+
+Maintainers cut releases by tagging `main`; see [`RELEASING.md`](RELEASING.md).

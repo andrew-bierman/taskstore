@@ -54,3 +54,5 @@ Initial public release (`v0.1.0`) candidate.
     `examples/beads-migration`, and pure-stdlib `examples/custom-adapter`),
     `PROTOCOL.md`, `SECURITY.md`, `CONTRIBUTING.md`, MIT `LICENSE`, and
     adapter contract + real backend E2E test suites in CI.
+
+[Unreleased]: https://github.com/andrew-bierman/taskstore/commits/main
