@@ -1083,7 +1083,7 @@ func TestBoardHTTPWireHeadersRedirectsErrorsAndCaps(t *testing.T) {
 		defer srv.Close()
 
 		headers := map[string]string{
-			"X-Custom":          "val",
+			"X-Custom":            "val",
 			"cf-access-client-id": "stale-from-map", // must be overridden deterministically by CFAccessClientID
 		}
 		store, err := Open(Config{
