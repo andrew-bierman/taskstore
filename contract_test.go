@@ -1148,6 +1148,16 @@ func runTaskStoreContract(t *testing.T, newStore func(t *testing.T, actor string
 			if err != nil || val != "a=b=c" {
 				t.Fatalf("GetMetadata(expr) = (%q, %v), want (%q, nil)", val, err, "a=b=c")
 			}
+
+			// ListQuery.Metadata filters matching tasks and excludes non-matches.
+			matched, err := storeA.List(ctx, ListQuery{Metadata: map[string]string{"origin": "contract", "expr": "a=b=c"}})
+			if err != nil || !containsTaskID(matched, task.ID) {
+				t.Fatalf("List(Metadata match) = %+v, %v; want %s", matched, err, task.ID)
+			}
+			unmatched, err := storeA.List(ctx, ListQuery{Metadata: map[string]string{"origin": "no-such-value"}})
+			if err != nil || len(unmatched) != 0 {
+				t.Fatalf("List(Metadata mismatch) = %+v, %v; want empty", unmatched, err)
+			}
 		} else {
 			if _, err := storeA.Create(ctx, CreateInput{
 				Title:    "Metadata unsupported",
@@ -1335,7 +1345,7 @@ func TestContractAdapters(t *testing.T) {
 		t.Setenv("TASKSTORE_CONTRACT_CLI_MODE", "tk")
 		t.Setenv("TASKSTORE_CONTRACT_STATE", statePath)
 
-		runTaskStoreContract(t, func(t *testing.T, actor string) TaskStore {
+		newTK := func(t *testing.T, actor string) TaskStore {
 			t.Helper()
 			s, err := Open(Config{
 				Adapter: AdapterTK,
@@ -1348,6 +1358,31 @@ func TestContractAdapters(t *testing.T) {
 				t.Fatalf("Open tk(%s): %v", actor, err)
 			}
 			return s
+		}
+		runTaskStoreContract(t, newTK)
+
+		// Verify TK.Update supports status transitions via tk status.
+		t.Run("update_status", func(t *testing.T) {
+			ctx := context.Background()
+			s := newTK(t, "actor-a")
+			task, err := s.Create(ctx, CreateInput{Title: "Status update ticket"})
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			inProg := StatusInProgress
+			updated, err := s.Update(ctx, task.ID, UpdateInput{Status: &inProg})
+			if err != nil || updated.Status != StatusInProgress {
+				t.Fatalf("Update(Status=in_progress) = %+v, %v", updated, err)
+			}
+			got, err := s.Get(ctx, task.ID)
+			if err != nil || got.Status != StatusInProgress {
+				t.Fatalf("Get after Update status = %+v, %v", got, err)
+			}
+			open := StatusOpen
+			reopened, err := s.Update(ctx, task.ID, UpdateInput{Status: &open})
+			if err != nil || reopened.Status != StatusOpen {
+				t.Fatalf("Update(Status=open) = %+v, %v", reopened, err)
+			}
 		})
 	})
 

@@ -9,6 +9,8 @@ import (
 	"syscall"
 )
 
+const supportsProcessGroupKill = true
+
 func processExists(pid int) bool {
 	if pid <= 0 {
 		return false

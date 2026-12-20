@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -46,7 +47,10 @@ func runFakeCLI(mode string, args []string) int {
 			failCount, _ := strconv.Atoi(failCountStr)
 			if count <= failCount {
 				if ready := os.Getenv("TASKSTORE_FAKE_CLI_READY_FILE"); ready != "" {
-					_ = os.WriteFile(ready, []byte(strconv.Itoa(count)), 0o600)
+					tmp := ready + ".tmp"
+					if os.WriteFile(tmp, []byte(strconv.Itoa(count)), 0o600) == nil {
+						_ = os.Rename(tmp, ready)
+					}
 				}
 				if msg := os.Getenv("TASKSTORE_FAKE_CLI_ERR_MSG"); msg != "" {
 					fmt.Fprintln(os.Stderr, msg)
@@ -642,16 +646,33 @@ func TestBRSQLiteTransientLockRetry(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		defer func() {
+			close(done)
+			wg.Wait()
+		}()
+
 		go func() {
+			defer wg.Done()
 			deadline := time.Now().Add(3 * time.Second)
 			for time.Now().Before(deadline) {
-				if raw, err := os.ReadFile(readyFile); err == nil && strings.TrimSpace(string(raw)) != "" {
-					// Small delay so br.run enters the backoff select after attempt 1 returns.
-					time.Sleep(15 * time.Millisecond)
+				if raw, err := os.ReadFile(readyFile); err == nil && strings.TrimSpace(string(raw)) == "2" {
+					// Wait briefly after attempt 2 fails so br.run enters the 60-100ms backoff select.
+					select {
+					case <-done:
+						return
+					case <-time.After(15 * time.Millisecond):
+					}
 					cancel()
 					return
 				}
-				time.Sleep(5 * time.Millisecond)
+				select {
+				case <-done:
+					return
+				case <-time.After(5 * time.Millisecond):
+				}
 			}
 			cancel()
 		}()
@@ -1003,14 +1024,28 @@ func TestAdaptersTimeoutAndCancelWrapAdapterError(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+
+			done := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(1)
+			defer func() {
+				close(done)
+				wg.Wait()
+			}()
+
 			go func() {
+				defer wg.Done()
 				deadline := time.Now().Add(3 * time.Second)
 				for time.Now().Before(deadline) {
 					if _, err := os.Stat(readyFile); err == nil {
 						cancel()
 						return
 					}
-					time.Sleep(5 * time.Millisecond)
+					select {
+					case <-done:
+						return
+					case <-time.After(5 * time.Millisecond):
+					}
 				}
 				cancel()
 			}()

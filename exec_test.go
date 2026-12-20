@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -201,19 +200,24 @@ func TestRunSubprocessCaptureAndExitCode(t *testing.T) {
 	})
 }
 
-func TestRunSubprocessTimeoutKillsProcessGroup(t *testing.T) {
+func TestRunSubprocessTimeoutAndProcessGroupCleanup(t *testing.T) {
 	t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "grandchild.pid")
+
+	args := []string{execHelperFlag, "sleep"}
+	if supportsProcessGroupKill {
+		args = []string{execHelperFlag, "spawn-child-and-sleep", pidFile}
+	}
 
 	start := time.Now()
 	_, _, code, err := runSubprocess(
 		context.Background(),
 		dir,
 		os.Args[0],
-		[]string{execHelperFlag, "spawn-child-and-sleep", pidFile},
+		args,
 		nil,
-		400*time.Millisecond,
+		1*time.Second,
 	)
 	elapsed := time.Since(start)
 
@@ -227,7 +231,7 @@ func TestRunSubprocessTimeoutKillsProcessGroup(t *testing.T) {
 		t.Fatalf("runSubprocess hung for %v waiting on child process group", elapsed)
 	}
 
-	if runtime.GOOS != "windows" {
+	if supportsProcessGroupKill {
 		rawPID, readErr := os.ReadFile(pidFile)
 		if readErr != nil {
 			t.Fatalf("expected grandchild pid file to be written before timeout: %v", readErr)
@@ -254,14 +258,27 @@ func TestRunSubprocessCallerContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	defer func() {
+		close(done)
+		wg.Wait()
+	}()
+
 	go func() {
+		defer wg.Done()
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
 			if _, err := os.Stat(readyFile); err == nil {
 				cancel()
 				return
 			}
-			time.Sleep(5 * time.Millisecond)
+			select {
+			case <-done:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
 		}
 		cancel()
 	}()
@@ -304,8 +321,14 @@ func TestRunSubprocessOutputCaps(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error when stdout exceeds maxOutputBytes")
 		}
-		if len(stdout) > maxOutputBytes {
-			t.Fatalf("captured stdout %d bytes exceeds cap %d", len(stdout), maxOutputBytes)
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stdout cap test timed out instead of hitting cap: %v", err)
+		}
+		if !strings.Contains(err.Error(), "exceeds") && !strings.Contains(err.Error(), "broken pipe") {
+			t.Fatalf("unexpected stdout cap error: %v", err)
+		}
+		if len(stdout) > maxOutputBytes || len(stdout) < maxOutputBytes-64*1024 {
+			t.Fatalf("captured stdout %d bytes outside expected cap range [%d, %d]", len(stdout), maxOutputBytes-64*1024, maxOutputBytes)
 		}
 	})
 
@@ -322,8 +345,14 @@ func TestRunSubprocessOutputCaps(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error when stderr exceeds 1 MiB cap")
 		}
-		if len(stderr) > stderrCap {
-			t.Fatalf("captured stderr %d bytes exceeds cap %d", len(stderr), stderrCap)
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stderr cap test timed out instead of hitting cap: %v", err)
+		}
+		if !strings.Contains(err.Error(), "exceeds") && !strings.Contains(err.Error(), "broken pipe") {
+			t.Fatalf("unexpected stderr cap error: %v", err)
+		}
+		if len(stderr) > stderrCap || len(stderr) < stderrCap-64*1024 {
+			t.Fatalf("captured stderr %d bytes outside expected cap range [%d, %d]", len(stderr), stderrCap-64*1024, stderrCap)
 		}
 	})
 }

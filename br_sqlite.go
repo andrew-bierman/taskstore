@@ -49,12 +49,15 @@ func (b *BRSQLite) run(ctx context.Context, args ...string) ([]byte, error) {
 		if err == nil {
 			return stdout, nil
 		}
+		if ctx.Err() != nil {
+			return nil, &AdapterError{Category: "br_cli", Cause: ctx.Err()}
+		}
 		msg := strings.ToLower(strings.TrimSpace(string(stderr) + " " + string(stdout) + " " + err.Error()))
-		if isTransientBRLock(msg) && attempt < maxAttempts-1 && ctx.Err() == nil {
+		if isTransientBRLock(msg) && attempt < maxAttempts-1 {
 			backoff := time.Duration(30*(1<<attempt)+rand.IntN(40)) * time.Millisecond
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, &AdapterError{Category: "br_cli", Cause: ctx.Err()}
 			case <-time.After(backoff):
 				continue
 			}

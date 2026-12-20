@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+const supportsProcessGroupKill = false
+
 func processExists(_ int) bool {
 	return false
 }
