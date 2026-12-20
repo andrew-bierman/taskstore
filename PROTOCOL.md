@@ -212,6 +212,7 @@ Passed inside `params.query` to `dispatchable`. Empty fields are omitted on the 
 | `Comments` | Not in v1 (returns `ErrUnsupported` client-side) |
 | `GetMetadata` | `get_metadata` |
 | `SetMetadata` | `put_metadata` |
+| `Revision` (`Revisioner`) | `revision` *(optional)* |
 
 ---
 
@@ -237,7 +238,8 @@ Returns the adapter's runtime feature flags.
     "metadata": true,
     "mutable_labels": true,
     "dependencies": false,
-    "list_comments": false
+    "list_comments": false,
+    "revision": true
   }
 }
 ```

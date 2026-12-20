@@ -12,7 +12,7 @@ speaking a small JSON protocol over stdio—so your application can switch
 trackers through configuration instead of rewriting CLI or HTTP wrappers.
 
 It requires Go 1.23+, is pure Go (`CGO_ENABLED=0`), and never opens a tracker's
-database files directly.
+database engine or acquires backend write locks directly.
 
 > **Status:** pre-1.0. Pin a version and expect breaking changes between minor
 > releases.
@@ -44,11 +44,12 @@ database files directly.
 
 Two core invariants keep adapters predictable:
 
-1. **Each backend owns its locks and storage.** Built-in CLI adapters always
-   shell out to the tracker's own CLI rather than opening SQLite or Dolt files
-   directly, while `board` communicates over `@vercel/board`'s HTTP API or an
-   injected `BoardBackend`. Each backend retains full control over write locks,
-   schema migrations, and crash recovery.
+1. **Each backend owns its locks and storage.** Built-in CLI adapters delegate
+   all mutations and queries to the tracker's own CLI (using read-only file
+   metadata/header inspection only for `Revisioner` change detection), while
+   `board` communicates over `@vercel/board`'s HTTP API or an injected
+   `BoardBackend`. Each backend retains full control over write locks, schema
+   migrations, and crash recovery.
 2. **Runtime capability discovery.** Trackers differ in what they support
    (atomic claims, cross-host coordination, metadata, mutable labels, cheap
    store-level change detection via `Revisioner`, etc.). Call `Capabilities(ctx)`

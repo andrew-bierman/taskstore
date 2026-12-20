@@ -19,11 +19,12 @@
 // # Pure-Go CLI, Stdio, and HTTP Model
 //
 // This package is pure Go with no CGo dependencies. Rather than opening
-// backend databases or ticket files directly, CLI and command adapters delegate
-// reads and mutations to subprocesses with bounded timeouts and process-group
-// cleanup, while [Board] communicates over HTTP or an injected [BoardBackend].
-// Backends remain the sole owners of their storage formats, write locks, and
-// concurrency invariants.
+// backend database engines or mutating storage files directly, CLI and command
+// adapters delegate reads and mutations to subprocesses with bounded timeouts
+// and process-group cleanup (performing only lock-free, read-only metadata and
+// header inspection for [Revisioner]), while [Board] communicates over HTTP or
+// an injected [BoardBackend]. Backends remain the sole owners of their storage
+// formats, write locks, and concurrency invariants.
 //
 // # Capability Discovery
 //
