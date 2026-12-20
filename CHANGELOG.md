@@ -8,7 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Initial public release (`v0.1.0`) candidate.
+## [0.1.0] - 2026-12-20
+
+Initial public release (`v0.1.0`).
 
 ### Added
 
@@ -55,4 +57,5 @@ Initial public release (`v0.1.0`) candidate.
     `PROTOCOL.md`, `SECURITY.md`, `CONTRIBUTING.md`, MIT `LICENSE`, and
     adapter contract + real backend E2E test suites in CI.
 
-[Unreleased]: https://github.com/andrew-bierman/taskstore/commits/main
+[Unreleased]: https://github.com/andrew-bierman/taskstore/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/andrew-bierman/taskstore/releases/tag/v0.1.0
