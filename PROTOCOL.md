@@ -8,12 +8,14 @@ The `command` adapter (`taskstore.AdapterCommand`) lets any executable act as a 
 
 Each `TaskStore` call spawns one subprocess invocation:
 
-- **Invocation:** `taskstore` executes `Config.Command[0]` with `Config.Command[1:]` directly via `os/exec` (no shell). Relative executable paths containing a path separator are resolved against `Config.Path`, then checked with `exec.LookPath`. Any element containing a NUL byte (`\x00`) is rejected with `ErrInvalidConfig`.
+- **Invocation:** `taskstore` executes `Config.Command[0]` with `Config.Command[1:]` directly via `os/exec` (no shell). Relative executable paths containing a path separator are resolved against `Config.Path`; bare executable names are resolved against the effective `PATH` after `Config.Env`, `Config.EnvAllow`, and `Config.EnvScrub` (failing closed with `ErrInvalidConfig` if `PATH` is empty or scrubbed). Any element containing a NUL byte (`\x00`) is rejected with `ErrInvalidConfig`.
 - **Working directory:** Set to `Config.Path` (defaults to `.`).
 - **Request framing:** `taskstore` writes one UTF-8 JSON object followed by a newline (`\n`) to the child's `stdin` and closes `stdin`.
 - **Response framing:** The child writes one UTF-8 JSON object to `stdout` (leading and trailing whitespace is ignored) and exits.
 - **Diagnostics:** Write logs or diagnostics to `stderr`, never `stdout`. `stderr` is ignored on exit code `0` and included in the returned error if the process exits non-zero.
 - **Output limits:** `stdout` is capped at `Config.MaxOutputBytes` (defaults to **16 MiB**) and `stderr` at **1 MiB**. Exceeding either limit fails the call with an error matching `ErrOutputLimit`.
+- **Read-only mode:** When `Config.ReadOnly` is `true`, all mutating `TaskStore` methods fail closed with `ErrReadOnly` without spawning the subprocess; only `capabilities`, `dispatchable`, `get_metadata`, and `revision` may be invoked.
+- **Environment isolation:** `Config.Env`, `Config.EnvAllow`, and `Config.EnvScrub` control the child process environment (and bare-binary `PATH` lookup).
 - **Exit status:** Exit `0` for both successful results and structured protocol errors (when `"error"` is populated in the JSON response). A non-zero exit code is treated as a transport failure (`*AdapterError{Category: "tracker_request"}`).
 - **Timeouts and cleanup:** Each call is bounded by `Config.Timeout` (default `30s`) and the caller's `context.Context`. On Unix, the subprocess runs in its own process group (`Setpgid: true`) and the entire process group receives `SIGKILL` on timeout, cancellation, or after exit (`WaitDelay: 1s`).
 
@@ -88,7 +90,7 @@ Pay attention to field casing: `Capabilities` uses `snake_case`, while `Issue` a
 
 ### `Capabilities`
 
-Returned by `capabilities`. All fields are booleans and default to `false` if omitted.
+Returned by `capabilities`. All fields are booleans. For backward compatibility with legacy 5-key v1 adapters, omitted fields default to `false` **except** `metadata` (defaults to `true` when omitted; return `"metadata": false` explicitly if unsupported) and `mutable_labels` (defaults to `move_task` when omitted, and is always clamped to `mutable_labels && move_task`). Because protocol v1 does not define dependency mutation, comment listing, or bulk comment RPCs, `dependencies`, `list_comments`, and `bulk_comments` are ignored on the wire and always clamped to `false`.
 
 ```json
 {
@@ -99,24 +101,22 @@ Returned by `capabilities`. All fields are booleans and default to `false` if om
   "cross_host_claim": false,
   "metadata": true,
   "mutable_labels": true,
-  "dependencies": false,
-  "list_comments": false,
   "revision": true
 }
 ```
 
 | Field | Description |
 | --- | --- |
-| `rename_task` | Adapter supports updating a task's title via `rename_task`. |
-| `move_task` | Adapter supports label/lane moves via `move_task`. |
-| `delete_task` | Adapter supports task deletion. |
-| `atomic_claim` | `claim` is decided atomically by the backend in one step, preventing two concurrent callers from both winning. |
-| `cross_host_claim` | `atomic_claim` holds across claimers on different machines, not just processes sharing one local workspace. |
-| `metadata` | Adapter supports `get_metadata` and `put_metadata`. |
-| `mutable_labels` | Adapter supports post-create label mutations (`AddLabel` / `RemoveLabel` via `move_task`). |
-| `dependencies` | Adapter supports dependency queries/edges. |
-| `list_comments` | Adapter supports listing comments. |
-| `revision` | Adapter supports cheap store-level revision tokens via `revision` (`Revisioner`). |
+| `rename_task` | Adapter supports updating a task's title via `rename_task` (default `false`). |
+| `move_task` | Adapter supports label/lane moves via `move_task` (default `false`). |
+| `delete_task` | Adapter supports task deletion (default `false`). |
+| `atomic_claim` | `claim` is decided atomically by the backend in one step, preventing two concurrent callers from both winning (default `false`). |
+| `cross_host_claim` | `atomic_claim` holds across claimers on different machines, not just processes sharing one local workspace (default `false`). |
+| `metadata` | Adapter supports `get_metadata` and `put_metadata` (defaults to `true` when omitted; set to `false` explicitly if unsupported). |
+| `mutable_labels` | Adapter supports post-create label mutations via `move_task` (defaults to `move_task` when omitted; clamped to `mutable_labels && move_task`). |
+| `revision` | Adapter supports cheap store-level revision tokens via `revision` (`Revisioner`; default `false`). |
+
+*(In protocol v1, `Capabilities.Dependencies`, `Capabilities.ListComments`, and `Capabilities.BulkComments` are always clamped to `false` regardless of JSON fields sent by the adapter; read-only blockers are still exposed via `Issue.BlockedBy`.)*
 
 ### `Issue`
 
@@ -240,8 +240,6 @@ Returns the adapter's runtime feature flags.
     "cross_host_claim": false,
     "metadata": true,
     "mutable_labels": true,
-    "dependencies": false,
-    "list_comments": false,
     "revision": true
   }
 }
