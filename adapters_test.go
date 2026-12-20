@@ -1110,6 +1110,23 @@ func TestBRSQLiteListShowNotFoundFallback(t *testing.T) {
 	if len(byID["t-gone"].BlockedBy) != 0 {
 		t.Fatalf("t-gone.BlockedBy = %+v, want empty", byID["t-gone"].BlockedBy)
 	}
+
+	calls := readFakeCLILog(t, logPath)
+	if len(calls) != 4 {
+		t.Fatalf("expected 4 br calls (list, batched show, 2x dep list), got %d: %v", len(calls), calls)
+	}
+	if calls[0][0] != "list" {
+		t.Fatalf("call 0 = %v, want list", calls[0])
+	}
+	if len(calls[1]) < 3 || calls[1][0] != "show" || calls[1][1] != "t-alive" || calls[1][2] != "t-gone" {
+		t.Fatalf("call 1 = %v, want batched show t-alive t-gone", calls[1])
+	}
+	if len(calls[2]) < 3 || calls[2][0] != "dep" || calls[2][1] != "list" || calls[2][2] != "t-alive" {
+		t.Fatalf("call 2 = %v, want dep list t-alive", calls[2])
+	}
+	if len(calls[3]) < 3 || calls[3][0] != "dep" || calls[3][1] != "list" || calls[3][2] != "t-gone" {
+		t.Fatalf("call 3 = %v, want dep list t-gone", calls[3])
+	}
 }
 
 func TestReadBRJSONLDependenciesLargeLineAndCountMismatch(t *testing.T) {

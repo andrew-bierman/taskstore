@@ -12,21 +12,21 @@ import (
 )
 
 type rawBeadsIssue struct {
-	ID          string            `json:"id"`
-	Title       string            `json:"title"`
-	Description string            `json:"description"`
-	Status      string            `json:"status"`
-	IssueType   string            `json:"issue_type"`
-	Priority    int               `json:"priority"`
-	Assignee    string            `json:"assignee"`
-	Owner       string            `json:"owner"`
-	Labels      []string          `json:"labels"`
-	Metadata    map[string]string `json:"metadata"`
-	Revision    string            `json:"revision"`
-	CloseReason string            `json:"close_reason"`
-	CreatedAt   string            `json:"created_at"`
-	UpdatedAt   string            `json:"updated_at"`
-	ClosedAt    string            `json:"closed_at"`
+	ID              string            `json:"id"`
+	Title           string            `json:"title"`
+	Description     string            `json:"description"`
+	Status          string            `json:"status"`
+	IssueType       string            `json:"issue_type"`
+	Priority        int               `json:"priority"`
+	Assignee        string            `json:"assignee"`
+	Owner           string            `json:"owner"`
+	Labels          []string          `json:"labels"`
+	Metadata        map[string]string `json:"metadata"`
+	Revision        string            `json:"revision"`
+	CloseReason     string            `json:"close_reason"`
+	CreatedAt       string            `json:"created_at"`
+	UpdatedAt       string            `json:"updated_at"`
+	ClosedAt        string            `json:"closed_at"`
 	DeferUntil      string            `json:"defer_until"`
 	BlockedBy       []rawBeadsDep     `json:"blocked_by"`
 	Deps            []rawBeadsDep     `json:"dependencies"`
@@ -157,9 +157,9 @@ func rawDepsToRefs(deps []rawBeadsDep) []DependencyRef {
 		if id == "" {
 			continue
 		}
-		typ := d.Type
+		typ := d.DepType
 		if typ == "" {
-			typ = d.DepType
+			typ = d.Type
 		}
 		refs = append(refs, DependencyRef{ID: id, Title: d.Title, Type: typ})
 	}

@@ -375,10 +375,22 @@ func TestE2EBRSQLiteListDependencies(t *testing.T) {
 		}
 
 		// Call List twice (second call uses cached jsonlPath) and verify open-only too.
+		brStore, ok := store.(*BRSQLite)
+		if !ok {
+			t.Fatalf("expected *BRSQLite, got %T", store)
+		}
 		for call := 0; call < 2; call++ {
 			listed, err := store.List(ctx, ListQuery{IncludeClosed: true})
 			if err != nil {
 				t.Fatalf("List call %d: %v", call, err)
+			}
+			if call == 0 {
+				brStore.jsonlMu.Lock()
+				cachedPath := brStore.jsonlPath
+				brStore.jsonlMu.Unlock()
+				if cachedPath != jsonlPath {
+					t.Fatalf("expected JSONL fast path to cache %q, got %q", jsonlPath, cachedPath)
+				}
 			}
 			if len(listed) != totalIssues {
 				t.Fatalf("List call %d returned %d tasks, want %d", call, len(listed), totalIssues)
@@ -494,6 +506,16 @@ func TestE2EBRSQLiteListDependencies(t *testing.T) {
 		listed, err := store.List(ctx, ListQuery{IncludeClosed: true})
 		if err != nil {
 			t.Fatalf("List on dirty DB: %v", err)
+		}
+		brStore, ok := store.(*BRSQLite)
+		if !ok {
+			t.Fatalf("expected *BRSQLite, got %T", store)
+		}
+		brStore.jsonlMu.Lock()
+		cachedPath := brStore.jsonlPath
+		brStore.jsonlMu.Unlock()
+		if cachedPath != "" {
+			t.Fatalf("expected dirty DB to short-circuit JSONL fast path, but jsonlPath=%q was cached", cachedPath)
 		}
 		for _, task := range listed {
 			assertDepRefsEqual(t, task.BlockedBy, wantByID[task.ID])
