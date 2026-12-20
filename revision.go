@@ -71,8 +71,12 @@ func resolveRelativePath(baseDir, p string) string {
 // subprocess. It honors BEADS_DIR, walks upward from dir looking for .beads,
 // and follows a single .beads/redirect file when present.
 func findBeadsDir(dir string) (string, bool) {
+	return findBeadsDirWithEnv(dir, envPolicy{})
+}
+
+func findBeadsDirWithEnv(dir string, env envPolicy) (string, bool) {
 	baseDir := resolveWorkDir(dir)
-	if envDir := strings.TrimSpace(os.Getenv("BEADS_DIR")); envDir != "" {
+	if envDir := strings.TrimSpace(env.getenv("BEADS_DIR")); envDir != "" {
 		candidate := resolveRelativePath(baseDir, envDir)
 		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
 			return followBeadsRedirect(candidate), true
@@ -144,8 +148,8 @@ func readFileCapped(path string, maxBytes int64) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, maxBytes))
 }
 
-func isEnvTruthy(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+func isEnvTruthy(env envPolicy, name string) bool {
+	switch strings.ToLower(strings.TrimSpace(env.getenv(name))) {
 	case "1", "true", "yes", "on":
 		return true
 	default:
@@ -177,8 +181,12 @@ type brRevisionPaths struct {
 }
 
 func resolveBRRevisionPaths(dir string) (brRevisionPaths, bool) {
+	return resolveBRRevisionPathsWithEnv(dir, envPolicy{})
+}
+
+func resolveBRRevisionPathsWithEnv(dir string, env envPolicy) (brRevisionPaths, bool) {
 	baseDir := resolveWorkDir(dir)
-	if envDB := strings.TrimSpace(os.Getenv("BEADS_DB")); envDB != "" {
+	if envDB := strings.TrimSpace(env.getenv("BEADS_DB")); envDB != "" {
 		dbPath := resolveRelativePath(baseDir, envDB)
 		if isRegularFile(dbPath) {
 			beadsDir := filepath.Dir(dbPath)
@@ -197,7 +205,7 @@ func resolveBRRevisionPaths(dir string) (brRevisionPaths, bool) {
 		return brRevisionPaths{}, false
 	}
 
-	beadsDir, ok := findBeadsDir(baseDir)
+	beadsDir, ok := findBeadsDirWithEnv(baseDir, env)
 	if !ok {
 		return brRevisionPaths{}, false
 	}
@@ -261,14 +269,18 @@ func computeBRSQLiteRevision(paths brRevisionPaths) (string, error) {
 // It returns ok=false (with a diagnostic reason) when no local manifest exists
 // or when the tracker is configured to use a remote or shared Dolt server.
 func resolveBDDoltManifests(dir string) ([]string, string, bool) {
-	if isEnvTruthy("BEADS_DOLT_SHARED_SERVER") {
+	return resolveBDDoltManifestsWithEnv(dir, envPolicy{})
+}
+
+func resolveBDDoltManifestsWithEnv(dir string, env envPolicy) ([]string, string, bool) {
+	if isEnvTruthy(env, "BEADS_DOLT_SHARED_SERVER") {
 		return nil, "bd-dolt shared server mode does not support local revision", false
 	}
-	if envHost := strings.TrimSpace(os.Getenv("BEADS_DOLT_SERVER_HOST")); envHost != "" && !isLoopbackHost(envHost) {
+	if envHost := strings.TrimSpace(env.getenv("BEADS_DOLT_SERVER_HOST")); envHost != "" && !isLoopbackHost(envHost) {
 		return nil, "bd-dolt remote Dolt server does not support local revision", false
 	}
 
-	beadsDir, ok := findBeadsDir(dir)
+	beadsDir, ok := findBeadsDirWithEnv(dir, env)
 	if !ok {
 		return nil, "bd-dolt local manifest not found", false
 	}
@@ -278,12 +290,12 @@ func resolveBDDoltManifests(dir string) ([]string, string, bool) {
 	}
 
 	dbName := strings.TrimSpace(meta.DoltDatabase)
-	if envDB := strings.TrimSpace(os.Getenv("BEADS_DOLT_SERVER_DATABASE")); envDB != "" {
+	if envDB := strings.TrimSpace(env.getenv("BEADS_DOLT_SERVER_DATABASE")); envDB != "" {
 		dbName = envDB
 	}
 
 	var roots []string
-	if envDataDir := strings.TrimSpace(os.Getenv("BEADS_DOLT_DATA_DIR")); envDataDir != "" {
+	if envDataDir := strings.TrimSpace(env.getenv("BEADS_DOLT_DATA_DIR")); envDataDir != "" {
 		roots = []string{resolveRelativePath(resolveWorkDir(dir), envDataDir)}
 	} else if dataDir := strings.TrimSpace(meta.DoltDataDir); dataDir != "" {
 		roots = []string{resolveRelativePath(beadsDir, dataDir)}
@@ -374,8 +386,12 @@ func computeBDDoltRevision(manifests []string) (string, error) {
 }
 
 func resolveTKTicketsDir(dir string) string {
+	return resolveTKTicketsDirWithEnv(dir, envPolicy{})
+}
+
+func resolveTKTicketsDirWithEnv(dir string, env envPolicy) string {
 	baseDir := resolveWorkDir(dir)
-	if envDir := strings.TrimSpace(os.Getenv("TICKETS_DIR")); envDir != "" {
+	if envDir := strings.TrimSpace(env.getenv("TICKETS_DIR")); envDir != "" {
 		return resolveRelativePath(baseDir, envDir)
 	}
 	cur := baseDir
@@ -394,7 +410,11 @@ func resolveTKTicketsDir(dir string) string {
 }
 
 func computeTKRevision(dir string) (string, error) {
-	ticketsDir := resolveTKTicketsDir(dir)
+	return computeTKRevisionWithEnv(dir, envPolicy{})
+}
+
+func computeTKRevisionWithEnv(dir string, env envPolicy) (string, error) {
+	ticketsDir := resolveTKTicketsDirWithEnv(dir, env)
 	h := sha256.New()
 	hashString(h, "tk:v1")
 

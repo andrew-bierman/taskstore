@@ -30,6 +30,10 @@ const (
 // DefaultTimeout is applied to CLI, command subprocess, and HTTP requests when Config.Timeout <= 0.
 const DefaultTimeout = 30 * time.Second
 
+// DefaultMaxOutputBytes is the default stdout byte limit for subprocess
+// adapters (16 MiB) when Config.MaxOutputBytes <= 0.
+const DefaultMaxOutputBytes = 16 << 20
+
 // Config selects and configures a [TaskStore] backend.
 type Config struct {
 	// Adapter selects the backend implementation; an empty value defaults to AdapterBRSQLite.
@@ -44,6 +48,27 @@ type Config struct {
 	Actor string `yaml:"actor,omitempty" json:"actor,omitempty"`
 	// Timeout bounds each subprocess or HTTP invocation; values <= 0 default to DefaultTimeout.
 	Timeout time.Duration `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	// ReadOnly blocks every mutating TaskStore method with [ErrReadOnly] before
+	// invoking the backend, and enables read-only CLI flags where supported
+	// (`--readonly` for bd-dolt, `--no-auto-import` for br-sqlite).
+	ReadOnly bool `yaml:"read_only,omitempty" json:"read_only,omitempty"`
+	// Env optionally replaces the subprocess environment (passed as cmd.Env)
+	// when non-nil. An empty non-nil slice ([]string{}) starts subprocesses
+	// with an empty environment. When nil, subprocesses inherit os.Environ()
+	// filtered by EnvAllow and EnvScrub.
+	Env []string `yaml:"env,omitempty" json:"env,omitempty"`
+	// EnvAllow, when non-empty and Env is nil, restricts inherited environment
+	// variables to exact names or trailing-"*" prefixes (for example, "PATH",
+	// "HOME", "LC_*") before applying EnvScrub. Ignored when Env is non-nil.
+	EnvAllow []string `yaml:"env_allow,omitempty" json:"env_allow,omitempty"`
+	// EnvScrub removes matching environment variables (exact names or
+	// trailing-"*" prefixes, for example "BEADS_*", "BD_*") from the subprocess
+	// environment. Applied after EnvAllow, or to Env when Env is non-nil.
+	EnvScrub []string `yaml:"env_scrub,omitempty" json:"env_scrub,omitempty"`
+	// MaxOutputBytes caps captured subprocess stdout per call; values <= 0
+	// default to [DefaultMaxOutputBytes] (16 MiB). Exceeding the cap fails the
+	// call with an error matching [ErrOutputLimit].
+	MaxOutputBytes int `yaml:"max_output_bytes,omitempty" json:"max_output_bytes,omitempty"`
 	// Board configures AdapterBoard (HTTP endpoint/credentials or direct BoardBackend injection).
 	Board *BoardConfig `yaml:"board,omitempty" json:"board,omitempty"`
 }
@@ -56,7 +81,8 @@ type FileConfig struct {
 
 // ResolveConfig returns a copy of cfg with defaults applied: an unset Adapter
 // resolves to [AdapterBRSQLite], a non-positive Timeout resolves to
-// [DefaultTimeout], and a blank Path resolves to ".".
+// [DefaultTimeout], a non-positive MaxOutputBytes resolves to
+// [DefaultMaxOutputBytes], and a blank Path resolves to ".".
 func ResolveConfig(cfg Config) Config {
 	cfg.Adapter = AdapterKind(strings.TrimSpace(string(cfg.Adapter)))
 	if cfg.Adapter == "" {
@@ -64,6 +90,9 @@ func ResolveConfig(cfg Config) Config {
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = DefaultTimeout
+	}
+	if cfg.MaxOutputBytes <= 0 {
+		cfg.MaxOutputBytes = DefaultMaxOutputBytes
 	}
 	if strings.TrimSpace(cfg.Path) == "" {
 		cfg.Path = "."

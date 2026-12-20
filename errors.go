@@ -19,6 +19,10 @@ var (
 	ErrUnsupported = errors.New("unsupported operation")
 	// ErrInvalidConfig indicates invalid or incomplete TaskStore configuration or input.
 	ErrInvalidConfig = errors.New("invalid taskstore config")
+	// ErrReadOnly indicates a mutating operation was attempted on a TaskStore opened with Config.ReadOnly.
+	ErrReadOnly = errors.New("store is read-only")
+	// ErrOutputLimit indicates subprocess stdout exceeded Config.MaxOutputBytes.
+	ErrOutputLimit = errors.New("subprocess output limit exceeded")
 )
 
 // LostRaceError reports a claim that failed because the task is no longer
