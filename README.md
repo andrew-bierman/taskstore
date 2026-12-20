@@ -59,10 +59,14 @@ Two core invariants keep adapters predictable:
 | `br-sqlite` *(default)* | `beads_rust` (`br`), SQLite | `br ... --json` | Yes | No | Yes | No | Yes | Yes | Yes |
 | `bd-dolt` | classic Beads (`bd`), Dolt | `bd ... --json` | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `tk` | `wedow/ticket` (`tk`), Markdown+YAML | `tk ...` | No | No | No | No | No | Yes | Yes |
-| `command` | Any executable (protocol v1) | JSON over stdin/stdout | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* |
+| `command` | Any executable (protocol v1) | JSON over stdin/stdout | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Read-only\* | No\* |
 
-\* The `command` adapter reports capabilities dynamically at runtime via the
-`capabilities` RPC method (including `MoveTask` and `DeleteTask`).
+\* The `command` adapter reports `AtomicClaim`, `CrossHostClaim`, `RenameTask`,
+`Metadata`, and `MutableLabels` (plus `MoveTask` and `DeleteTask`) dynamically
+at runtime via the `capabilities` RPC method. Protocol v1 exposes `Dependencies`
+read-only via `BlockedBy` (`AddDependency`/`RemoveDependency` return
+`ErrUnsupported`) and does not define comment listing (`Comments` returns
+`ErrUnsupported`).
 
 ## Quickstart
 
@@ -117,9 +121,12 @@ func main() {
 
 	claimed, err := store.Claim(ctx, created.ID)
 	if err != nil {
-		var lost *taskstore.LostRaceError
-		if errors.As(err, &lost) {
-			log.Fatalf("claim lost on %s to %q", lost.ID, lost.Owner)
+		if errors.Is(err, taskstore.ErrLostRace) {
+			var lost *taskstore.LostRaceError
+			if errors.As(err, &lost) && lost.Owner != "" {
+				log.Fatalf("claim lost on %s to %q", lost.ID, lost.Owner)
+			}
+			log.Fatalf("claim lost on %s: %v", created.ID, err)
 		}
 		log.Fatal(err)
 	}
@@ -217,10 +224,14 @@ If your Go tool currently shells out directly to `bd` or `br`, you can adopt
    worker and service packages instead of passing `exec.Command("bd", ...)`
    helpers around.
 3. **Use typed errors and `Capabilities`.** Replace stderr string matching with
-   `errors.As(err, &lost)` (`*LostRaceError`), `errors.Is(err, ErrNotFound)`,
-   and `errors.Is(err, ErrNotOwner)`. Check `caps := store.Capabilities(ctx)` or
-   `errors.Is(err, ErrUnsupported)` around optional features such as `Metadata`
-   or `MutableLabels`.
+   `errors.Is(err, taskstore.ErrLostRace)` (checking `var lost *taskstore.LostRaceError; errors.As(err, &lost) && lost.Owner != ""`
+   when you want the winning owner if known, since atomic CLI races and
+   `command` `lost_race` responses may return a wrapped `ErrLostRace`),
+   `errors.Is(err, taskstore.ErrNotFound)`, and
+   `errors.Is(err, taskstore.ErrNotOwner)`. Check
+   `caps, err := store.Capabilities(ctx)` (handling `err`) or
+   `errors.Is(err, taskstore.ErrUnsupported)` around optional features such as
+   `Metadata` or `MutableLabels`.
 4. **Switch backends via config.** Once your code depends only on `TaskStore`,
    changing `task_store.adapter` in YAML/JSON moves between `br-sqlite`,
    `bd-dolt`, `tk`, or a `command` adapter with no Go code changes.

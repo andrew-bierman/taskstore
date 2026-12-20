@@ -325,13 +325,13 @@ Creates a new open task. `labels` may be `null` or an array of strings.
 }
 ```
 
-If `CreateInput.Metadata` is non-empty, `taskstore` follows `create_task` with one `put_metadata` call per entry.
+If `CreateInput.Metadata` is non-empty, `taskstore` follows `create_task` with one `put_metadata` call per entry. Protocol v1 `Create` only forwards `title`, `labels`, and `metadata`; other `CreateInput` fields (`Description`, `Type`, `Priority`, `Assignee`) are not sent in v1.
 
 ---
 
 ### `rename_task`
 
-Updates a task's title, guarded by `if_status` and `if_assignee` when non-empty.
+Updates a task's title, guarded by `if_status` and `if_assignee`. In protocol v1, `Command.Update` always sends `"if_status": "open"` and `"if_assignee": ""`, so `rename_task` only mutates open, unassigned tasks.
 
 **Request:**
 ```json
@@ -492,7 +492,7 @@ Closes a task. If `if_assignee` is non-empty, the adapter should reject the clos
 
 ### `move_task`
 
-Adds and/or removes labels on a task, guarded by `if_status` and `if_assignee`. Used by both `AddLabel` and `RemoveLabel`.
+Adds and/or removes labels on a task, guarded by `if_status` and `if_assignee`. Used by both `AddLabel` and `RemoveLabel`. In protocol v1, `Command` always sends `"if_status": "open"` and `"if_assignee": ""`, so `move_task` only mutates open, unassigned tasks.
 
 **Request (`AddLabel`):**
 ```json
@@ -613,7 +613,7 @@ The `Command` adapter returns `ErrUnsupported` without spawning the subprocess f
 
 - `AddDependency` and `RemoveDependency`
 - `Comments` (listing comments)
-- `Update` calls that set `Description`, `Status`, `Priority`, or `Assignee`
+- `Update` calls that set `ClearDefer`, `Description`, `Status`, `Priority`, or `Assignee` (only `Title` and `DeferUntil` are supported in v1)
 
 ## Reference Implementation
 
