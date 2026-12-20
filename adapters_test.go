@@ -116,10 +116,26 @@ func runFakeCLI(mode string, args []string) int {
 			fmt.Fprint(os.Stdout, "   \n")
 			return 0
 		case "--readonly":
-			if len(args) > 1 && args[1] == "export" {
-				fmt.Fprintln(os.Stdout, `{"_type":"issue","id":"t-open","title":"Open","description":"desc","design":"des","notes":"note","acceptance_criteria":"ac","status":"open","comments":[{"id":"c-1","issue_id":"t-open","author":"alice","text":"exported comment"}]}`)
-				fmt.Fprintln(os.Stdout, `{"_type":"issue","id":"t-closed","title":"Closed","status":"closed"}`)
-				return 0
+			if len(args) > 1 {
+				switch args[1] {
+				case "export":
+					fmt.Fprintln(os.Stdout, `{"_type":"issue","id":"t-open","title":"Open","description":"desc","design":"des","notes":"note","acceptance_criteria":"ac","status":"open","comments":[{"id":"c-1","issue_id":"t-open","author":"alice","text":"exported comment"}]}`)
+					fmt.Fprintln(os.Stdout, `{"_type":"issue","id":"t-closed","title":"Closed","status":"closed"}`)
+					return 0
+				case "list":
+					fmt.Fprintln(os.Stdout, `[{"id":"t-open","title":"Open","status":"open"}]`)
+					return 0
+				case "show":
+					id := "t-1"
+					if len(args) > 2 {
+						id = args[2]
+					}
+					fmt.Fprintf(os.Stdout, `{"id":%q,"title":"Sample","status":"open"}`+"\n", id)
+					return 0
+				case "dep", "comments":
+					fmt.Fprint(os.Stdout, "   \n")
+					return 0
+				}
 			}
 			fmt.Fprintln(os.Stdout, `[]`)
 			return 0
@@ -127,6 +143,13 @@ func runFakeCLI(mode string, args []string) int {
 			fmt.Fprintln(os.Stdout, `[]`)
 			return 0
 		}
+
+	case "big-stdout":
+		// Emit >2 KiB containing "not found" to verify MaxOutputBytes fails with
+		// ErrOutputLimit and is never misclassified as ErrNotFound.
+		payload := strings.Repeat("issue not found padding ", 128)
+		fmt.Fprintf(os.Stdout, `[{"id":"t-big","title":%q,"status":"open"}]`+"\n", payload)
+		return 0
 
 	case "br-show-notfound":
 		switch args[0] {

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1074,4 +1075,157 @@ func TestE2ETKRoundTrip(t *testing.T) {
 	if err != nil || got.Status != StatusClosed {
 		t.Fatalf("Get after close: %+v, err=%v", got, err)
 	}
+}
+
+func TestE2EReadOnlyAndEnvScrub(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("br_sqlite_readonly_no_auto_import_and_env_scrub", func(t *testing.T) {
+		clearTrackerEnv(t)
+		brBin := requireBinary(t, "br")
+		dir := t.TempDir()
+		runSetupCmd(t, dir, brBin, "init", "--prefix", "ro")
+
+		// Stat DB + WAL right after br init BEFORE any read. With ReadOnly: true
+		// (--no-auto-import), even the very first List must not write to beads.db!
+		dbPath := filepath.Join(dir, ".beads", "beads.db")
+		walCertPath := dbPath + "-wal-cert"
+		beforeDB, err := os.Stat(dbPath)
+		if err != nil {
+			t.Fatalf("stat beads.db: %v", err)
+		}
+		beforeCert, err := os.Stat(walCertPath)
+		if err != nil {
+			t.Fatalf("stat wal-cert: %v", err)
+		}
+
+		// Poison ambient BEADS_* to prove EnvScrub isolates both subprocesses and Revision().
+		t.Setenv("BEADS_DB", "/nonexistent/poison.db")
+		t.Setenv("BEADS_DIR", "/nonexistent/.beads")
+
+		roStore, err := Open(Config{
+			Adapter:        AdapterBRSQLite,
+			Path:           dir,
+			Actor:          "ro-reader",
+			ReadOnly:       true,
+			EnvScrub:       []string{"BEADS_*", "BD_*"},
+			MaxOutputBytes: 4 << 20,
+			Timeout:        15 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("Open br ReadOnly: %v", err)
+		}
+
+		revBefore := mustRevision(t, ctx, roStore.(Revisioner))
+		if tasks, err := roStore.List(ctx, ListQuery{IncludeClosed: true}); err != nil || len(tasks) != 0 {
+			t.Fatalf("ReadOnly br initial List = (%+v, %v), want empty", tasks, err)
+		}
+		if revAfter := mustRevision(t, ctx, roStore.(Revisioner)); revAfter != revBefore {
+			t.Fatalf("ReadOnly br List mutated Revision even right after br init: before=%q after=%q", revBefore, revAfter)
+		}
+		afterDB, err := os.Stat(dbPath)
+		if err != nil {
+			t.Fatalf("stat beads.db after: %v", err)
+		}
+		afterCert, err := os.Stat(walCertPath)
+		if err != nil {
+			t.Fatalf("stat wal-cert after: %v", err)
+		}
+		if !afterDB.ModTime().Equal(beforeDB.ModTime()) || afterCert.Size() != beforeCert.Size() {
+			t.Fatalf("ReadOnly br List wrote to DB/WAL: db before=%v after=%v, cert before=%d after=%d",
+				beforeDB.ModTime(), afterDB.ModTime(), beforeCert.Size(), afterCert.Size())
+		}
+
+		// Writes must fail with ErrReadOnly.
+		if _, err := roStore.Create(ctx, CreateInput{Title: "blocked"}); !errors.Is(err, ErrReadOnly) {
+			t.Fatalf("ReadOnly br Create err = %v, want ErrReadOnly", err)
+		}
+
+		// Mutate via a separate writable store (using scrubbed env too), then verify ReadOnly reads see it.
+		rwStore, err := Open(Config{
+			Adapter:  AdapterBRSQLite,
+			Path:     dir,
+			Actor:    "rw-writer",
+			EnvScrub: []string{"BEADS_*", "BD_*"},
+			Timeout:  15 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("Open br writable: %v", err)
+		}
+		created, err := rwStore.Create(ctx, CreateInput{Title: "Visible to RO"})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if err := rwStore.AddComment(ctx, created.ID, "ro comment"); err != nil {
+			t.Fatalf("AddComment: %v", err)
+		}
+
+		listed, err := roStore.List(ctx, ListQuery{IncludeClosed: true, IncludeComments: true})
+		if err != nil || len(listed) != 1 || listed[0].ID != created.ID || len(listed[0].Comments) != 1 || listed[0].Comments[0].Body != "ro comment" {
+			t.Fatalf("ReadOnly br List(IncludeComments) = (%+v, %v)", listed, err)
+		}
+		if err := roStore.Close(ctx, created.ID, CloseInput{}); !errors.Is(err, ErrReadOnly) {
+			t.Fatalf("ReadOnly br Close err = %v, want ErrReadOnly", err)
+		}
+	})
+
+	t.Run("bd_dolt_readonly_and_env_scrub", func(t *testing.T) {
+		clearTrackerEnv(t)
+		bdBin := requireBinary(t, "bd")
+		dir := t.TempDir()
+		runSetupCmd(t, dir, bdBin, "init", "--non-interactive", "--prefix", "ro")
+
+		rwStore, err := Open(Config{
+			Adapter: AdapterBDDolt,
+			Path:    dir,
+			Actor:   "rw-bd",
+			Timeout: 45 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("Open bd writable: %v", err)
+		}
+		created, err := rwStore.Create(ctx, CreateInput{Title: "Dolt RO task"})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if err := rwStore.AddComment(ctx, created.ID, "bd ro comment"); err != nil {
+			t.Fatalf("AddComment: %v", err)
+		}
+
+		// Poison ambient BEADS_DOLT_SERVER_HOST to prove EnvScrub isolates Revision() and bd CLI.
+		t.Setenv("BEADS_DOLT_SERVER_HOST", "remote.poison.invalid")
+		t.Setenv("BEADS_DOLT_SHARED_SERVER", "1")
+
+		roStore, err := Open(Config{
+			Adapter:        AdapterBDDolt,
+			Path:           dir,
+			Actor:          "ro-bd",
+			ReadOnly:       true,
+			EnvScrub:       []string{"BEADS_*", "BD_*"},
+			MaxOutputBytes: 4 << 20,
+			Timeout:        45 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("Open bd ReadOnly: %v", err)
+		}
+
+		rev := mustRevision(t, ctx, roStore.(Revisioner))
+		listed, err := roStore.List(ctx, ListQuery{IncludeClosed: true})
+		if err != nil || len(listed) != 1 || listed[0].ID != created.ID {
+			t.Fatalf("ReadOnly bd List = (%+v, %v)", listed, err)
+		}
+		exported, err := roStore.List(ctx, ListQuery{IncludeClosed: true, IncludeComments: true})
+		if err != nil || len(exported) != 1 || len(exported[0].Comments) != 1 || exported[0].Comments[0].Body != "bd ro comment" {
+			t.Fatalf("ReadOnly bd List(IncludeComments) = (%+v, %v)", exported, err)
+		}
+		if gotRev := mustRevision(t, ctx, roStore.(Revisioner)); gotRev != rev {
+			t.Fatalf("ReadOnly bd reads changed Revision: before=%q after=%q", rev, gotRev)
+		}
+		if _, err := roStore.Create(ctx, CreateInput{Title: "blocked"}); !errors.Is(err, ErrReadOnly) {
+			t.Fatalf("ReadOnly bd Create err = %v, want ErrReadOnly", err)
+		}
+		if err := roStore.Close(ctx, created.ID, CloseInput{}); !errors.Is(err, ErrReadOnly) {
+			t.Fatalf("ReadOnly bd Close err = %v, want ErrReadOnly", err)
+		}
+	})
 }
