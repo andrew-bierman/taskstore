@@ -38,7 +38,7 @@ jobs:
           go-version: "1.23"
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: ">=22.18.0"
       - name: Install br and tk for E2E
         run: |
           mkdir -p "$HOME/.local/bin"
@@ -49,7 +49,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Install @vercel/board for E2E
         working-directory: testdata/board-local-server
-        run: npm ci --no-audit --no-fund
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Vet
         run: go vet ./...
       - name: Run unit and contract tests
