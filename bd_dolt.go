@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 )
@@ -79,7 +78,7 @@ func (b *BDDolt) Capabilities(ctx context.Context) (Capabilities, error) {
 // fetched when query.IncludeClosed is true or query.Statuses contains StatusClosed.
 func (b *BDDolt) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	args := []string{"list", "--limit", "0"}
-	if query.IncludeClosed || slices.Contains(query.Statuses, StatusClosed) {
+	if query.includesClosed() {
 		args = append(args, "--all")
 	}
 	out, err := b.run(ctx, args...)
@@ -167,10 +166,6 @@ func (b *BDDolt) Create(ctx context.Context, input CreateInput) (Task, error) {
 // Update modifies mutable task fields via bd update --json. If no mutable field
 // is set in input, it returns the current task via Get without invoking bd update.
 func (b *BDDolt) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
-	if input.Title == nil && input.Description == nil && input.Status == nil &&
-		input.Priority == nil && input.Assignee == nil && input.DeferUntil == nil && !input.ClearDefer {
-		return b.Get(ctx, id)
-	}
 	args := []string{"update", id}
 	if input.Title != nil {
 		args = append(args, "--title", *input.Title)
@@ -191,6 +186,9 @@ func (b *BDDolt) Update(ctx context.Context, id string, input UpdateInput) (Task
 		args = append(args, "--defer", "")
 	} else if input.DeferUntil != nil {
 		args = append(args, "--defer", input.DeferUntil.UTC().Format(time.RFC3339))
+	}
+	if len(args) == 2 {
+		return b.Get(ctx, id)
 	}
 	out, err := b.run(ctx, args...)
 	if err != nil {
@@ -297,8 +295,12 @@ func (b *BDDolt) Dependencies(ctx context.Context, id string) ([]DependencyRef, 
 	if err != nil {
 		return nil, err
 	}
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
 	var raws []rawBeadsDep
-	if err := json.Unmarshal(bytes.TrimSpace(out), &raws); err != nil {
+	if err := json.Unmarshal(trimmed, &raws); err != nil {
 		return nil, fmt.Errorf("parse bd dep list: %w", err)
 	}
 	refs := make([]DependencyRef, 0, len(raws))
@@ -343,8 +345,12 @@ func (b *BDDolt) Comments(ctx context.Context, id string) ([]Comment, error) {
 	if err != nil {
 		return nil, err
 	}
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
 	var raws []rawBeadsComment
-	if err := json.Unmarshal(bytes.TrimSpace(out), &raws); err != nil {
+	if err := json.Unmarshal(trimmed, &raws); err != nil {
 		return nil, fmt.Errorf("parse bd comments: %w", err)
 	}
 	outComments := make([]Comment, 0, len(raws))

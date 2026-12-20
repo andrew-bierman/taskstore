@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 )
@@ -174,13 +173,48 @@ func toRPCQuery(q ListQuery) rpcQuery {
 		Metadata:      q.Metadata,
 		Labels:        q.Labels,
 		Unlimited:     q.Limit == 0,
-		IncludeClosed: q.IncludeClosed || slices.Contains(q.Statuses, StatusClosed),
+		IncludeClosed: q.includesClosed(),
 	}
 }
 
-// Capabilities queries the command adapter's capabilities method.
+type rpcCapabilities struct {
+	RenameTask     bool  `json:"rename_task"`
+	MoveTask       bool  `json:"move_task"`
+	DeleteTask     bool  `json:"delete_task"`
+	AtomicClaim    bool  `json:"atomic_claim"`
+	CrossHostClaim bool  `json:"cross_host_claim"`
+	Metadata       *bool `json:"metadata"`
+	MutableLabels  *bool `json:"mutable_labels"`
+}
+
+// Capabilities queries the command adapter's capabilities method and clamps
+// the result to taskstore command protocol v1 bounds: Dependencies and
+// ListComments are always false (protocol v1 does not define those RPCs),
+// MutableLabels requires MoveTask (defaulting to MoveTask when omitted by a
+// legacy 5-key v1 adapter), and Metadata defaults to true when omitted.
 func (c *Command) Capabilities(ctx context.Context) (Capabilities, error) {
-	return rpcCall[Capabilities](ctx, c, "capabilities", struct{}{})
+	raw, err := rpcCall[rpcCapabilities](ctx, c, "capabilities", struct{}{})
+	if err != nil {
+		return Capabilities{}, err
+	}
+	caps := Capabilities{
+		RenameTask:     raw.RenameTask,
+		MoveTask:       raw.MoveTask,
+		DeleteTask:     raw.DeleteTask,
+		AtomicClaim:    raw.AtomicClaim,
+		CrossHostClaim: raw.CrossHostClaim,
+		Metadata:       true,
+		MutableLabels:  raw.MoveTask,
+		Dependencies:   false,
+		ListComments:   false,
+	}
+	if raw.Metadata != nil {
+		caps.Metadata = *raw.Metadata
+	}
+	if raw.MutableLabels != nil {
+		caps.MutableLabels = *raw.MutableLabels && caps.MoveTask
+	}
+	return caps, nil
 }
 
 // List queries tasks via dispatchable.
@@ -220,7 +254,8 @@ func (c *Command) Get(ctx context.Context, id string) (Task, error) {
 	return Task{}, fmt.Errorf("%w: %s", ErrNotFound, id)
 }
 
-// Create creates a task via create_task.
+// Create creates a task via create_task. Protocol v1 create_task accepts Title,
+// Labels, and Metadata (written via put_metadata after creation).
 func (c *Command) Create(ctx context.Context, input CreateInput) (Task, error) {
 	if strings.TrimSpace(input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
@@ -237,6 +272,10 @@ func (c *Command) Create(ctx context.Context, input CreateInput) (Task, error) {
 		if err := c.SetMetadata(ctx, task.ID, k, v); err != nil {
 			return task, err
 		}
+		if task.Metadata == nil {
+			task.Metadata = make(map[string]string, len(input.Metadata))
+		}
+		task.Metadata[k] = v
 	}
 	return task, nil
 }

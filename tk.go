@@ -162,7 +162,7 @@ func (t *TK) Capabilities(ctx context.Context) (Capabilities, error) {
 // true or query.Statuses contains StatusClosed) closed tickets.
 func (t *TK) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	cmds := [][]string{{"ready"}, {"blocked"}}
-	if query.IncludeClosed || slices.Contains(query.Statuses, StatusClosed) {
+	if query.includesClosed() {
 		cmds = append(cmds, []string{"closed", "--limit=1000"})
 	}
 	var ids []string
@@ -320,7 +320,9 @@ func (t *TK) Close(ctx context.Context, id string, input CloseInput) error {
 		}
 	}
 	if input.Reason != "" {
-		_, _ = t.run(ctx, "add-note", id, "Close reason: "+input.Reason)
+		if _, err := t.run(ctx, "add-note", id, "Close reason: "+input.Reason); err != nil {
+			return err
+		}
 	}
 	_, err := t.run(ctx, "close", id)
 	return err
