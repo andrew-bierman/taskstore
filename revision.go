@@ -31,6 +31,7 @@ const (
 	sqliteHeaderSampleLen = 100
 	walHeaderSampleLen    = 32
 	walTailSampleLen      = 64
+	walIndexHeaderLen     = 96 // Two 48-byte SQLite WalIndexHdr copies, stopping before aReadMark locks at offset 100.
 	walCertTailSampleLen  = 156
 )
 
@@ -128,12 +129,28 @@ func readBeadsMetadata(beadsDir string) beadsMetadataFile {
 }
 
 func readFileCapped(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file: %s", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 	return io.ReadAll(io.LimitReader(f, maxBytes))
+}
+
+func isEnvTruthy(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 func isLoopbackHost(host string) bool {
@@ -163,7 +180,7 @@ func resolveBRRevisionPaths(dir string) (brRevisionPaths, bool) {
 	baseDir := resolveWorkDir(dir)
 	if envDB := strings.TrimSpace(os.Getenv("BEADS_DB")); envDB != "" {
 		dbPath := resolveRelativePath(baseDir, envDB)
-		if info, err := os.Stat(dbPath); err == nil && !info.IsDir() {
+		if isRegularFile(dbPath) {
 			beadsDir := filepath.Dir(dbPath)
 			meta := readBeadsMetadata(beadsDir)
 			jsonlName := strings.TrimSpace(meta.JSONLExport)
@@ -190,8 +207,7 @@ func resolveBRRevisionPaths(dir string) (brRevisionPaths, bool) {
 		dbName = "beads.db"
 	}
 	dbPath := resolveRelativePath(beadsDir, dbName)
-	info, err := os.Stat(dbPath)
-	if err != nil || info.IsDir() {
+	if !isRegularFile(dbPath) {
 		return brRevisionPaths{}, false
 	}
 	jsonlName := strings.TrimSpace(meta.JSONLExport)
@@ -219,6 +235,12 @@ func computeBRSQLiteRevision(paths brRevisionPaths) (string, error) {
 	if err := hashFileStatAndSamples(h, "wal", paths.dbPath+"-wal", walHeaderSampleLen, walTailSampleLen, false); err != nil {
 		return "", err
 	}
+	// Hash only the 96-byte WalIndexHdr prefix (mxFrame + checksums) of -shm
+	// without mtime, so read locks (aReadMark at offset 100+) do not cause
+	// false positives while mid-file WAL overwrites still advance the token.
+	if err := hashFileHeadContentOnly(h, "shm-hdr", paths.dbPath+"-shm", walIndexHeaderLen); err != nil {
+		return "", err
+	}
 	if err := hashFileStatAndSamples(h, "wal-cert", paths.dbPath+"-wal-cert", 0, walCertTailSampleLen, false); err != nil {
 		return "", err
 	}
@@ -236,39 +258,49 @@ func computeBRSQLiteRevision(paths brRevisionPaths) (string, error) {
 }
 
 // resolveBDDoltManifests returns the local Dolt noms/manifest path(s) for dir.
-// It returns false when no local manifest exists or when the tracker is
-// configured to use a non-loopback Dolt server.
-func resolveBDDoltManifests(dir string) ([]string, bool) {
+// It returns ok=false (with a diagnostic reason) when no local manifest exists
+// or when the tracker is configured to use a remote or shared Dolt server.
+func resolveBDDoltManifests(dir string) ([]string, string, bool) {
+	if isEnvTruthy("BEADS_DOLT_SHARED_SERVER") {
+		return nil, "bd-dolt shared server mode does not support local revision", false
+	}
 	if envHost := strings.TrimSpace(os.Getenv("BEADS_DOLT_SERVER_HOST")); envHost != "" && !isLoopbackHost(envHost) {
-		return nil, false
+		return nil, "bd-dolt remote Dolt server does not support local revision", false
 	}
 
 	beadsDir, ok := findBeadsDir(dir)
 	if !ok {
-		return nil, false
+		return nil, "bd-dolt local manifest not found", false
 	}
 	meta := readBeadsMetadata(beadsDir)
-	if strings.EqualFold(strings.TrimSpace(meta.DoltMode), "server") && !isLoopbackHost(meta.DoltServerHost) {
-		return nil, false
-	}
-
-	var roots []string
-	if dataDir := strings.TrimSpace(meta.DoltDataDir); dataDir != "" {
-		roots = append(roots, resolveRelativePath(beadsDir, dataDir))
-	}
-	if strings.EqualFold(strings.TrimSpace(meta.DoltMode), "server") {
-		roots = append(roots, filepath.Join(beadsDir, "dolt"), filepath.Join(beadsDir, "embeddeddolt"))
-	} else {
-		roots = append(roots, filepath.Join(beadsDir, "embeddeddolt"), filepath.Join(beadsDir, "dolt"))
+	if host := strings.TrimSpace(meta.DoltServerHost); host != "" && !isLoopbackHost(host) {
+		return nil, "bd-dolt remote Dolt server does not support local revision", false
 	}
 
 	dbName := strings.TrimSpace(meta.DoltDatabase)
+	if envDB := strings.TrimSpace(os.Getenv("BEADS_DOLT_SERVER_DATABASE")); envDB != "" {
+		dbName = envDB
+	}
+
+	var roots []string
+	if envDataDir := strings.TrimSpace(os.Getenv("BEADS_DOLT_DATA_DIR")); envDataDir != "" {
+		roots = []string{resolveRelativePath(resolveWorkDir(dir), envDataDir)}
+	} else if dataDir := strings.TrimSpace(meta.DoltDataDir); dataDir != "" {
+		roots = []string{resolveRelativePath(beadsDir, dataDir)}
+	} else if strings.EqualFold(strings.TrimSpace(meta.DoltMode), "server") {
+		roots = []string{filepath.Join(beadsDir, "dolt")}
+	} else if strings.EqualFold(strings.TrimSpace(meta.DoltMode), "embedded") {
+		roots = []string{filepath.Join(beadsDir, "embeddeddolt")}
+	} else {
+		roots = []string{filepath.Join(beadsDir, "embeddeddolt"), filepath.Join(beadsDir, "dolt")}
+	}
+
 	for _, root := range roots {
 		if manifests := findDoltManifestsInRoot(root, dbName); len(manifests) > 0 {
-			return manifests, true
+			return manifests, "", true
 		}
 	}
-	return nil, false
+	return nil, "bd-dolt local manifest not found", false
 }
 
 func findDoltManifestsInRoot(root, dbName string) []string {
@@ -277,6 +309,13 @@ func findDoltManifestsInRoot(root, dbName string) []string {
 		if isRegularFile(p) {
 			return []string{p}
 		}
+		// Legacy single-database root layout (<root>/.dolt/noms/manifest).
+		direct := filepath.Join(root, ".dolt", "noms", "manifest")
+		if isRegularFile(direct) {
+			return []string{direct}
+		}
+		// Do not scan sibling databases when an explicit dolt_database is configured.
+		return nil
 	}
 	direct := filepath.Join(root, ".dolt", "noms", "manifest")
 	if isRegularFile(direct) {
@@ -302,7 +341,7 @@ func findDoltManifestsInRoot(root, dbName string) []string {
 
 func isRegularFile(path string) bool {
 	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
+	return err == nil && info.Mode().IsRegular()
 }
 
 func computeBDDoltRevision(manifests []string) (string, error) {
@@ -370,8 +409,19 @@ func computeTKRevision(dir string) (string, error) {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
 			continue
 		}
+		var (
+			info os.FileInfo
+			err  error
+		)
+		if entry.Type()&os.ModeSymlink != 0 {
+			info, err = os.Stat(filepath.Join(ticketsDir, entry.Name()))
+			if err == nil && info.IsDir() {
+				continue
+			}
+		} else {
+			info, err = entry.Info()
+		}
 		hashString(h, entry.Name())
-		info, err := entry.Info()
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				hashString(h, "vanished")
@@ -432,6 +482,33 @@ func hashFileSizeOnly(h hash.Hash, label, path string) error {
 	return nil
 }
 
+func hashFileHeadContentOnly(h hash.Hash, label, path string, maxBytes int64) error {
+	hashString(h, label)
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			hashString(h, "missing")
+			return nil
+		}
+		return fmt.Errorf("stat %s: %w", label, err)
+	}
+	if !info.Mode().IsRegular() {
+		hashString(h, "nonregular")
+		return nil
+	}
+	hashString(h, "present")
+	data, err := readFileCapped(path, maxBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			hashString(h, "vanished")
+			return nil
+		}
+		return fmt.Errorf("read %s: %w", label, err)
+	}
+	hashBytes(h, data)
+	return nil
+}
+
 func hashFileStatAndFull(h hash.Hash, label, path string, maxBytes int64) error {
 	hashString(h, label)
 	info, err := os.Stat(path)
@@ -441,6 +518,10 @@ func hashFileStatAndFull(h hash.Hash, label, path string, maxBytes int64) error 
 			return nil
 		}
 		return fmt.Errorf("stat %s: %w", label, err)
+	}
+	if !info.Mode().IsRegular() {
+		hashString(h, "nonregular")
+		return nil
 	}
 	hashString(h, "present")
 	hashInt64(h, info.Size())
@@ -466,6 +547,13 @@ func hashFileStatAndSamples(h hash.Hash, label, path string, headLen, tailLen in
 			return nil
 		}
 		return fmt.Errorf("stat %s: %w", label, err)
+	}
+	if !info.Mode().IsRegular() {
+		if required {
+			return fmt.Errorf("%s is not a regular file", label)
+		}
+		hashString(h, "nonregular")
+		return nil
 	}
 	hashString(h, "present")
 	hashInt64(h, info.Size())
