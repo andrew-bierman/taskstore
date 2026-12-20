@@ -227,6 +227,7 @@ func TestReadOnlySubcommandAllowLists(t *testing.T) {
 		{"label", "add", "t-1", "x"},
 		{"sync", "--flush-only"},
 		{"sync", "--import-only"},
+		{"sync", "--status", "--flush-only"},
 	} {
 		if isBRReadOnlyArgs(args) {
 			t.Errorf("isBRReadOnlyArgs(%v) = true, want false", args)
@@ -235,12 +236,12 @@ func TestReadOnlySubcommandAllowLists(t *testing.T) {
 
 	// bd allow-list defense in depth
 	for _, args := range [][]string{
-		{"list", "--limit", "0"},
+		{"list", "--limit", "0", "--json"},
 		{"--readonly", "export"},
-		{"ready"},
-		{"show", "t-1"},
-		{"dep", "list", "t-1"},
-		{"comments", "t-1"},
+		{"ready", "--json"},
+		{"show", "t-1", "--json"},
+		{"dep", "list", "t-1", "--json"},
+		{"comments", "t-1", "--json"},
 	} {
 		if !isBDReadOnlyArgs(args) {
 			t.Errorf("isBDReadOnlyArgs(%v) = false, want true", args)
@@ -253,6 +254,9 @@ func TestReadOnlySubcommandAllowLists(t *testing.T) {
 		{"close", "t-1"},
 		{"dep", "add", "t-1", "t-2"},
 		{"comments", "add", "t-1", "hi"},
+		{"comments", "t-1", "extra"},
+		{"comments", "--help"},
+		{"export", "-o", "out.jsonl"},
 		{"label", "add", "t-1", "x"},
 	} {
 		if isBDReadOnlyArgs(args) {
@@ -402,6 +406,54 @@ func TestEnvPolicyValidationAndSubprocessIsolation(t *testing.T) {
 		if _, exists := got["DROP_ME"]; exists {
 			t.Fatalf("DROP_ME should have been scrubbed from Config.Env: %v", got)
 		}
+
+		// Empty non-nil Env ([]string{}) resolves to non-nil empty slice (never inherits parent).
+		emptyPolicy, err := newEnvPolicy(Config{Env: []string{}})
+		if err != nil {
+			t.Fatalf("newEnvPolicy empty: %v", err)
+		}
+		if res := emptyPolicy.resolve(); res == nil || len(res) != 0 {
+			t.Fatalf("expected non-nil empty slice for Config.Env: []string{}, got %#v", res)
+		}
+	})
+
+	t.Run("binary_lookup_honors_configured_env_path", func(t *testing.T) {
+		customBinDir := t.TempDir()
+		fakeBin := filepath.Join(customBinDir, "my-custom-br")
+		if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatalf("write fake binary: %v", err)
+		}
+
+		// Bare binary name found in Config.Env PATH even though not in host PATH.
+		store, err := NewBRSQLite(Config{
+			Path:   t.TempDir(),
+			Binary: "my-custom-br",
+			Env:    []string{"PATH=" + customBinDir},
+		})
+		if err != nil {
+			t.Fatalf("NewBRSQLite with custom Config.Env PATH: %v", err)
+		}
+		if store.bin != fakeBin {
+			t.Fatalf("resolved bin = %q, want %q", store.bin, fakeBin)
+		}
+
+		// Bare binary name rejected when PATH is scrubbed/empty in configured env.
+		if _, err := NewBRSQLite(Config{
+			Path:     t.TempDir(),
+			Binary:   "my-custom-br",
+			EnvScrub: []string{"PATH"},
+		}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("bare binary with scrubbed PATH err = %v, want ErrInvalidConfig", err)
+		}
+
+		// Explicit absolute path still works even when PATH is empty.
+		if _, err := NewBRSQLite(Config{
+			Path:   t.TempDir(),
+			Binary: fakeBin,
+			Env:    []string{},
+		}); err != nil {
+			t.Fatalf("explicit absolute Binary with empty Env failed: %v", err)
+		}
 	})
 
 	t.Run("revision_and_board_honor_env_scrub", func(t *testing.T) {
@@ -457,6 +509,49 @@ func TestEnvPolicyValidationAndSubprocessIsolation(t *testing.T) {
 			t.Fatalf("BDDolt.Revision with EnvScrub = (%q, %v)", rev, err)
 		}
 
+		// TK.Revision with scrubbed TICKETS_DIR ignores poisoned TICKETS_DIR and reads repo .tickets.
+		ticketsDir := filepath.Join(dir, ".tickets")
+		if err := os.MkdirAll(ticketsDir, 0o700); err != nil {
+			t.Fatalf("mkdir .tickets: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ticketsDir, "tk-1.md"), []byte("# One\n"), 0o600); err != nil {
+			t.Fatalf("write tk-1.md: %v", err)
+		}
+		poisonTicketsDir := filepath.Join(t.TempDir(), "poison-tickets")
+		if err := os.MkdirAll(poisonTicketsDir, 0o700); err != nil {
+			t.Fatalf("mkdir poison tickets: %v", err)
+		}
+		t.Setenv("TICKETS_DIR", poisonTicketsDir)
+
+		tkStore, err := NewTK(Config{
+			Adapter:  AdapterTK,
+			Path:     dir,
+			Binary:   os.Args[0],
+			EnvScrub: []string{"TICKETS_DIR"},
+		})
+		if err != nil {
+			t.Fatalf("NewTK: %v", err)
+		}
+		tkUnscrubbed, err := NewTK(Config{
+			Adapter: AdapterTK,
+			Path:    dir,
+			Binary:  os.Args[0],
+		})
+		if err != nil {
+			t.Fatalf("NewTK unscrubbed: %v", err)
+		}
+		revScrubbed, err := tkStore.Revision(ctx)
+		if err != nil {
+			t.Fatalf("TK.Revision with EnvScrub: %v", err)
+		}
+		revPoisoned, err := tkUnscrubbed.Revision(ctx)
+		if err != nil {
+			t.Fatalf("TK.Revision unscrubbed: %v", err)
+		}
+		if revScrubbed == revPoisoned {
+			t.Fatalf("TK.Revision with EnvScrub did not ignore poisoned TICKETS_DIR: both=%q", revScrubbed)
+		}
+
 		// Board with scrubbed BOARD_* must not pick up ambient BOARD_URL/BOARD_TOKEN.
 		if _, err := NewBoard(Config{
 			Adapter:  AdapterBoard,
@@ -503,6 +598,22 @@ func TestMaxOutputBytesConfigAndErrOutputLimit(t *testing.T) {
 		!slices.Equal(loaded.EnvAllow, []string{"PATH", "HOME"}) ||
 		!slices.Equal(loaded.EnvScrub, []string{"BEADS_*", "BD_*"}) {
 		t.Fatalf("unexpected loaded config: %+v", loaded)
+	}
+	if loaded.Env != nil {
+		t.Fatalf("omitted env should stay nil, got %#v", loaded.Env)
+	}
+
+	// Explicit empty env: [] in YAML must decode as non-nil empty slice.
+	emptyEnvYAML := filepath.Join(t.TempDir(), "empty-env.yaml")
+	if err := os.WriteFile(emptyEnvYAML, []byte("task_store:\n  adapter: br-sqlite\n  env: []\n"), 0o600); err != nil {
+		t.Fatalf("write empty env yaml: %v", err)
+	}
+	loadedEmptyEnv, err := LoadConfig(emptyEnvYAML)
+	if err != nil {
+		t.Fatalf("LoadConfig empty env: %v", err)
+	}
+	if loadedEmptyEnv.Env == nil || len(loadedEmptyEnv.Env) != 0 {
+		t.Fatalf("expected non-nil empty Env from yaml env: [], got %#v", loadedEmptyEnv.Env)
 	}
 
 	// Trigger ErrOutputLimit on br-sqlite, bd-dolt, and tk when stdout exceeds
@@ -562,4 +673,44 @@ func TestMaxOutputBytesConfigAndErrOutputLimit(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("command_stdout_overflow_matches_err_output_limit", func(t *testing.T) {
+		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+		cmdStore, err := NewCommand(Config{
+			Adapter:        AdapterCommand,
+			Path:           t.TempDir(),
+			Command:        []string{os.Args[0], execHelperFlag, "flood-stdout", "4096"},
+			MaxOutputBytes: 256,
+			Timeout:        10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewCommand: %v", err)
+		}
+		_, err = cmdStore.List(ctx, ListQuery{})
+		if !errors.Is(err, ErrOutputLimit) {
+			t.Fatalf("Command overflow err = %v, want ErrOutputLimit", err)
+		}
+		if !strings.Contains(err.Error(), "stdout") {
+			t.Fatalf("expected stdout stream name in error, got %v", err)
+		}
+		var aerr *AdapterError
+		if !errors.As(err, &aerr) || aerr.Category != "tracker_request" {
+			t.Fatalf("expected tracker_request AdapterError, got %v", err)
+		}
+	})
+
+	t.Run("stderr_overflow_matches_err_output_limit_and_names_stderr", func(t *testing.T) {
+		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+		_, _, _, err := runSubprocessWithOptions(ctx, subprocessOptions{
+			dir:            t.TempDir(),
+			maxOutputBytes: DefaultMaxOutputBytes,
+			timeout:        10 * time.Second,
+		}, os.Args[0], []string{execHelperFlag, "flood-stderr", "1500000"}, nil)
+		if !errors.Is(err, ErrOutputLimit) {
+			t.Fatalf("stderr overflow err = %v, want ErrOutputLimit", err)
+		}
+		if !strings.Contains(err.Error(), "stderr") {
+			t.Fatalf("expected stderr stream name in error, got %v", err)
+		}
+	})
 }
