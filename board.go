@@ -179,6 +179,32 @@ func (b *Board) deleteClaim(id string, epoch int) {
 	}
 }
 
+func (b *Board) updateClaimUntil(id string, epoch int, until string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cur, ok := b.claims[id]
+	if !ok || cur.Epoch != epoch {
+		return
+	}
+	if curT, newT := parseFlexibleTime(cur.Until), parseFlexibleTime(until); curT != nil && newT != nil && newT.Before(*curT) {
+		return
+	}
+	cur.Until = until
+	b.claims[id] = cur
+}
+
+func (b *Board) evictExpiredClaim(id string, now time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cur, ok := b.claims[id]
+	if !ok {
+		return
+	}
+	if until := parseFlexibleTime(cur.Until); until != nil && !until.After(now) {
+		delete(b.claims, id)
+	}
+}
+
 func (b *Board) callerPrincipal(ctx context.Context) (string, error) {
 	b.mu.Lock()
 	cached := b.principal
@@ -221,17 +247,23 @@ func (b *Board) qualifyAssignee(ctx context.Context, raw string) (string, error)
 	return principal + "+" + strings.ToLower(assignee), nil
 }
 
-func matchesBoardAssignee(current, expected string) bool {
+func (b *Board) matchesAssignee(ctx context.Context, current, expected string) (bool, error) {
+	expected = strings.TrimSpace(expected)
 	if current == expected {
-		return true
+		return true, nil
 	}
-	if current == "" || expected == "" || strings.Contains(expected, ":") {
-		return false
+	if current == "" || expected == "" || strings.Contains(expected, ":") || !isValidBoardProfile(expected) {
+		return false, nil
 	}
-	if _, profile, ok := strings.Cut(current, "+"); ok && profile != "" {
-		return strings.EqualFold(profile, expected)
+	principal, profile, ok := strings.Cut(current, "+")
+	if !ok || profile == "" || !strings.EqualFold(profile, expected) {
+		return false, nil
 	}
-	return false
+	callerPrincipal, err := b.callerPrincipal(ctx)
+	if err != nil {
+		return false, err
+	}
+	return principal == callerPrincipal, nil
 }
 
 func (b *Board) handleClaimError(id string, epoch int, err error) (bool, error) {
@@ -521,8 +553,9 @@ func (b *Board) transitionStatus(ctx context.Context, id string, target Status) 
 			_, err := b.backend.ReopenTask(ctx, id)
 			return mapBoardError(id, err)
 		case "claimed":
-			if cur.Status == StatusOpen {
-				// Lease already expired on the server; task is reclaimable.
+			if cur.Status != StatusInProgress {
+				// Lease already expired on the server; evict stale local claim.
+				b.evictExpiredClaim(id, time.Now().UTC())
 				return nil
 			}
 			return b.Release(ctx, id)
@@ -597,9 +630,24 @@ func (b *Board) Heartbeat(ctx context.Context, id string) error {
 		_, mapped := b.handleClaimError(id, claim.Epoch, err)
 		return mapped
 	}
-	claim.Until = resp.Until
-	b.setClaim(id, claim)
+	b.updateClaimUntil(id, claim.Epoch, resp.Until)
 	return nil
+}
+
+func isBoardTerminalClaimReleaseError(err error) bool {
+	apiErr, ok := isBoardAPIError(err)
+	if !ok {
+		return false
+	}
+	if apiErr.Status == http.StatusNotFound {
+		return true
+	}
+	switch apiErr.Code {
+	case "claim_lost", "task_not_owned", "message_not_found", "not_found", "not_a_task":
+		return true
+	default:
+		return false
+	}
 }
 
 // Close completes or cancels a task.
@@ -610,12 +658,16 @@ func (b *Board) Heartbeat(ctx context.Context, id string) error {
 // the temporary claim if completion fails); waiting or blocked tasks (and
 // claimed tasks when Force is true) fall back to POST /tasks/:id/cancel.
 func (b *Board) Close(ctx context.Context, id string, input CloseInput) error {
-	if input.IfAssignee != "" {
+	if strings.TrimSpace(input.IfAssignee) != "" {
 		cur, err := b.Get(ctx, id)
 		if err != nil {
 			return err
 		}
-		if !matchesBoardAssignee(cur.Assignee, input.IfAssignee) {
+		matched, err := b.matchesAssignee(ctx, cur.Assignee, input.IfAssignee)
+		if err != nil {
+			return err
+		}
+		if !matched {
 			return fmt.Errorf("%w: assignee %q != %q", ErrLostRace, cur.Assignee, input.IfAssignee)
 		}
 	}
@@ -652,14 +704,14 @@ func (b *Board) Close(ctx context.Context, id string, input CloseInput) error {
 		if completeErr == nil {
 			return nil
 		}
-		if apiErr, ok := isBoardAPIError(completeErr); !ok || apiErr.Code != "claim_lost" {
+		if apiErr, ok := isBoardAPIError(completeErr); !ok || (apiErr.Code != "claim_lost" && apiErr.Code != "task_not_owned") {
 			relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			_, relErr := b.backend.ReleaseTask(relCtx, id, BoardReleaseRequest{
 				Epoch: claimResp.Claim.Epoch,
 				Token: claimResp.Claim.Token,
 			})
 			relCancel()
-			if relErr != nil {
+			if relErr != nil && !isBoardTerminalClaimReleaseError(relErr) {
 				b.setClaim(id, claimResp.Claim)
 			}
 		}
