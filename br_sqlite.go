@@ -1,14 +1,28 @@
 package taskstore
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
+)
+
+const (
+	// brShowDirectThreshold is the maximum number of tasks needing dependency
+	// hydration before BRSQLite.List tries the read-only JSONL fast path.
+	brShowDirectThreshold = 3
+	// brShowBatchSize caps issue IDs per br show invocation.
+	brShowBatchSize = 100
 )
 
 // BRSQLite implements TaskStore by shelling out to the beads_rust (br) CLI.
@@ -18,6 +32,28 @@ type BRSQLite struct {
 	dir     string
 	actor   string
 	timeout time.Duration
+
+	jsonlMu   sync.Mutex
+	jsonlEnv  string
+	jsonlPath string
+}
+
+type brWhereResponse struct {
+	JSONLPath string `json:"jsonl_path"`
+}
+
+type brSyncStatusResponse struct {
+	DirtyCount    int  `json:"dirty_count"`
+	JSONLExists   bool `json:"jsonl_exists"`
+	JSONLNewer    bool `json:"jsonl_newer"`
+	DBNewer       bool `json:"db_newer"`
+	CoverageDrift bool `json:"coverage_drift"`
+}
+
+type brJSONLIssue struct {
+	ID    string        `json:"id"`
+	Title string        `json:"title"`
+	Deps  []rawBeadsDep `json:"dependencies"`
 }
 
 // NewBRSQLite constructs a BRSQLite adapter after locating the br executable.
@@ -101,7 +137,8 @@ func (b *BRSQLite) Capabilities(ctx context.Context) (Capabilities, error) {
 	}, nil
 }
 
-// List returns tasks matching query from br list --json. Closed tasks are
+// List returns tasks matching query from br list --json, hydrating BlockedBy
+// dependencies so returned tasks match Dependencies(id). Closed tasks are
 // fetched when query.IncludeClosed is true or query.Statuses contains StatusClosed.
 func (b *BRSQLite) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	args := []string{"list", "--limit", "0"}
@@ -112,11 +149,258 @@ func (b *BRSQLite) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	tasks, err := parseSingleOrSliceIssues(out)
+	raws, err := parseSingleOrSliceRawIssues(out)
 	if err != nil {
 		return nil, fmt.Errorf("parse br list: %w", err)
 	}
-	return filterTasks(tasks, query), nil
+	tasks := make([]Task, 0, len(raws))
+	depCounts := make(map[string]int)
+	for _, r := range raws {
+		t := r.toTask()
+		if len(t.BlockedBy) == 0 && r.DependencyCount > 0 {
+			depCounts[t.ID] = r.DependencyCount
+		}
+		tasks = append(tasks, t)
+	}
+	filtered := filterTasks(tasks, query)
+	if len(depCounts) == 0 || len(filtered) == 0 {
+		return filtered, nil
+	}
+	if err := b.hydrateListDependencies(ctx, filtered, depCounts); err != nil {
+		return nil, err
+	}
+	return filtered, nil
+}
+
+func (b *BRSQLite) hydrateListDependencies(ctx context.Context, tasks []Task, depCounts map[string]int) error {
+	needIdx := make(map[string][]int)
+	needIDs := make([]string, 0, len(tasks))
+	for i := range tasks {
+		id := tasks[i].ID
+		if depCounts[id] <= 0 {
+			continue
+		}
+		if _, seen := needIdx[id]; !seen {
+			needIDs = append(needIDs, id)
+		}
+		needIdx[id] = append(needIdx[id], i)
+	}
+	if len(needIDs) == 0 {
+		return nil
+	}
+
+	remaining := needIDs
+	if len(needIDs) > brShowDirectThreshold {
+		if depsByID, ok := b.tryLoadFreshJSONLDeps(ctx, needIDs, depCounts); ok {
+			var unresolved []string
+			for _, id := range needIDs {
+				if refs, found := depsByID[id]; found {
+					for _, idx := range needIdx[id] {
+						tasks[idx].BlockedBy = slices.Clone(refs)
+					}
+				} else {
+					unresolved = append(unresolved, id)
+				}
+			}
+			remaining = unresolved
+		}
+	}
+
+	if len(remaining) == 0 {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return &AdapterError{Category: "br_cli", Cause: ctx.Err()}
+	}
+	depsByID, err := b.loadDepsViaShow(ctx, remaining)
+	if err != nil {
+		return err
+	}
+	for _, id := range remaining {
+		if refs, found := depsByID[id]; found {
+			for _, idx := range needIdx[id] {
+				tasks[idx].BlockedBy = slices.Clone(refs)
+			}
+		}
+	}
+	return nil
+}
+
+func (b *BRSQLite) tryLoadFreshJSONLDeps(ctx context.Context, needIDs []string, depCounts map[string]int) (map[string][]DependencyRef, bool) {
+	statusOut, err := b.run(ctx, "sync", "--status")
+	if err != nil {
+		return nil, false
+	}
+	var status brSyncStatusResponse
+	if err := json.Unmarshal(bytes.TrimSpace(statusOut), &status); err != nil {
+		return nil, false
+	}
+	if !status.JSONLExists || status.DirtyCount != 0 || status.DBNewer || status.JSONLNewer || status.CoverageDrift {
+		return nil, false
+	}
+
+	jsonlPath, ok := b.resolveJSONLPath(ctx)
+	if !ok {
+		return nil, false
+	}
+
+	needCounts := make(map[string]int, len(needIDs))
+	for _, id := range needIDs {
+		needCounts[id] = depCounts[id]
+	}
+	depsByID, err := readBRJSONLDependencies(jsonlPath, needCounts)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			b.invalidateJSONLPath(jsonlPath)
+		}
+		return nil, false
+	}
+	return depsByID, true
+}
+
+func brJSONLEnvKey() string {
+	return os.Getenv("BEADS_DB") + "\x00" + os.Getenv("BEADS_DIR")
+}
+
+func (b *BRSQLite) resolveJSONLPath(ctx context.Context) (string, bool) {
+	envKey := brJSONLEnvKey()
+	b.jsonlMu.Lock()
+	if b.jsonlPath != "" && b.jsonlEnv == envKey {
+		cached := b.jsonlPath
+		b.jsonlMu.Unlock()
+		return cached, true
+	}
+	b.jsonlMu.Unlock()
+
+	whereOut, err := b.run(ctx, "where")
+	if err != nil {
+		return "", false
+	}
+	var where brWhereResponse
+	if err := json.Unmarshal(bytes.TrimSpace(whereOut), &where); err != nil {
+		return "", false
+	}
+	path := strings.TrimSpace(where.JSONLPath)
+	if path == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(path) && b.dir != "" {
+		path = filepath.Join(b.dir, path)
+	}
+
+	b.jsonlMu.Lock()
+	b.jsonlEnv = envKey
+	b.jsonlPath = path
+	b.jsonlMu.Unlock()
+	return path, true
+}
+
+func (b *BRSQLite) invalidateJSONLPath(path string) {
+	b.jsonlMu.Lock()
+	if b.jsonlPath == path {
+		b.jsonlPath = ""
+		b.jsonlEnv = ""
+	}
+	b.jsonlMu.Unlock()
+}
+
+func readBRJSONLDependencies(path string, needCounts map[string]int) (map[string][]DependencyRef, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	reader := bufio.NewReaderSize(f, 64*1024)
+	titleByID := make(map[string]string)
+	rawMatched := make(map[string][]DependencyRef, len(needCounts))
+
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var item brJSONLIssue
+			if err := json.Unmarshal(trimmed, &item); err != nil {
+				return nil, err
+			}
+			if item.ID != "" {
+				titleByID[item.ID] = item.Title
+				if _, needed := needCounts[item.ID]; needed {
+					rawMatched[item.ID] = rawDepsToRefs(item.Deps)
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, readErr
+		}
+	}
+
+	resolved := make(map[string][]DependencyRef, len(needCounts))
+	for id, wantCount := range needCounts {
+		refs, ok := rawMatched[id]
+		if !ok || len(refs) != wantCount {
+			continue
+		}
+		for i := range refs {
+			if refs[i].Title == "" {
+				refs[i].Title = titleByID[refs[i].ID]
+			}
+		}
+		resolved[id] = refs
+	}
+	return resolved, nil
+}
+
+func (b *BRSQLite) loadDepsViaShow(ctx context.Context, ids []string) (map[string][]DependencyRef, error) {
+	depsByID := make(map[string][]DependencyRef, len(ids))
+	for start := 0; start < len(ids); start += brShowBatchSize {
+		end := min(start+brShowBatchSize, len(ids))
+		batch := ids[start:end]
+		args := make([]string, 0, len(batch)+1)
+		args = append(args, "show")
+		args = append(args, batch...)
+		out, err := b.run(ctx, args...)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				for _, id := range batch {
+					refs, depErr := b.Dependencies(ctx, id)
+					if depErr != nil {
+						if errors.Is(depErr, ErrNotFound) {
+							continue
+						}
+						return nil, depErr
+					}
+					depsByID[id] = refs
+				}
+				continue
+			}
+			return nil, err
+		}
+		shown, err := parseSingleOrSliceIssues(out)
+		if err != nil {
+			return nil, fmt.Errorf("parse br show: %w", err)
+		}
+		for _, t := range shown {
+			depsByID[t.ID] = t.BlockedBy
+		}
+		for _, id := range batch {
+			if _, ok := depsByID[id]; ok {
+				continue
+			}
+			refs, depErr := b.Dependencies(ctx, id)
+			if depErr != nil {
+				if errors.Is(depErr, ErrNotFound) {
+					continue
+				}
+				return nil, depErr
+			}
+			depsByID[id] = refs
+		}
+	}
+	return depsByID, nil
 }
 
 // Ready returns unblocked open tasks from br ready --json.
@@ -327,22 +611,7 @@ func (b *BRSQLite) Dependencies(ctx context.Context, id string) ([]DependencyRef
 	if err := json.Unmarshal(trimmed, &raws); err != nil {
 		return nil, fmt.Errorf("parse br dep list: %w", err)
 	}
-	refs := make([]DependencyRef, 0, len(raws))
-	for _, d := range raws {
-		depID := d.DependsOnID
-		if depID == "" {
-			depID = d.ID
-		}
-		if depID == "" {
-			continue
-		}
-		typ := d.DepType
-		if typ == "" {
-			typ = d.Type
-		}
-		refs = append(refs, DependencyRef{ID: depID, Title: d.Title, Type: typ})
-	}
-	return refs, nil
+	return rawDepsToRefs(raws), nil
 }
 
 // AddLabel attaches a label to a task.
