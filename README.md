@@ -324,7 +324,7 @@ Your adapter can be written in any language.
 
 ## Testing, Security, and License
 
-- Release notes and changelog: [`CHANGELOG.md`](CHANGELOG.md)
+- Release notes and changelog: [`CHANGELOG.md`](CHANGELOG.md); release process: [`RELEASING.md`](RELEASING.md)
 - Running unit, contract, and E2E tests and contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - Vulnerability reporting and subprocess trust model: [`SECURITY.md`](SECURITY.md)
 - License: [MIT](LICENSE)
