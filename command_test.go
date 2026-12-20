@@ -21,9 +21,22 @@ func TestMain(m *testing.M) {
 		if len(os.Args) > 1 && os.Args[1] == commandHelperFlag {
 			os.Exit(runCommandHelper(os.Args[2:]))
 		}
+		if len(os.Args) > 1 && os.Args[1] == execHelperFlag {
+			os.Exit(runExecHelper(os.Args[2:]))
+		}
+		if mode := os.Getenv("TASKSTORE_CONTRACT_CLI_MODE"); mode != "" {
+			os.Exit(runContractFakeCLI(mode, os.Args[1:]))
+		}
 		if mode := os.Getenv("TASKSTORE_FAKE_CLI_MODE"); mode != "" {
 			os.Exit(runFakeCLI(mode, os.Args[1:]))
 		}
+	}
+	if !strings.Contains(os.Getenv("GORACE"), "atexit_sleep_ms") {
+		val := strings.TrimSpace(os.Getenv("GORACE"))
+		if val != "" {
+			val += " "
+		}
+		_ = os.Setenv("GORACE", val+"atexit_sleep_ms=0")
 	}
 	os.Exit(m.Run())
 }
@@ -138,6 +151,27 @@ func runCommandHelper(args []string) int {
 	case "exit-fail":
 		fmt.Fprint(os.Stderr, "simulated helper failure")
 		return 1
+	case "sleep":
+		if len(args) > 1 && args[1] != "" {
+			_ = os.WriteFile(args[1], []byte("ready"), 0o600)
+		}
+		time.Sleep(30 * time.Second)
+		return 0
+	case "capture-dispatchable":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "missing capture path")
+			return 2
+		}
+		rawReq, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if err := os.WriteFile(args[1], rawReq, 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return writeHelperResult([]helperIssue{})
 	case "error":
 		code := ""
 		msg := "forced error"
@@ -198,6 +232,13 @@ func runStatefulHelper(statePath string) int {
 	if req.Version != commandProtocolVersion {
 		return writeHelperError("unsupported_version", fmt.Sprintf("got %d", req.Version))
 	}
+
+	unlock, err := lockTestStateFile(statePath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer unlock()
 
 	st, err := loadHelperState(statePath)
 	if err != nil {
