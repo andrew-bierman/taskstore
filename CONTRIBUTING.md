@@ -1,29 +1,61 @@
 # Contributing
 
-Issues and pull requests are welcome. The interface is pre-1.0 and still
-changing, so open an issue before starting a large change.
+Issues and pull requests are welcome. `taskstore` is pre-1.0 and the interface
+is still settling, so open an issue to align on design before starting a large
+change.
 
-## Tests
+## Prerequisites
+
+- Go 1.23+
+- Optional tracker CLIs for end-to-end tests:
+  - [`br`](https://github.com/Dicklesworthstone/beads_rust) (`br-sqlite`)
+  - [`bd`](https://github.com/steveyegge/beads) (`bd-dolt`)
+  - [`tk`](https://github.com/wedow/ticket) (`tk`)
+
+## Running Tests
+
+Run the full test suite (unit, contract, and end-to-end tests) with the race
+detector enabled:
 
 ```sh
-go test ./...
+go test -race ./...
 ```
 
-The full suite includes end-to-end tests that run real tracker CLIs and skip
-locally when a binary is not on `PATH` (in CI, missing binaries fail). Install
-[`br`](https://github.com/Dicklesworthstone/beads_rust),
-[`bd`](https://github.com/steveyegge/beads), and
-[`tk`](https://github.com/wedow/ticket) to run them, or run only the unit tests:
+End-to-end tests invoke real tracker binaries on `PATH`:
+
+- **Locally:** if a tracker binary (`br`, `bd`, or `tk`) is missing from `PATH`,
+  its E2E test skips automatically.
+- **In CI (`CI` env var set):** missing required binaries fail the test run
+  instead of skipping.
+
+To run only unit and config tests without tracker binaries installed:
 
 ```sh
-go test -run TestConfig ./...
+go test -race -run 'TestConfig|TestError|TestContract' ./...
 ```
 
-CI runs the unit tests plus `go test -race -run 'TestE2E(BRSQLite|TK)' ./...`.
+## Pure-Go and Vet Checks
 
-Keep the library pure Go: `CGO_ENABLED=0 go build ./...` must pass.
+`taskstore` must stay pure Go with zero CGO dependencies and compile cleanly
+across platforms, including the standalone examples:
 
-## Commits
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./... ./examples/...
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./... ./examples/...
+go vet ./... ./examples/...
+```
 
-Start commit subjects with a [gitmoji](https://gitmoji.dev), for example
-`🐛 fix: handle empty tk output`.
+Built-in adapters should always shell out to the tracker CLI rather than
+opening a tracker's database directly, so each tracker retains ownership of its
+locks and storage format.
+
+## Commits and Pull Requests
+
+- Start commit subjects with a [gitmoji](https://gitmoji.dev) followed by a
+  short imperative summary (for example, `🐛 Handle empty tk listing output`).
+- Keep commits small and focused—one logical change per commit.
+- Include unit or contract tests for behavior changes, and update `README.md`
+  or `PROTOCOL.md` when changing public APIs, capabilities, or protocol
+  behavior.
+- Verify `go test -race ./...`, `go vet ./...`, and `CGO_ENABLED=0 go build ./...`
+  pass before opening a pull request.
