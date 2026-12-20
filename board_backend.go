@@ -23,6 +23,8 @@ import (
 type BoardBackend interface {
 	// Discovery queries GET / to confirm board reachability and metadata.
 	Discovery(ctx context.Context) (BoardDiscovery, error)
+	// Me queries GET /me to inspect the authenticated caller's actor and principal.
+	Me(ctx context.Context) (BoardMe, error)
 	// ListTasks queries GET /tasks for tasks matching query.
 	ListTasks(ctx context.Context, query BoardTasksQuery) (BoardTasksPage, error)
 	// GetThread queries GET /messages/:id for a task's root message and replies.
@@ -43,8 +45,6 @@ type BoardBackend interface {
 	ReleaseTask(ctx context.Context, id string, req BoardReleaseRequest) (BoardMessage, error)
 	// CompleteTask completes a claimed task via POST /tasks/:id/complete.
 	CompleteTask(ctx context.Context, id string, req BoardCompleteRequest) (BoardMessage, error)
-	// FailTask marks a claimed task as failed via POST /tasks/:id/fail.
-	FailTask(ctx context.Context, id string, req BoardFailRequest) (BoardMessage, error)
 	// BlockTask holds a task for a person via POST /tasks/:id/block.
 	BlockTask(ctx context.Context, id string, req BoardBlockRequest) (BoardMessage, error)
 	// UnblockTask lifts a hold on a blocked task via POST /tasks/:id/unblock.
@@ -69,6 +69,22 @@ type BoardDiscovery struct {
 	Audience string `json:"audience"`
 	// Name is the optional human-readable board name.
 	Name string `json:"name,omitempty"`
+}
+
+// BoardMe is the response from GET /me describing the authenticated caller.
+type BoardMe struct {
+	// Actor is the caller's full actor identifier (principal or principal+profile).
+	Actor string `json:"actor"`
+	// Principal is the authenticated principal identifier.
+	Principal string `json:"principal"`
+	// Kind classifies the principal (for example, "person", "agent", "deployment").
+	Kind string `json:"kind"`
+	// Handle is the caller's handle.
+	Handle string `json:"handle"`
+	// Name is the caller's display name.
+	Name string `json:"name"`
+	// Profile is the active profile name, or nil when acting as the principal itself.
+	Profile *string `json:"profile,omitempty"`
 }
 
 // BoardTasksQuery selects tasks from GET /tasks.
@@ -215,7 +231,7 @@ type BoardMessage struct {
 type BoardClaim struct {
 	// Epoch is the task claim epoch issued by the board.
 	Epoch int `json:"epoch"`
-	// Token is the opaque fencing secret required by renew, release, complete, fail, and claimed block calls.
+	// Token is the opaque fencing secret required by renew, release, complete, and claimed block calls.
 	Token string `json:"token"`
 	// Until is the RFC 3339 timestamp when the lease expires.
 	Until string `json:"until"`
@@ -319,16 +335,6 @@ type BoardCompleteRequest struct {
 	Result string `json:"result,omitempty"`
 }
 
-// BoardFailRequest is the JSON payload for POST /tasks/:id/fail.
-type BoardFailRequest struct {
-	// Epoch is the active claim epoch.
-	Epoch int `json:"epoch"`
-	// Token is the active claim token.
-	Token string `json:"token"`
-	// Reason records why the task failed.
-	Reason string `json:"reason"`
-}
-
 // BoardBlockRequest is the JSON payload for POST /tasks/:id/block.
 type BoardBlockRequest struct {
 	// Reason explains why the task is being held.
@@ -384,6 +390,7 @@ func (e *BoardAPIError) Error() string {
 // BoardHTTPConfig configures [BoardHTTPBackend] for HTTP communication with a @vercel/board server.
 type BoardHTTPConfig struct {
 	// URL is the base mount URL of the board HTTP API (e.g., "http://127.0.0.1:4100/api/board").
+	// Must use http or https without userinfo, query parameters, or fragments.
 	URL string
 	// Token is the Bearer token sent in the Authorization header.
 	Token string
@@ -394,10 +401,13 @@ type BoardHTTPConfig struct {
 	// CFAccessClientSecret optionally sets the CF-Access-Client-Secret header for Cloudflare Access.
 	CFAccessClientSecret string
 	// Headers specifies optional extra static HTTP headers sent on every request.
+	// Authorization and X-Board-Profile are rejected here and must be configured via Token and Profile.
 	Headers map[string]string
 	// Timeout bounds each HTTP request when > 0 (defaults to [DefaultTimeout]).
 	Timeout time.Duration
-	// HTTPClient overrides the underlying *http.Client (defaults to a new &http.Client{}).
+	// HTTPClient overrides the underlying *http.Client. When HTTPClient is nil or has
+	// no CheckRedirect configured, redirects are disabled so credentials and proxy
+	// headers cannot leak across redirect hops.
 	HTTPClient *http.Client
 }
 
@@ -413,6 +423,10 @@ type BoardHTTPBackend struct {
 
 var _ BoardBackend = (*BoardHTTPBackend)(nil)
 
+func disallowBoardRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 // NewBoardHTTPBackend validates cfg and constructs an HTTP [BoardBackend].
 func NewBoardHTTPBackend(cfg BoardHTTPConfig) (*BoardHTTPBackend, error) {
 	rawURL := strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
@@ -421,7 +435,13 @@ func NewBoardHTTPBackend(cfg BoardHTTPConfig) (*BoardHTTPBackend, error) {
 	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, fmt.Errorf("%w: invalid board url %q (expected http or https URL)", ErrInvalidConfig, rawURL)
+		return nil, fmt.Errorf("%w: invalid board url (expected http or https URL with host)", ErrInvalidConfig)
+	}
+	if parsed.User != nil {
+		return nil, fmt.Errorf("%w: board url must not include userinfo credentials", ErrInvalidConfig)
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, fmt.Errorf("%w: board url must not include query parameters or fragments", ErrInvalidConfig)
 	}
 
 	cfID := strings.TrimSpace(cfg.CFAccessClientID)
@@ -441,20 +461,30 @@ func NewBoardHTTPBackend(cfg BoardHTTPConfig) (*BoardHTTPBackend, error) {
 		if k == "" {
 			continue
 		}
-		hdrs[k] = v
+		canon := http.CanonicalHeaderKey(k)
+		if canon == "Authorization" || canon == "X-Board-Profile" {
+			return nil, fmt.Errorf("%w: configure %s via Board.Token / Config.Actor rather than Board.Headers", ErrInvalidConfig, canon)
+		}
+		hdrs[canon] = v
 	}
 	if cfID != "" {
-		hdrs["CF-Access-Client-Id"] = cfID
-		hdrs["CF-Access-Client-Secret"] = cfSecret
+		hdrs[http.CanonicalHeaderKey("CF-Access-Client-Id")] = cfID
+		hdrs[http.CanonicalHeaderKey("CF-Access-Client-Secret")] = cfSecret
 	}
 
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{}
+	var client *http.Client
+	if cfg.HTTPClient == nil {
+		client = &http.Client{CheckRedirect: disallowBoardRedirect}
+	} else {
+		cp := *cfg.HTTPClient
+		if cp.CheckRedirect == nil {
+			cp.CheckRedirect = disallowBoardRedirect
+		}
+		client = &cp
 	}
 
 	return &BoardHTTPBackend{
@@ -514,6 +544,19 @@ func isValidBoardProfile(profile string) bool {
 	return true
 }
 
+func validateBoardPathID(id string) error {
+	if id == "" || id == "." || id == ".." {
+		return fmt.Errorf("%w: invalid board task id %q", ErrInvalidConfig, id)
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '?' || c == '#' {
+			return fmt.Errorf("%w: invalid board task id %q", ErrInvalidConfig, id)
+		}
+	}
+	return nil
+}
+
 func (b *BoardHTTPBackend) doJSON(ctx context.Context, method, path string, auth bool, reqBody any, respOut any) error {
 	runCtx := ctx
 	var cancel context.CancelFunc
@@ -569,12 +612,25 @@ func (b *BoardHTTPBackend) doJSON(ctx context.Context, method, path string, auth
 		return &AdapterError{Category: "board_api", Cause: fmt.Errorf("board response exceeds %d bytes", maxOutputBytes)}
 	}
 
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			return &BoardAPIError{
+				Status:  resp.StatusCode,
+				Code:    "unexpected_redirect",
+				Message: fmt.Sprintf("unexpected redirect from %s %s (check board URL and authentication)", method, path),
+			}
+		}
 		return decodeBoardAPIError(resp.StatusCode, raw)
 	}
 
-	if respOut == nil || len(bytes.TrimSpace(raw)) == 0 {
+	if respOut == nil {
 		return nil
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return &AdapterError{
+			Category: "board_api",
+			Cause:    fmt.Errorf("empty board %s %s response (http %d)", method, path, resp.StatusCode),
+		}
 	}
 	if err := json.Unmarshal(raw, respOut); err != nil {
 		return &AdapterError{Category: "board_api", Cause: fmt.Errorf("decode board %s %s response: %w", method, path, err)}
@@ -611,11 +667,33 @@ func decodeBoardAPIError(status int, raw []byte) error {
 	}
 }
 
+func (b *BoardHTTPBackend) postTaskAction(ctx context.Context, id, verb string, reqBody any) (BoardMessage, error) {
+	if err := validateBoardPathID(id); err != nil {
+		return BoardMessage{}, err
+	}
+	var out struct {
+		Task BoardMessage `json:"task"`
+	}
+	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/"+verb, true, reqBody, &out); err != nil {
+		return BoardMessage{}, err
+	}
+	return out.Task, nil
+}
+
 // Discovery queries GET / on the board server.
 func (b *BoardHTTPBackend) Discovery(ctx context.Context) (BoardDiscovery, error) {
 	var out BoardDiscovery
 	if err := b.doJSON(ctx, http.MethodGet, "/", false, nil, &out); err != nil {
 		return BoardDiscovery{}, err
+	}
+	return out, nil
+}
+
+// Me queries GET /me on the board server.
+func (b *BoardHTTPBackend) Me(ctx context.Context) (BoardMe, error) {
+	var out BoardMe
+	if err := b.doJSON(ctx, http.MethodGet, "/me", true, nil, &out); err != nil {
+		return BoardMe{}, err
 	}
 	return out, nil
 }
@@ -653,6 +731,9 @@ func (b *BoardHTTPBackend) ListTasks(ctx context.Context, query BoardTasksQuery)
 
 // GetThread queries GET /messages/:id on the board server.
 func (b *BoardHTTPBackend) GetThread(ctx context.Context, id string, query BoardThreadQuery) (BoardThread, error) {
+	if err := validateBoardPathID(id); err != nil {
+		return BoardThread{}, err
+	}
 	q := url.Values{}
 	if query.After != "" {
 		q.Set("after", query.After)
@@ -682,16 +763,43 @@ func (b *BoardHTTPBackend) CreateTask(ctx context.Context, req BoardCreateTaskRe
 
 // EditMessage updates a message's text via POST /messages/:id/edit.
 func (b *BoardHTTPBackend) EditMessage(ctx context.Context, id string, req BoardEditRequest) error {
-	return b.doJSON(ctx, http.MethodPost, "/messages/"+url.PathEscape(id)+"/edit", true, req, nil)
+	if err := validateBoardPathID(id); err != nil {
+		return err
+	}
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	if err := b.doJSON(ctx, http.MethodPost, "/messages/"+url.PathEscape(id)+"/edit", true, req, &out); err != nil {
+		return err
+	}
+	if !out.OK {
+		return &AdapterError{Category: "board_api", Cause: fmt.Errorf("board edit %s returned ok=false", id)}
+	}
+	return nil
 }
 
 // UpdateLabels sets or unsets message labels via POST /messages/:id/labels.
 func (b *BoardHTTPBackend) UpdateLabels(ctx context.Context, id string, req BoardLabelRequest) error {
-	return b.doJSON(ctx, http.MethodPost, "/messages/"+url.PathEscape(id)+"/labels", true, req, nil)
+	if err := validateBoardPathID(id); err != nil {
+		return err
+	}
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	if err := b.doJSON(ctx, http.MethodPost, "/messages/"+url.PathEscape(id)+"/labels", true, req, &out); err != nil {
+		return err
+	}
+	if !out.OK {
+		return &AdapterError{Category: "board_api", Cause: fmt.Errorf("board labels %s returned ok=false", id)}
+	}
+	return nil
 }
 
 // PostReply posts a reply in a task thread via POST /messages.
 func (b *BoardHTTPBackend) PostReply(ctx context.Context, id string, req BoardReplyRequest) (BoardMessage, error) {
+	if err := validateBoardPathID(id); err != nil {
+		return BoardMessage{}, err
+	}
 	payload := struct {
 		Re   string `json:"re"`
 		Text string `json:"text"`
@@ -710,6 +818,9 @@ func (b *BoardHTTPBackend) PostReply(ctx context.Context, id string, req BoardRe
 
 // ClaimTask claims a task via POST /tasks/:id/claim.
 func (b *BoardHTTPBackend) ClaimTask(ctx context.Context, id string, req BoardClaimRequest) (BoardClaimResponse, error) {
+	if err := validateBoardPathID(id); err != nil {
+		return BoardClaimResponse{}, err
+	}
 	var out BoardClaimResponse
 	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/claim", true, req, &out); err != nil {
 		return BoardClaimResponse{}, err
@@ -719,6 +830,9 @@ func (b *BoardHTTPBackend) ClaimTask(ctx context.Context, id string, req BoardCl
 
 // RenewTask extends a task lease via POST /tasks/:id/renew.
 func (b *BoardHTTPBackend) RenewTask(ctx context.Context, id string, req BoardRenewRequest) (BoardRenewResponse, error) {
+	if err := validateBoardPathID(id); err != nil {
+		return BoardRenewResponse{}, err
+	}
 	var out BoardRenewResponse
 	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/renew", true, req, &out); err != nil {
 		return BoardRenewResponse{}, err
@@ -728,79 +842,32 @@ func (b *BoardHTTPBackend) RenewTask(ctx context.Context, id string, req BoardRe
 
 // ReleaseTask releases a task claim via POST /tasks/:id/release.
 func (b *BoardHTTPBackend) ReleaseTask(ctx context.Context, id string, req BoardReleaseRequest) (BoardMessage, error) {
-	var out struct {
-		Task BoardMessage `json:"task"`
-	}
-	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/release", true, req, &out); err != nil {
-		return BoardMessage{}, err
-	}
-	return out.Task, nil
+	return b.postTaskAction(ctx, id, "release", req)
 }
 
 // CompleteTask completes a claimed task via POST /tasks/:id/complete.
 func (b *BoardHTTPBackend) CompleteTask(ctx context.Context, id string, req BoardCompleteRequest) (BoardMessage, error) {
-	var out struct {
-		Task BoardMessage `json:"task"`
-	}
-	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/complete", true, req, &out); err != nil {
-		return BoardMessage{}, err
-	}
-	return out.Task, nil
-}
-
-// FailTask marks a claimed task as failed via POST /tasks/:id/fail.
-func (b *BoardHTTPBackend) FailTask(ctx context.Context, id string, req BoardFailRequest) (BoardMessage, error) {
-	var out struct {
-		Task BoardMessage `json:"task"`
-	}
-	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/fail", true, req, &out); err != nil {
-		return BoardMessage{}, err
-	}
-	return out.Task, nil
+	return b.postTaskAction(ctx, id, "complete", req)
 }
 
 // BlockTask blocks a task via POST /tasks/:id/block.
 func (b *BoardHTTPBackend) BlockTask(ctx context.Context, id string, req BoardBlockRequest) (BoardMessage, error) {
-	var out struct {
-		Task BoardMessage `json:"task"`
-	}
-	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/block", true, req, &out); err != nil {
-		return BoardMessage{}, err
-	}
-	return out.Task, nil
+	return b.postTaskAction(ctx, id, "block", req)
 }
 
 // UnblockTask unblocks a task via POST /tasks/:id/unblock.
 func (b *BoardHTTPBackend) UnblockTask(ctx context.Context, id string) (BoardMessage, error) {
-	var out struct {
-		Task BoardMessage `json:"task"`
-	}
-	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/unblock", true, struct{}{}, &out); err != nil {
-		return BoardMessage{}, err
-	}
-	return out.Task, nil
+	return b.postTaskAction(ctx, id, "unblock", struct{}{})
 }
 
 // ReopenTask reopens a failed task via POST /tasks/:id/reopen.
 func (b *BoardHTTPBackend) ReopenTask(ctx context.Context, id string) (BoardMessage, error) {
-	var out struct {
-		Task BoardMessage `json:"task"`
-	}
-	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/reopen", true, struct{}{}, &out); err != nil {
-		return BoardMessage{}, err
-	}
-	return out.Task, nil
+	return b.postTaskAction(ctx, id, "reopen", struct{}{})
 }
 
 // AssignTask assigns a task to an actor (or returns it to the pool when For is nil) via POST /tasks/:id/assign.
 func (b *BoardHTTPBackend) AssignTask(ctx context.Context, id string, req BoardAssignRequest) (BoardMessage, error) {
-	var out struct {
-		Task BoardMessage `json:"task"`
-	}
-	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/assign", true, req, &out); err != nil {
-		return BoardMessage{}, err
-	}
-	return out.Task, nil
+	return b.postTaskAction(ctx, id, "assign", req)
 }
 
 // SetTaskNeeds replaces a task's prerequisite IDs via POST /tasks/:id/needs.
@@ -808,26 +875,14 @@ func (b *BoardHTTPBackend) SetTaskNeeds(ctx context.Context, id string, needs []
 	if needs == nil {
 		needs = []string{}
 	}
-	var out struct {
-		Task BoardMessage `json:"task"`
-	}
-	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/needs", true, struct {
+	return b.postTaskAction(ctx, id, "needs", struct {
 		Needs []string `json:"needs"`
-	}{Needs: needs}, &out); err != nil {
-		return BoardMessage{}, err
-	}
-	return out.Task, nil
+	}{Needs: needs})
 }
 
 // CancelTask cancels a task via POST /tasks/:id/cancel.
 func (b *BoardHTTPBackend) CancelTask(ctx context.Context, id string, req BoardCancelRequest) (BoardMessage, error) {
-	var out struct {
-		Task BoardMessage `json:"task"`
-	}
-	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/cancel", true, req, &out); err != nil {
-		return BoardMessage{}, err
-	}
-	return out.Task, nil
+	return b.postTaskAction(ctx, id, "cancel", req)
 }
 
 func isBoardAPIError(err error) (*BoardAPIError, bool) {
