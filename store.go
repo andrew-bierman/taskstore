@@ -2,6 +2,7 @@ package taskstore
 
 import (
 	"context"
+	"slices"
 	"time"
 )
 
@@ -126,6 +127,10 @@ type ListQuery struct {
 	IncludeClosed bool `json:"include_closed,omitempty"`
 	// Limit caps the maximum number of returned tasks when greater than zero.
 	Limit int `json:"limit,omitempty"`
+}
+
+func (q ListQuery) includesClosed() bool {
+	return q.IncludeClosed || slices.Contains(q.Statuses, StatusClosed)
 }
 
 // CreateInput defines fields for creating a new task.

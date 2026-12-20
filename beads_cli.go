@@ -215,7 +215,7 @@ func parseSingleOrSliceIssues(data []byte) ([]Task, error) {
 }
 
 func filterTasks(tasks []Task, q ListQuery) []Task {
-	includeClosed := q.IncludeClosed || slices.Contains(q.Statuses, StatusClosed)
+	includeClosed := q.includesClosed()
 	out := make([]Task, 0, len(tasks))
 	for _, t := range tasks {
 		if !includeClosed && t.Status == StatusClosed {

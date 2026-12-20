@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 )
@@ -174,7 +173,7 @@ func toRPCQuery(q ListQuery) rpcQuery {
 		Metadata:      q.Metadata,
 		Labels:        q.Labels,
 		Unlimited:     q.Limit == 0,
-		IncludeClosed: q.IncludeClosed || slices.Contains(q.Statuses, StatusClosed),
+		IncludeClosed: q.includesClosed(),
 	}
 }
 

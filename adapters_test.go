@@ -51,8 +51,18 @@ func runFakeCLI(mode string, args []string) int {
 			}
 			return 0
 		case "update":
-			fmt.Fprintln(os.Stderr, "update should not have been called")
-			return 1
+			id := "t-1"
+			if len(args) > 1 {
+				id = args[1]
+			}
+			title := "Sample"
+			for i := 2; i < len(args)-1; i++ {
+				if args[i] == "--title" {
+					title = args[i+1]
+				}
+			}
+			fmt.Fprintf(os.Stdout, `{"id":%q,"title":%q,"status":"open"}`+"\n", id, title)
+			return 0
 		default:
 			fmt.Fprintln(os.Stdout, `[]`)
 			return 0
@@ -265,6 +275,25 @@ func TestBRSQLiteEdgeCases(t *testing.T) {
 			t.Fatalf("Create with Metadata unexpectedly invoked br create: %v", argv)
 		}
 	}
+
+	newTitle := "Updated title"
+	updated, err := store.Update(ctx, "t-1", UpdateInput{Title: &newTitle, ClearDefer: true})
+	if err != nil || updated.Title != newTitle {
+		t.Fatalf("populated Update = %+v, %v", updated, err)
+	}
+	calls = readFakeCLILog(t, logPath)
+	var sawUpdate bool
+	for _, argv := range calls {
+		if len(argv) > 0 && argv[0] == "update" {
+			sawUpdate = true
+			if !slices.Contains(argv, "--title") || !slices.Contains(argv, newTitle) || !slices.Contains(argv, "--defer") {
+				t.Fatalf("unexpected br update args: %v", argv)
+			}
+		}
+	}
+	if !sawUpdate {
+		t.Fatalf("expected populated Update to invoke br update, calls=%v", calls)
+	}
 }
 
 func TestBDDoltEdgeCases(t *testing.T) {
@@ -323,6 +352,25 @@ func TestBDDoltEdgeCases(t *testing.T) {
 		if len(argv) > 0 && argv[0] == "update" {
 			t.Fatalf("unexpected bd update call: %v", argv)
 		}
+	}
+
+	newTitle := "Updated dolt title"
+	updated, err := store.Update(ctx, "t-1", UpdateInput{Title: &newTitle, ClearDefer: true})
+	if err != nil || updated.Title != newTitle {
+		t.Fatalf("populated Update = %+v, %v", updated, err)
+	}
+	calls = readFakeCLILog(t, logPath)
+	var sawUpdate bool
+	for _, argv := range calls {
+		if len(argv) > 0 && argv[0] == "update" {
+			sawUpdate = true
+			if !slices.Contains(argv, "--title") || !slices.Contains(argv, newTitle) || !slices.Contains(argv, "--defer") {
+				t.Fatalf("unexpected bd update args: %v", argv)
+			}
+		}
+	}
+	if !sawUpdate {
+		t.Fatalf("expected populated Update to invoke bd update, calls=%v", calls)
 	}
 }
 
