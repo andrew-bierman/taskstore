@@ -1,0 +1,40 @@
+// Package taskstore provides a backend-neutral Go interface for managing tasks
+// across issue trackers and custom subprocess adapters.
+//
+// # Interface and Built-in Adapters
+//
+// Callers interact with tasks through the [TaskStore] interface, opened from a
+// [Config] via [Open] (or loaded from YAML/JSON via [LoadConfig]). Four
+// adapters are built in:
+//
+//   - [AdapterBRSQLite] ([BRSQLite], default): shells out to the beads_rust (br) CLI.
+//   - [AdapterBDDolt] ([BDDolt]): shells out to the classic bd CLI backed by Dolt.
+//   - [AdapterTK] ([TK]): shells out to the wedow/ticket (tk) CLI.
+//   - [AdapterCommand] ([Command]): speaks taskstore command protocol v1 (JSON
+//     over stdio) with any external adapter executable.
+//
+// # Pure-Go CLI and Stdio Model
+//
+// This package is pure Go with no CGo dependencies. Rather than opening
+// backend databases or ticket files directly, every adapter delegates reads
+// and mutations to the backend CLI or command subprocess with bounded timeouts
+// and process-group cleanup. Backends remain the sole owners of their storage
+// formats, write locks, and concurrency invariants.
+//
+// # Capability Discovery
+//
+// Optional features vary across backends. Call Capabilities on a [TaskStore] to
+// inspect a [Capabilities] value at runtime before relying on operations such
+// as atomic claims, cross-host claims, key-value metadata, post-create label
+// mutation, dependency editing, or comment listing. Unsupported operations
+// fail with an error matching [ErrUnsupported].
+//
+// # Error Semantics
+//
+// Adapters normalize backend and protocol errors into sentinel errors testable
+// with [errors.Is]: [ErrNotFound], [ErrLostRace], [ErrNotOwner], [ErrFrozen],
+// [ErrUnsupported], and [ErrInvalidConfig]. Contended claims may return a
+// [*LostRaceError] (matching [ErrLostRace]) carrying the task ID and current
+// owner, while transport or backend CLI failures wrap details in an
+// [*AdapterError] inspectable with [errors.As].
+package taskstore

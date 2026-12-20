@@ -1,18 +1,20 @@
 package taskstore
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
 
 const commandProtocolVersion = 1
 
-// Command implements TaskStore over Lambe protocol v1 JSON-RPC on stdio.
+// Command implements TaskStore over taskstore command protocol v1 (JSON over stdio).
 type Command struct {
 	argv    []string
 	dir     string
@@ -131,7 +133,7 @@ func rpcCall[R, P any](ctx context.Context, c *Command, method string, params P)
 		}
 	}
 	var resp rpcResponse
-	if err := json.Unmarshal(bytesTrimSpace(stdout), &resp); err != nil {
+	if err := json.Unmarshal(bytes.TrimSpace(stdout), &resp); err != nil {
 		return out, &AdapterError{Category: "tracker_response", Cause: fmt.Errorf("decode %s response: %w", method, err)}
 	}
 	if resp.Version != commandProtocolVersion {
@@ -172,7 +174,7 @@ func toRPCQuery(q ListQuery) rpcQuery {
 		Metadata:      q.Metadata,
 		Labels:        q.Labels,
 		Unlimited:     q.Limit == 0,
-		IncludeClosed: q.IncludeClosed,
+		IncludeClosed: q.IncludeClosed || slices.Contains(q.Statuses, StatusClosed),
 	}
 }
 
@@ -239,10 +241,15 @@ func (c *Command) Create(ctx context.Context, input CreateInput) (Task, error) {
 	return task, nil
 }
 
-// Update applies supported protocol v1 mutations (title via rename_task, defer via defer).
+// Update applies supported protocol v1 mutations (title via rename_task and
+// defer via defer). Setting unsupported fields (including ClearDefer) returns
+// ErrUnsupported, and a no-op Update returns the current task via Get.
 func (c *Command) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
-	if input.Description != nil || input.Status != nil || input.Priority != nil || input.Assignee != nil {
+	if input.Description != nil || input.Status != nil || input.Priority != nil || input.Assignee != nil || input.ClearDefer {
 		return Task{}, fmt.Errorf("%w: command protocol v1 only supports title and defer updates", ErrUnsupported)
+	}
+	if input.Title == nil && input.DeferUntil == nil {
+		return c.Get(ctx, id)
 	}
 	if input.Title != nil {
 		if _, err := rpcCall[map[string]any](ctx, c, "rename_task", map[string]any{

@@ -1,10 +1,12 @@
 package taskstore
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -62,13 +64,22 @@ func (b *BDDolt) Capabilities(ctx context.Context) (Capabilities, error) {
 	if _, _, _, err := runSubprocess(ctx, b.dir, b.bin, []string{"--version"}, nil, b.timeout); err != nil {
 		return Capabilities{}, &AdapterError{Category: "bd_cli", Cause: err}
 	}
-	return Capabilities{RenameTask: true, AtomicClaim: true, CrossHostClaim: true}, nil
+	return Capabilities{
+		RenameTask:     true,
+		AtomicClaim:    true,
+		CrossHostClaim: true,
+		Metadata:       true,
+		MutableLabels:  true,
+		Dependencies:   true,
+		ListComments:   true,
+	}, nil
 }
 
-// List returns tasks matching query from bd list --json.
+// List returns tasks matching query from bd list --json. Closed tasks are
+// fetched when query.IncludeClosed is true or query.Statuses contains StatusClosed.
 func (b *BDDolt) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	args := []string{"list", "--limit", "0"}
-	if query.IncludeClosed {
+	if query.IncludeClosed || slices.Contains(query.Statuses, StatusClosed) {
 		args = append(args, "--all")
 	}
 	out, err := b.run(ctx, args...)
@@ -153,8 +164,13 @@ func (b *BDDolt) Create(ctx context.Context, input CreateInput) (Task, error) {
 	return tasks[0], nil
 }
 
-// Update modifies mutable task fields via bd update --json.
+// Update modifies mutable task fields via bd update --json. If no mutable field
+// is set in input, it returns the current task via Get without invoking bd update.
 func (b *BDDolt) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
+	if input.Title == nil && input.Description == nil && input.Status == nil &&
+		input.Priority == nil && input.Assignee == nil && input.DeferUntil == nil && !input.ClearDefer {
+		return b.Get(ctx, id)
+	}
 	args := []string{"update", id}
 	if input.Title != nil {
 		args = append(args, "--title", *input.Title)
@@ -282,7 +298,7 @@ func (b *BDDolt) Dependencies(ctx context.Context, id string) ([]DependencyRef, 
 		return nil, err
 	}
 	var raws []rawBeadsDep
-	if err := json.Unmarshal(bytesTrimSpace(out), &raws); err != nil {
+	if err := json.Unmarshal(bytes.TrimSpace(out), &raws); err != nil {
 		return nil, fmt.Errorf("parse bd dep list: %w", err)
 	}
 	refs := make([]DependencyRef, 0, len(raws))
@@ -328,7 +344,7 @@ func (b *BDDolt) Comments(ctx context.Context, id string) ([]Comment, error) {
 		return nil, err
 	}
 	var raws []rawBeadsComment
-	if err := json.Unmarshal(bytesTrimSpace(out), &raws); err != nil {
+	if err := json.Unmarshal(bytes.TrimSpace(out), &raws); err != nil {
 		return nil, fmt.Errorf("parse bd comments: %w", err)
 	}
 	outComments := make([]Comment, 0, len(raws))
@@ -350,8 +366,12 @@ func (b *BDDolt) GetMetadata(ctx context.Context, id, key string) (string, error
 	return t.Metadata[key], nil
 }
 
-// SetMetadata sets a metadata key=value via bd update --set-metadata.
+// SetMetadata sets a metadata key=value via bd update --set-metadata. Keys that
+// are blank or contain '=' fail with ErrInvalidConfig.
 func (b *BDDolt) SetMetadata(ctx context.Context, id, key, value string) error {
+	if strings.TrimSpace(key) == "" || strings.Contains(key, "=") {
+		return fmt.Errorf("%w: metadata key must be non-empty and must not contain '='", ErrInvalidConfig)
+	}
 	_, err := b.run(ctx, "update", id, "--set-metadata", key+"="+value)
 	return err
 }

@@ -1,6 +1,7 @@
 package taskstore
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os/exec"
@@ -175,8 +176,8 @@ func (c rawBeadsComment) toComment(defaultIssueID string) Comment {
 }
 
 func parseSingleOrSliceIssues(data []byte) ([]Task, error) {
-	trimmed := bytesTrimSpace(data)
-	if len(trimmed) == 0 {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
 	}
 	if trimmed[0] == '[' {
@@ -213,14 +214,11 @@ func parseSingleOrSliceIssues(data []byte) ([]Task, error) {
 	return nil, fmt.Errorf("unexpected JSON payload")
 }
 
-func bytesTrimSpace(b []byte) []byte {
-	return []byte(strings.TrimSpace(string(b)))
-}
-
 func filterTasks(tasks []Task, q ListQuery) []Task {
+	includeClosed := q.IncludeClosed || slices.Contains(q.Statuses, StatusClosed)
 	out := make([]Task, 0, len(tasks))
 	for _, t := range tasks {
-		if !q.IncludeClosed && t.Status == StatusClosed {
+		if !includeClosed && t.Status == StatusClosed {
 			continue
 		}
 		if len(q.IDs) > 0 && !slices.Contains(q.IDs, t.ID) {

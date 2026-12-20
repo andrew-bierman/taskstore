@@ -58,6 +58,7 @@ type tkFrontmatter struct {
 }
 
 func parseTKShow(raw string) (Task, []Comment, error) {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
 	const sep = "---\n"
 	idx := strings.Index(raw, sep)
 	if idx == -1 {
@@ -151,13 +152,17 @@ func (t *TK) Capabilities(ctx context.Context) (Capabilities, error) {
 	if _, _, _, err := runSubprocess(ctx, t.dir, t.bin, []string{"help"}, nil, t.timeout); err != nil {
 		return Capabilities{}, &AdapterError{Category: "tk_cli", Cause: err}
 	}
-	return Capabilities{}, nil
+	return Capabilities{
+		Dependencies: true,
+		ListComments: true,
+	}, nil
 }
 
-// List returns tasks across ready, blocked, and (when IncludeClosed is true) closed tickets.
+// List returns tasks across ready, blocked, and (when query.IncludeClosed is
+// true or query.Statuses contains StatusClosed) closed tickets.
 func (t *TK) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	cmds := [][]string{{"ready"}, {"blocked"}}
-	if query.IncludeClosed {
+	if query.IncludeClosed || slices.Contains(query.Statuses, StatusClosed) {
 		cmds = append(cmds, []string{"closed", "--limit=1000"})
 	}
 	var ids []string
@@ -214,10 +219,14 @@ func (t *TK) Get(ctx context.Context, id string) (Task, error) {
 	return task, nil
 }
 
-// Create creates a ticket via tk create.
+// Create creates a ticket via tk create. It returns ErrUnsupported if
+// input.Metadata is non-empty because tk does not support key-value metadata.
 func (t *TK) Create(ctx context.Context, input CreateInput) (Task, error) {
 	if strings.TrimSpace(input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
+	}
+	if len(input.Metadata) > 0 {
+		return Task{}, fmt.Errorf("%w: tk CLI does not support metadata", ErrUnsupported)
 	}
 	args := []string{"create", input.Title}
 	if input.Description != "" {
