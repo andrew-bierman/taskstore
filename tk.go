@@ -266,7 +266,7 @@ func (t *TK) Claim(ctx context.Context, id string) (Task, error) {
 		return Task{}, err
 	}
 	if cur.Status != StatusOpen {
-		return Task{}, fmt.Errorf("%w: ticket %s has status %s", ErrLostRace, id, cur.Status)
+		return Task{}, &LostRaceError{ID: id, Owner: cur.Assignee}
 	}
 	if _, err := t.run(ctx, "start", id); err != nil {
 		return Task{}, err
@@ -372,9 +372,4 @@ func (t *TK) GetMetadata(ctx context.Context, id, key string) (string, error) {
 // SetMetadata returns ErrUnsupported because tk does not support key-value metadata.
 func (t *TK) SetMetadata(ctx context.Context, id, key, value string) error {
 	return fmt.Errorf("%w: tk CLI does not support metadata", ErrUnsupported)
-}
-
-// Events returns ErrJournalDisabled because tk does not expose an event journal.
-func (t *TK) Events(ctx context.Context, since int64) ([]Event, error) {
-	return nil, ErrJournalDisabled
 }

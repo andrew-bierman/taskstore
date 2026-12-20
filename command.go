@@ -3,7 +3,6 @@ package taskstore
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -63,8 +62,6 @@ type rpcRequest[P any] struct {
 type rpcError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
-	Floor   int64  `json:"floor"`
-	Head    int64  `json:"head"`
 }
 
 type rpcResponse struct {
@@ -144,7 +141,7 @@ func rpcCall[R, P any](ctx context.Context, c *Command, method string, params P)
 		}
 	}
 	if resp.Error != nil {
-		return out, mapProtocolError(resp.Error.Code, resp.Error.Message, resp.Error.Floor, resp.Error.Head)
+		return out, mapProtocolError(resp.Error.Code, resp.Error.Message)
 	}
 	if len(resp.Result) == 0 {
 		return out, nil
@@ -363,34 +360,4 @@ func (c *Command) GetMetadata(ctx context.Context, id, key string) (string, erro
 func (c *Command) SetMetadata(ctx context.Context, id, key, value string) error {
 	_, err := rpcCall[map[string]any](ctx, c, "put_metadata", map[string]any{"id": id, "key": key, "value": value})
 	return err
-}
-
-// Events reads journal events since seq via events.
-func (c *Command) Events(ctx context.Context, since int64) ([]Event, error) {
-	type rpcEvent struct {
-		Seq     int64  `json:"Seq"`
-		At      string `json:"At"`
-		Op      string `json:"Op"`
-		IssueID string `json:"IssueID"`
-		Actor   string `json:"Actor"`
-	}
-	raws, err := rpcCall[[]rpcEvent](ctx, c, "events", map[string]any{"since": since})
-	if err != nil {
-		var trunc *TruncatedError
-		if errors.As(err, &trunc) {
-			return nil, err
-		}
-		return nil, err
-	}
-	events := make([]Event, 0, len(raws))
-	for _, r := range raws {
-		events = append(events, Event{
-			Seq:     r.Seq,
-			At:      parseFlexibleTime(r.At),
-			Op:      r.Op,
-			IssueID: r.IssueID,
-			Actor:   r.Actor,
-		})
-	}
-	return events, nil
 }

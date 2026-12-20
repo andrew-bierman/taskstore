@@ -62,7 +62,7 @@ func (b *BDDolt) Capabilities(ctx context.Context) (Capabilities, error) {
 	if _, _, _, err := runSubprocess(ctx, b.dir, b.bin, []string{"--version"}, nil, b.timeout); err != nil {
 		return Capabilities{}, &AdapterError{Category: "bd_cli", Cause: err}
 	}
-	return Capabilities{RenameTask: true}, nil
+	return Capabilities{RenameTask: true, AtomicClaim: true, CrossHostClaim: true}, nil
 }
 
 // List returns tasks matching query from bd list --json.
@@ -197,7 +197,7 @@ func (b *BDDolt) Claim(ctx context.Context, id string) (Task, error) {
 		return Task{}, err
 	}
 	if cur.Status == StatusClosed || (cur.Assignee != "" && b.actor != "" && cur.Assignee != b.actor) {
-		return Task{}, fmt.Errorf("%w: task %s already assigned to %q (status %s)", ErrLostRace, id, cur.Assignee, cur.Status)
+		return Task{}, &LostRaceError{ID: id, Owner: cur.Assignee}
 	}
 	out, err := b.run(ctx, "update", id, "--claim")
 	if err != nil {
@@ -354,9 +354,4 @@ func (b *BDDolt) GetMetadata(ctx context.Context, id, key string) (string, error
 func (b *BDDolt) SetMetadata(ctx context.Context, id, key, value string) error {
 	_, err := b.run(ctx, "update", id, "--set-metadata", key+"="+value)
 	return err
-}
-
-// Events returns ErrJournalDisabled because bd CLI does not expose a sequence event stream.
-func (b *BDDolt) Events(ctx context.Context, since int64) ([]Event, error) {
-	return nil, ErrJournalDisabled
 }
