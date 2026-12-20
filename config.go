@@ -23,6 +23,8 @@ const (
 	AdapterTK AdapterKind = "tk"
 	// AdapterCommand selects the external command adapter speaking taskstore command protocol v1 over stdio.
 	AdapterCommand AdapterKind = "command"
+	// AdapterBoard selects the @vercel/board (Boardwalk / Vercel Board / board-beads) adapter.
+	AdapterBoard AdapterKind = "board"
 )
 
 // DefaultTimeout is applied to CLI and adapter subprocess invocations when Config.Timeout <= 0.
@@ -40,8 +42,10 @@ type Config struct {
 	Command []string `yaml:"command,omitempty" json:"command,omitempty"`
 	// Actor identifies the caller or worker for attribution, claims, releases, and heartbeats.
 	Actor string `yaml:"actor,omitempty" json:"actor,omitempty"`
-	// Timeout bounds each subprocess invocation; values <= 0 default to DefaultTimeout.
+	// Timeout bounds each subprocess or HTTP invocation; values <= 0 default to DefaultTimeout.
 	Timeout time.Duration `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	// Board configures AdapterBoard (HTTP endpoint/credentials or direct BoardBackend injection).
+	Board *BoardConfig `yaml:"board,omitempty" json:"board,omitempty"`
 }
 
 // FileConfig models a YAML or JSON document containing a top-level task_store block.
@@ -103,6 +107,8 @@ func Open(cfg Config) (TaskStore, error) {
 		return NewTK(resolved)
 	case AdapterCommand:
 		return NewCommand(resolved)
+	case AdapterBoard:
+		return NewBoard(resolved)
 	default:
 		return nil, fmt.Errorf("%w: unknown adapter %q", ErrInvalidConfig, resolved.Adapter)
 	}
