@@ -50,28 +50,33 @@ Two core invariants keep adapters predictable:
    injected `BoardBackend`. Each backend retains full control over write locks,
    schema migrations, and crash recovery.
 2. **Runtime capability discovery.** Trackers differ in what they support
-   (atomic claims, cross-host coordination, metadata, mutable labels, etc.).
-   Call `Capabilities(ctx)` to inspect feature flags (`RenameTask`, `MoveTask`,
-   `DeleteTask`, `AtomicClaim`, `CrossHostClaim`, `Metadata`, `MutableLabels`,
-   `Dependencies`, `ListComments`) and handle `ErrUnsupported` when an optional
-   operation is unavailable.
+   (atomic claims, cross-host coordination, metadata, mutable labels, cheap
+   store-level change detection via `Revisioner`, etc.). Call `Capabilities(ctx)`
+   to inspect feature flags (`RenameTask`, `MoveTask`, `DeleteTask`,
+   `AtomicClaim`, `CrossHostClaim`, `Metadata`, `MutableLabels`,
+   `Dependencies`, `ListComments`, `Revision`) and handle `ErrUnsupported` when
+   an optional operation is unavailable.
 
 ## Adapter Matrix
 
-| Adapter | Backend | Transport | `AtomicClaim` | `CrossHostClaim` | `RenameTask` | `Metadata` | `MutableLabels` | `Dependencies` | `ListComments` |
-| --- | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `br-sqlite` *(default)* | `beads_rust` (`br`), SQLite | `br ... --json` | Yes | No | Yes | No | Yes | Yes | Yes |
-| `bd-dolt` | classic Beads (`bd`), Dolt | `bd ... --json` | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| `tk` | `wedow/ticket` (`tk`), Markdown+YAML | `tk ...` | No | No | No | No | No | Yes | Yes |
-| `board` | `@vercel/board` (`0.87.1`): Vercel Board, Boardwalk (`boardwalk-cf`), `board-beads`, `local()` | HTTP (`net/http`) or direct `BoardBackend` | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| `command` | Any executable (protocol v1) | JSON over stdin/stdout | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Read-only\* | No\* |
+| Adapter | Backend | Transport | `AtomicClaim` | `CrossHostClaim` | `RenameTask` | `Metadata` | `MutableLabels` | `Dependencies` | `ListComments` | `Revision` |
+| --- | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `br-sqlite` *(default)* | `beads_rust` (`br`), SQLite | `br ... --json` | Yes | No | Yes | No | Yes | Yes | Yes | Local DB\* |
+| `bd-dolt` | classic Beads (`bd`), Dolt | `bd ... --json` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Local Dolt\* |
+| `tk` | `wedow/ticket` (`tk`), Markdown+YAML | `tk ...` | No | No | No | No | No | Yes | Yes | Yes |
+| `board` | `@vercel/board` (`0.87.1`): Vercel Board, Boardwalk (`boardwalk-cf`), `board-beads`, `local()` | HTTP (`net/http`) or direct `BoardBackend` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No |
+| `command` | Any executable (protocol v1) | JSON over stdin/stdout | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Read-only\* | No\* | Dynamic\* |
 
-\* The `command` adapter reports `AtomicClaim`, `CrossHostClaim`, `RenameTask`,
-`Metadata`, and `MutableLabels` (plus `MoveTask` and `DeleteTask`) dynamically
-at runtime via the `capabilities` RPC method. Protocol v1 exposes `Dependencies`
-read-only via `BlockedBy` (`AddDependency`/`RemoveDependency` return
-`ErrUnsupported`) and does not define comment listing (`Comments` returns
-`ErrUnsupported`).
+\* `br-sqlite`, `bd-dolt`, and `tk` implement the optional `Revisioner` interface
+by fingerprinting local backend metadata directly (SQLite header/WAL sidecars,
+Dolt `noms/manifest` + chunk-journal sizes, or `.tickets/*.md` stats) with zero
+subprocesses; `bd-dolt` reports `Revision: false` (and returns `ErrUnsupported`)
+when configured against a remote Dolt server. The `command` adapter reports
+`AtomicClaim`, `CrossHostClaim`, `RenameTask`, `Metadata`, `MutableLabels`, and
+`Revision` (plus `MoveTask` and `DeleteTask`) dynamically at runtime via the
+`capabilities` RPC method. Protocol v1 exposes `Dependencies` read-only via
+`BlockedBy` (`AddDependency`/`RemoveDependency` return `ErrUnsupported`) and
+does not define comment listing (`Comments` returns `ErrUnsupported`).
 
 ## Quickstart
 

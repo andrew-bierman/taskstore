@@ -100,7 +100,8 @@ Returned by `capabilities`. All fields are booleans and default to `false` if om
   "metadata": true,
   "mutable_labels": true,
   "dependencies": false,
-  "list_comments": false
+  "list_comments": false,
+  "revision": true
 }
 ```
 
@@ -115,6 +116,7 @@ Returned by `capabilities`. All fields are booleans and default to `false` if om
 | `mutable_labels` | Adapter supports post-create label mutations (`AddLabel` / `RemoveLabel` via `move_task`). |
 | `dependencies` | Adapter supports dependency queries/edges. |
 | `list_comments` | Adapter supports listing comments. |
+| `revision` | Adapter supports cheap store-level revision tokens via `revision` (`Revisioner`). |
 
 ### `Issue`
 
@@ -605,6 +607,30 @@ Writes a string metadata key-value pair on task `id`.
 **Response:**
 ```json
 {"version": 1, "result": {}}
+```
+
+---
+
+### `revision` *(optional)*
+
+Returns an opaque non-empty store-level revision token that changes whenever any task changes. Advertise `"revision": true` in `capabilities` when implemented; adapters that do not implement `revision` should return `"error": {"code": "unsupported", ...}`.
+
+**Request:**
+```json
+{
+  "version": 1,
+  "method": "revision",
+  "actor": "worker-1",
+  "params": {}
+}
+```
+
+**Response:** `result` may be a non-empty JSON string (preferred) or `{"revision": "..."}`.
+```json
+{
+  "version": 1,
+  "result": "rev-42"
+}
 ```
 
 ## Operations Not Defined in Protocol v1

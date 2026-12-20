@@ -30,7 +30,8 @@
 // Optional features vary across backends. Call Capabilities on a [TaskStore] to
 // inspect a [Capabilities] value at runtime before relying on operations such
 // as atomic claims, cross-host claims, key-value metadata, post-create label
-// mutation, dependency editing, or comment listing. Unsupported operations
+// mutation, dependency editing, comment listing, or store-level change
+// detection via the optional [Revisioner] interface. Unsupported operations
 // fail with an error matching [ErrUnsupported].
 //
 // # Error Semantics
