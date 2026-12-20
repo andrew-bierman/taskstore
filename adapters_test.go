@@ -115,6 +115,14 @@ func runFakeCLI(mode string, args []string) int {
 			// Simulate CLI returning empty/whitespace stdout for empty collections.
 			fmt.Fprint(os.Stdout, "   \n")
 			return 0
+		case "--readonly":
+			if len(args) > 1 && args[1] == "export" {
+				fmt.Fprintln(os.Stdout, `{"_type":"issue","id":"t-open","title":"Open","description":"desc","design":"des","notes":"note","acceptance_criteria":"ac","status":"open","comments":[{"id":"c-1","issue_id":"t-open","author":"alice","text":"exported comment"}]}`)
+				fmt.Fprintln(os.Stdout, `{"_type":"issue","id":"t-closed","title":"Closed","status":"closed"}`)
+				return 0
+			}
+			fmt.Fprintln(os.Stdout, `[]`)
+			return 0
 		default:
 			fmt.Fprintln(os.Stdout, `[]`)
 			return 0
@@ -133,6 +141,16 @@ func runFakeCLI(mode string, args []string) int {
 			if len(args) >= 3 && args[1] == "list" {
 				if args[2] == "t-alive" {
 					fmt.Fprintln(os.Stdout, `[{"issue_id":"t-alive","depends_on_id":"t-blocker","title":"Blocker","type":"blocks"}]`)
+					return 0
+				}
+				fmt.Fprintln(os.Stderr, `{"error":{"code":"ISSUE_NOT_FOUND","message":"issue t-gone not found"}}`)
+				return 3
+			}
+			return 1
+		case "comments":
+			if len(args) >= 3 && args[1] == "list" {
+				if args[2] == "t-alive" {
+					fmt.Fprintln(os.Stdout, `[{"id":7,"issue_id":"t-alive","author":"alice","text":"surviving comment"}]`)
 					return 0
 				}
 				fmt.Fprintln(os.Stderr, `{"error":{"code":"ISSUE_NOT_FOUND","message":"issue t-gone not found"}}`)
@@ -327,6 +345,7 @@ func TestBRSQLiteEdgeCases(t *testing.T) {
 		MutableLabels: true,
 		Dependencies:  true,
 		ListComments:  true,
+		BulkComments:  true,
 	}
 	if caps != wantCaps {
 		t.Fatalf("Capabilities = %+v, want %+v", caps, wantCaps)
@@ -416,6 +435,7 @@ func TestBDDoltEdgeCases(t *testing.T) {
 		MutableLabels:  true,
 		Dependencies:   true,
 		ListComments:   true,
+		BulkComments:   true,
 	}
 	if caps != wantCaps {
 		t.Fatalf("Capabilities = %+v, want %+v", caps, wantCaps)
@@ -499,6 +519,7 @@ func TestTKEdgeCases(t *testing.T) {
 	wantCaps := Capabilities{
 		Dependencies: true,
 		ListComments: true,
+		BulkComments: true,
 		Revision:     true,
 	}
 	if caps != wantCaps {
@@ -1167,5 +1188,77 @@ func TestReadBRJSONLDependenciesLargeLineAndCountMismatch(t *testing.T) {
 	}
 	if _, ok := got["t-missing"]; ok {
 		t.Fatalf("missing t-missing should be omitted for fallback, got %+v", got["t-missing"])
+	}
+}
+
+func TestBRSQLiteListIncludeCommentsShowNotFoundFallback(t *testing.T) {
+	clearTrackerEnv(t)
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "br.log")
+	t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+	t.Setenv("TASKSTORE_FAKE_CLI_MODE", "br-show-notfound")
+	t.Setenv("TASKSTORE_FAKE_CLI_LOG", logPath)
+
+	store, err := NewBRSQLite(Config{Path: dir, Binary: os.Args[0], Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatalf("NewBRSQLite: %v", err)
+	}
+
+	tasks, err := store.List(context.Background(), ListQuery{IncludeComments: true})
+	if err != nil {
+		t.Fatalf("List(IncludeComments) with concurrent delete: %v", err)
+	}
+	byID := make(map[string]Task, len(tasks))
+	for _, task := range tasks {
+		byID[task.ID] = task
+	}
+	wantDeps := []DependencyRef{{ID: "t-blocker", Title: "Blocker", Type: "blocks"}}
+	if !slices.Equal(byID["t-alive"].BlockedBy, wantDeps) {
+		t.Fatalf("t-alive.BlockedBy = %+v, want %+v", byID["t-alive"].BlockedBy, wantDeps)
+	}
+	if len(byID["t-alive"].Comments) != 1 || byID["t-alive"].Comments[0].Body != "surviving comment" {
+		t.Fatalf("t-alive.Comments = %+v, want surviving comment", byID["t-alive"].Comments)
+	}
+	if len(byID["t-gone"].Comments) != 0 {
+		t.Fatalf("t-gone.Comments = %+v, want empty", byID["t-gone"].Comments)
+	}
+}
+
+func TestBDDoltListIncludeCommentsUsesReadonlyExport(t *testing.T) {
+	clearTrackerEnv(t)
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "bd.log")
+	t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+	t.Setenv("TASKSTORE_FAKE_CLI_MODE", "bd")
+	t.Setenv("TASKSTORE_FAKE_CLI_LOG", logPath)
+
+	store, err := NewBDDolt(Config{Adapter: AdapterBDDolt, Path: dir, Binary: os.Args[0], Actor: "worker-bd", Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatalf("NewBDDolt: %v", err)
+	}
+
+	tasks, err := store.List(context.Background(), ListQuery{IncludeComments: true})
+	if err != nil {
+		t.Fatalf("List(IncludeComments): %v", err)
+	}
+	if len(tasks) != 1 || tasks[0].ID != "t-open" {
+		t.Fatalf("List(IncludeComments) default excludes closed: got %+v", tasks)
+	}
+	if tasks[0].Design != "des" || tasks[0].Notes != "note" || tasks[0].AcceptanceCriteria != "ac" {
+		t.Fatalf("unexpected text fields: %+v", tasks[0])
+	}
+	if len(tasks[0].Comments) != 1 || tasks[0].Comments[0].Body != "exported comment" {
+		t.Fatalf("unexpected comments: %+v", tasks[0].Comments)
+	}
+
+	calls := readFakeCLILog(t, logPath)
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 bd invocation, got %v", calls)
+	}
+	if len(calls[0]) < 2 || calls[0][0] != "--readonly" || calls[0][1] != "export" {
+		t.Fatalf("expected bd --readonly export, got %v", calls[0])
+	}
+	if slices.Contains(calls[0], "--json") {
+		t.Fatalf("bd --readonly export should not pass --json: %v", calls[0])
 	}
 }

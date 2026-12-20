@@ -64,6 +64,7 @@ func TestE2EBRSQLiteRoundTripAndConcurrency(t *testing.T) {
 		MutableLabels: true,
 		Dependencies:  true,
 		ListComments:  true,
+		BulkComments:  true,
 		Revision:      true,
 	}
 	if caps != wantCaps {
@@ -139,9 +140,25 @@ func TestE2EBRSQLiteRoundTripAndConcurrency(t *testing.T) {
 	if err := store.AddComment(ctx, mainTask.ID, "e2e comment"); err != nil {
 		t.Fatalf("AddComment: %v", err)
 	}
+	runSetupCmd(t, dir, brBin, "update", mainTask.ID, "--design", "e2e design", "--notes", "e2e notes", "--acceptance-criteria", "e2e ac")
 	comments, err := store.Comments(ctx, mainTask.ID)
 	if err != nil || len(comments) != 1 || comments[0].Body != "e2e comment" {
 		t.Fatalf("unexpected comments: %+v, err=%v", comments, err)
+	}
+	listedWithComments, err := store.List(ctx, ListQuery{IncludeClosed: true, IncludeComments: true})
+	if err != nil {
+		t.Fatalf("List(IncludeComments): %v", err)
+	}
+	mainIdx = slices.IndexFunc(listedWithComments, func(task Task) bool { return task.ID == mainTask.ID })
+	if mainIdx == -1 {
+		t.Fatalf("List(IncludeComments) missing main task %s", mainTask.ID)
+	}
+	mt := listedWithComments[mainIdx]
+	if mt.Design != "e2e design" || mt.Notes != "e2e notes" || mt.AcceptanceCriteria != "e2e ac" {
+		t.Fatalf("List missing text fields: design=%q notes=%q ac=%q", mt.Design, mt.Notes, mt.AcceptanceCriteria)
+	}
+	if len(mt.Comments) != 1 || mt.Comments[0].Body != "e2e comment" {
+		t.Fatalf("List(IncludeComments) comments = %+v, want e2e comment", mt.Comments)
 	}
 
 	claimed, err := store.Claim(ctx, mainTask.ID)
@@ -567,7 +584,7 @@ func TestE2EBDDoltRoundTrip(t *testing.T) {
 		Adapter: AdapterBDDolt,
 		Path:    dir,
 		Actor:   "worker-bd",
-		Timeout: 20 * time.Second,
+		Timeout: 45 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("Open bd-dolt: %v", err)
@@ -586,6 +603,7 @@ func TestE2EBDDoltRoundTrip(t *testing.T) {
 		MutableLabels:  true,
 		Dependencies:   true,
 		ListComments:   true,
+		BulkComments:   true,
 		Revision:       true,
 	}
 	if caps != wantCaps {
@@ -630,6 +648,36 @@ func TestE2EBDDoltRoundTrip(t *testing.T) {
 	comments, err := store.Comments(ctx, task.ID)
 	if err != nil || len(comments) != 1 || comments[0].Body != "dolt note" {
 		t.Fatalf("Comments: %+v, err=%v", comments, err)
+	}
+	runSetupCmd(t, dir, bdBin, "update", task.ID, "--design", "dolt design", "--notes", "dolt notes", "--acceptance", "dolt ac")
+	rev = mustRevisionChanged(t, ctx, revStore, rev, "update text fields")
+
+	// Bulk List with IncludeComments uses bd --readonly export without advancing Revision.
+	exported, err := store.List(ctx, ListQuery{IncludeClosed: true, IncludeComments: true})
+	if err != nil {
+		t.Fatalf("List(IncludeComments): %v", err)
+	}
+	if afterExport := mustRevision(t, ctx, revStore); afterExport != rev {
+		t.Fatalf("bd-dolt Revision changed across read-only export List: before=%q after=%q", rev, afterExport)
+	}
+	tIdx := slices.IndexFunc(exported, func(it Task) bool { return it.ID == task.ID })
+	if tIdx == -1 {
+		t.Fatalf("List(IncludeComments) missing %s", task.ID)
+	}
+	if exported[tIdx].Design != "dolt design" || exported[tIdx].Notes != "dolt notes" || exported[tIdx].AcceptanceCriteria != "dolt ac" {
+		t.Fatalf("bd-dolt List(IncludeComments) missing text fields: %+v", exported[tIdx])
+	}
+	if len(exported[tIdx].Comments) != 1 || exported[tIdx].Comments[0].Body != "dolt note" {
+		t.Fatalf("bd-dolt List(IncludeComments) comments = %+v, want dolt note", exported[tIdx].Comments)
+	}
+	// Plain List also exposes Design/Notes/AcceptanceCriteria without extra calls.
+	plainListed, err := store.List(ctx, ListQuery{IncludeClosed: true})
+	if err != nil {
+		t.Fatalf("plain List: %v", err)
+	}
+	pIdx := slices.IndexFunc(plainListed, func(it Task) bool { return it.ID == task.ID })
+	if pIdx == -1 || plainListed[pIdx].Design != "dolt design" || plainListed[pIdx].Notes != "dolt notes" || plainListed[pIdx].AcceptanceCriteria != "dolt ac" {
+		t.Fatalf("bd-dolt plain List missing text fields: %+v", plainListed)
 	}
 	if err := store.Close(ctx, task.ID, CloseInput{Reason: "done"}); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -692,6 +740,221 @@ func TestE2EBRSQLiteRevisionNoAutoFlush(t *testing.T) {
 	_ = mustRevisionChanged(t, ctx, revStore, rev, "comments add --no-auto-flush")
 }
 
+func TestE2EBRSQLiteBulkReadAndComments(t *testing.T) {
+	clearTrackerEnv(t)
+	brBin := requireBinary(t, "br")
+	ctx := context.Background()
+
+	t.Run("fresh_jsonl_fast_path_hydrates_comments_and_text_fields", func(t *testing.T) {
+		dir := t.TempDir()
+		runSetupCmd(t, dir, brBin, "init", "--prefix", "blk")
+
+		const totalIssues = 20
+		now := "2026-06-01T12:00:00Z"
+
+		type jsonlComment struct {
+			ID        int    `json:"id"`
+			IssueID   string `json:"issue_id"`
+			Author    string `json:"author"`
+			Text      string `json:"text"`
+			CreatedAt string `json:"created_at"`
+		}
+		type jsonlDep struct {
+			IssueID     string `json:"issue_id"`
+			DependsOnID string `json:"depends_on_id"`
+			Type        string `json:"type"`
+			CreatedAt   string `json:"created_at"`
+			CreatedBy   string `json:"created_by"`
+			Metadata    string `json:"metadata"`
+			ThreadID    string `json:"thread_id"`
+		}
+		type jsonlIssue struct {
+			ID                 string         `json:"id"`
+			Title              string         `json:"title"`
+			Description        string         `json:"description,omitempty"`
+			Design             string         `json:"design,omitempty"`
+			Notes              string         `json:"notes,omitempty"`
+			AcceptanceCriteria string         `json:"acceptance_criteria,omitempty"`
+			Status             string         `json:"status"`
+			Priority           int            `json:"priority"`
+			IssueType          string         `json:"issue_type"`
+			CreatedAt          string         `json:"created_at"`
+			CreatedBy          string         `json:"created_by"`
+			UpdatedAt          string         `json:"updated_at"`
+			CompactionLevel    int            `json:"compaction_level"`
+			OriginalSize       int            `json:"original_size"`
+			Dependencies       []jsonlDep     `json:"dependencies,omitempty"`
+			Comments           []jsonlComment `json:"comments,omitempty"`
+		}
+
+		var buf strings.Builder
+		nextCommentID := 1
+		for i := 0; i < totalIssues; i++ {
+			id := fmt.Sprintf("blk-%03d", i)
+			item := jsonlIssue{
+				ID:                 id,
+				Title:              fmt.Sprintf("Task %03d", i),
+				Description:        fmt.Sprintf("desc %03d", i),
+				Design:             fmt.Sprintf("design %03d", i),
+				Notes:              fmt.Sprintf("notes %03d", i),
+				AcceptanceCriteria: fmt.Sprintf("ac %03d", i),
+				Status:             "open",
+				Priority:           2,
+				IssueType:          "task",
+				CreatedAt:          now,
+				CreatedBy:          "tester",
+				UpdatedAt:          now,
+			}
+			if i > 0 {
+				item.Dependencies = []jsonlDep{{
+					IssueID:     id,
+					DependsOnID: fmt.Sprintf("blk-%03d", i-1),
+					Type:        "blocks",
+					CreatedAt:   now,
+					CreatedBy:   "tester",
+					Metadata:    "{}",
+				}}
+			}
+			if i%2 == 0 {
+				item.Comments = []jsonlComment{
+					{ID: nextCommentID, IssueID: id, Author: "alice", Text: fmt.Sprintf("c1-%03d", i), CreatedAt: now},
+					{ID: nextCommentID + 1, IssueID: id, Author: "bob", Text: fmt.Sprintf("c2-%03d", i), CreatedAt: now},
+				}
+				nextCommentID += 2
+			}
+			line, err := json.Marshal(item)
+			if err != nil {
+				t.Fatalf("marshal %d: %v", i, err)
+			}
+			buf.Write(line)
+			buf.WriteByte('\n')
+		}
+
+		jsonlPath := filepath.Join(dir, ".beads", "issues.jsonl")
+		if err := os.WriteFile(jsonlPath, []byte(buf.String()), 0o600); err != nil {
+			t.Fatalf("write issues.jsonl: %v", err)
+		}
+		runSetupCmd(t, dir, brBin, "sync", "--import-only")
+
+		store, err := Open(Config{Adapter: AdapterBRSQLite, Path: dir, Actor: "worker-blk", Timeout: 20 * time.Second})
+		if err != nil {
+			t.Fatalf("Open br-sqlite: %v", err)
+		}
+		brStore := store.(*BRSQLite)
+
+		beforeInfo, err := os.Stat(jsonlPath)
+		if err != nil {
+			t.Fatalf("stat before: %v", err)
+		}
+
+		listed, err := store.List(ctx, ListQuery{IncludeClosed: true, IncludeComments: true})
+		if err != nil {
+			t.Fatalf("List(IncludeComments): %v", err)
+		}
+		brStore.jsonlMu.Lock()
+		cachedPath := brStore.jsonlPath
+		brStore.jsonlMu.Unlock()
+		if cachedPath != jsonlPath {
+			t.Fatalf("expected JSONL fast path to cache %q, got %q", jsonlPath, cachedPath)
+		}
+		if len(listed) != totalIssues {
+			t.Fatalf("got %d tasks, want %d", len(listed), totalIssues)
+		}
+		byID := make(map[string]Task, len(listed))
+		for _, task := range listed {
+			byID[task.ID] = task
+		}
+		for i := 0; i < totalIssues; i++ {
+			id := fmt.Sprintf("blk-%03d", i)
+			got := byID[id]
+			if got.Design != fmt.Sprintf("design %03d", i) || got.Notes != fmt.Sprintf("notes %03d", i) || got.AcceptanceCriteria != fmt.Sprintf("ac %03d", i) {
+				t.Fatalf("task %s text fields mismatch: design=%q notes=%q ac=%q", id, got.Design, got.Notes, got.AcceptanceCriteria)
+			}
+			if i > 0 {
+				wantDep := []DependencyRef{{ID: fmt.Sprintf("blk-%03d", i-1), Title: fmt.Sprintf("Task %03d", i-1), Type: "blocks"}}
+				assertDepRefsEqual(t, got.BlockedBy, wantDep)
+			}
+			if i%2 == 0 {
+				if len(got.Comments) != 2 || got.Comments[0].Body != fmt.Sprintf("c1-%03d", i) || got.Comments[1].Body != fmt.Sprintf("c2-%03d", i) {
+					t.Fatalf("task %s comments = %+v", id, got.Comments)
+				}
+			} else if len(got.Comments) != 0 {
+				t.Fatalf("task %s unexpected comments = %+v", id, got.Comments)
+			}
+		}
+
+		afterInfo, err := os.Stat(jsonlPath)
+		if err != nil {
+			t.Fatalf("stat after: %v", err)
+		}
+		if !afterInfo.ModTime().Equal(beforeInfo.ModTime()) || afterInfo.Size() != beforeInfo.Size() {
+			t.Fatalf("List(IncludeComments) mutated issues.jsonl: before=(%v,%d) after=(%v,%d)",
+				beforeInfo.ModTime(), beforeInfo.Size(), afterInfo.ModTime(), afterInfo.Size())
+		}
+	})
+
+	t.Run("dirty_unflushed_comments_fall_back_to_batched_show_readonly", func(t *testing.T) {
+		dir := t.TempDir()
+		runSetupCmd(t, dir, brBin, "init", "--prefix", "drc")
+
+		store, err := Open(Config{Adapter: AdapterBRSQLite, Path: dir, Actor: "worker-drc", Timeout: 20 * time.Second})
+		if err != nil {
+			t.Fatalf("Open br-sqlite: %v", err)
+		}
+		brStore := store.(*BRSQLite)
+
+		created := make([]Task, 5)
+		for i := range created {
+			task, err := store.Create(ctx, CreateInput{Title: fmt.Sprintf("Dirty comment task %d", i)})
+			if err != nil {
+				t.Fatalf("Create %d: %v", i, err)
+			}
+			created[i] = task
+		}
+
+		jsonlPath := filepath.Join(dir, ".beads", "issues.jsonl")
+		beforeInfo, err := os.Stat(jsonlPath)
+		if err != nil {
+			t.Fatalf("stat before: %v", err)
+		}
+
+		for i, task := range created {
+			runSetupCmd(t, dir, brBin, "comments", "add", task.ID, fmt.Sprintf("unflushed-%d", i), "--no-auto-flush")
+		}
+
+		listed, err := store.List(ctx, ListQuery{IncludeClosed: true, IncludeComments: true})
+		if err != nil {
+			t.Fatalf("List(IncludeComments) on dirty DB: %v", err)
+		}
+		brStore.jsonlMu.Lock()
+		cachedPath := brStore.jsonlPath
+		brStore.jsonlMu.Unlock()
+		if cachedPath != "" {
+			t.Fatalf("expected dirty DB to bypass JSONL cache, got %q", cachedPath)
+		}
+		byID := make(map[string]Task, len(listed))
+		for _, task := range listed {
+			byID[task.ID] = task
+		}
+		for i, task := range created {
+			got := byID[task.ID]
+			wantBody := fmt.Sprintf("unflushed-%d", i)
+			if len(got.Comments) != 1 || got.Comments[0].Body != wantBody {
+				t.Fatalf("task %s comments = %+v, want %q", task.ID, got.Comments, wantBody)
+			}
+		}
+
+		afterInfo, err := os.Stat(jsonlPath)
+		if err != nil {
+			t.Fatalf("stat after: %v", err)
+		}
+		if !afterInfo.ModTime().Equal(beforeInfo.ModTime()) || afterInfo.Size() != beforeInfo.Size() {
+			t.Fatalf("List(IncludeComments) flushed issues.jsonl on dirty DB: before=(%v,%d) after=(%v,%d)",
+				beforeInfo.ModTime(), beforeInfo.Size(), afterInfo.ModTime(), afterInfo.Size())
+		}
+	})
+}
+
 func mustRevision(t *testing.T, ctx context.Context, r Revisioner) string {
 	t.Helper()
 	rev, err := r.Revision(ctx)
@@ -736,6 +999,7 @@ func TestE2ETKRoundTrip(t *testing.T) {
 	wantCaps := Capabilities{
 		Dependencies: true,
 		ListComments: true,
+		BulkComments: true,
 		Revision:     true,
 	}
 	if caps != wantCaps {
@@ -793,6 +1057,14 @@ func TestE2ETKRoundTrip(t *testing.T) {
 	comments, err := store.Comments(ctx, task.ID)
 	if err != nil || len(comments) == 0 {
 		t.Fatalf("Comments: %+v, err=%v", comments, err)
+	}
+	listedComments, err := store.List(ctx, ListQuery{IncludeClosed: true, IncludeComments: true})
+	if err != nil {
+		t.Fatalf("List(IncludeComments): %v", err)
+	}
+	tkIdx := slices.IndexFunc(listedComments, func(it Task) bool { return it.ID == task.ID })
+	if tkIdx == -1 || !slices.ContainsFunc(listedComments[tkIdx].Comments, func(c Comment) bool { return strings.Contains(c.Body, "tk note") }) {
+		t.Fatalf("tk List(IncludeComments) comments = %+v, want tk note", listedComments)
 	}
 	if err := store.Close(ctx, task.ID, CloseInput{Reason: "done"}); err != nil {
 		t.Fatalf("Close: %v", err)

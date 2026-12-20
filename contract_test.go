@@ -98,7 +98,7 @@ func contractSortedIDs(st *contractCLIState) []string {
 	return ids
 }
 
-func contractToRawBeadsIssue(st *contractCLIState, t *contractCLITask) rawBeadsIssue {
+func contractToRawBeadsIssue(st *contractCLIState, t *contractCLITask, includeComments bool) rawBeadsIssue {
 	var blocked []rawBeadsDep
 	for _, depID := range t.Deps {
 		title := ""
@@ -112,6 +112,19 @@ func contractToRawBeadsIssue(st *contractCLIState, t *contractCLITask) rawBeadsI
 			Type:        "blocks",
 			DepType:     "blocks",
 		})
+	}
+	var comments []rawBeadsComment
+	if includeComments && len(t.Comments) > 0 {
+		comments = make([]rawBeadsComment, 0, len(t.Comments))
+		for _, c := range t.Comments {
+			comments = append(comments, rawBeadsComment{
+				ID:        json.RawMessage(strconv.Itoa(c.ID)),
+				IssueID:   c.IssueID,
+				Author:    c.Author,
+				Text:      c.Text,
+				CreatedAt: c.CreatedAt,
+			})
+		}
 	}
 	return rawBeadsIssue{
 		ID:          t.ID,
@@ -128,6 +141,7 @@ func contractToRawBeadsIssue(st *contractCLIState, t *contractCLITask) rawBeadsI
 		CreatedAt:   t.CreatedAt,
 		UpdatedAt:   t.UpdatedAt,
 		BlockedBy:   blocked,
+		Comments:    comments,
 	}
 }
 
@@ -136,7 +150,7 @@ func stripBeadsGlobalFlags(args []string) ([]string, string) {
 	actor := ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
-		case "--json":
+		case "--json", "--readonly":
 			continue
 		case "--actor":
 			if i+1 < len(args) {
@@ -220,7 +234,7 @@ func runContractFakeBeads(mode, statePath string, rawArgs []string) int {
 			if !includeAll && t.Status == string(StatusClosed) {
 				continue
 			}
-			raw := contractToRawBeadsIssue(st, t)
+			raw := contractToRawBeadsIssue(st, t, false)
 			if mode == "br" {
 				// Match real br list --json, which reports dependency_count
 				// without embedding the dependencies array.
@@ -235,6 +249,19 @@ func runContractFakeBeads(mode, statePath string, rawArgs []string) int {
 		}
 		return writeHelperJSON(out)
 
+	case "export":
+		for _, id := range contractSortedIDs(st) {
+			raw := contractToRawBeadsIssue(st, st.Tasks[id], true)
+			raw.RecordType = "issue"
+			line, err := json.Marshal(raw)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			fmt.Fprintln(os.Stdout, string(line))
+		}
+		return 0
+
 	case "ready":
 		out := make([]rawBeadsIssue, 0, len(st.Tasks))
 		for _, id := range contractSortedIDs(st) {
@@ -242,7 +269,7 @@ func runContractFakeBeads(mode, statePath string, rawArgs []string) int {
 			if t.Status != string(StatusOpen) || contractTaskBlocked(st, t) {
 				continue
 			}
-			out = append(out, contractToRawBeadsIssue(st, t))
+			out = append(out, contractToRawBeadsIssue(st, t, false))
 		}
 		return writeHelperJSON(out)
 
@@ -258,7 +285,7 @@ func runContractFakeBeads(mode, statePath string, rawArgs []string) int {
 				fmt.Fprintf(os.Stderr, "issue %s not found\n", id)
 				return 1
 			}
-			shown = append(shown, contractToRawBeadsIssue(st, t))
+			shown = append(shown, contractToRawBeadsIssue(st, t, true))
 		}
 		if len(shown) == 1 {
 			return writeHelperJSON(shown[0])
@@ -323,7 +350,7 @@ func runContractFakeBeads(mode, statePath string, rawArgs []string) int {
 		if code := save(); code != 0 {
 			return code
 		}
-		return writeHelperJSON(contractToRawBeadsIssue(st, task))
+		return writeHelperJSON(contractToRawBeadsIssue(st, task, false))
 
 	case "update":
 		if len(args) < 2 {
@@ -400,7 +427,7 @@ func runContractFakeBeads(mode, statePath string, rawArgs []string) int {
 		if code := save(); code != 0 {
 			return code
 		}
-		return writeHelperJSON(contractToRawBeadsIssue(st, t))
+		return writeHelperJSON(contractToRawBeadsIssue(st, t, false))
 
 	case "close":
 		if len(args) < 2 {
@@ -423,7 +450,7 @@ func runContractFakeBeads(mode, statePath string, rawArgs []string) int {
 		if code := save(); code != 0 {
 			return code
 		}
-		return writeHelperJSON(contractToRawBeadsIssue(st, t))
+		return writeHelperJSON(contractToRawBeadsIssue(st, t, false))
 
 	case "dep":
 		if len(args) < 3 {
@@ -1174,9 +1201,25 @@ func runTaskStoreContract(t *testing.T, newStore func(t *testing.T, actor string
 			if !slices.ContainsFunc(comments, func(c Comment) bool { return strings.Contains(c.Body, note) }) {
 				t.Fatalf("Comments = %+v, want comment containing %q", comments, note)
 			}
+
+			// List with IncludeComments: true must populate Task.Comments.
+			listed, err := storeA.List(ctx, ListQuery{IncludeClosed: true, IncludeComments: true})
+			if err != nil {
+				t.Fatalf("List(IncludeComments): %v", err)
+			}
+			idx := slices.IndexFunc(listed, func(it Task) bool { return it.ID == task.ID })
+			if idx == -1 {
+				t.Fatalf("List(IncludeComments) missing task %s", task.ID)
+			}
+			if !slices.ContainsFunc(listed[idx].Comments, func(c Comment) bool { return strings.Contains(c.Body, note) }) {
+				t.Fatalf("List(IncludeComments)[%s].Comments = %+v, want comment containing %q", task.ID, listed[idx].Comments, note)
+			}
 		} else {
 			if _, err := storeA.Comments(ctx, task.ID); !errors.Is(err, ErrUnsupported) {
 				t.Fatalf("Comments without cap: got %v, want ErrUnsupported", err)
+			}
+			if _, err := storeA.List(ctx, ListQuery{IncludeComments: true}); !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("List(IncludeComments) without ListComments cap: got %v, want ErrUnsupported", err)
 			}
 		}
 	})

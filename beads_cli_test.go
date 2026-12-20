@@ -2,7 +2,9 @@ package taskstore
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -299,22 +301,25 @@ func TestFilterTasks(t *testing.T) {
 func TestRawBeadsIssueToTask(t *testing.T) {
 	t.Run("full_fields_and_blocked_by_precedence", func(t *testing.T) {
 		raw := rawBeadsIssue{
-			ID:          "bd-10",
-			Title:       "Ship tests",
-			Description: "Unit and contract coverage",
-			Status:      "in-progress",
-			IssueType:   "task",
-			Priority:    1,
-			Assignee:    "worker-a",
-			Owner:       "lead-a",
-			Labels:      []string{" go ", "go", "ci"},
-			Metadata:    map[string]string{"lane": "qa"},
-			Revision:    "rev-3",
-			CloseReason: "merged",
-			CreatedAt:   "2026-05-01T10:00:00Z",
-			UpdatedAt:   "2026-05-01 11:00:00",
-			ClosedAt:    "2026-05-01T12:00:00",
-			DeferUntil:  "2026-05-02",
+			ID:                 "bd-10",
+			Title:              "Ship tests",
+			Description:        "Unit and contract coverage",
+			Design:             "Keep parsers pure and table-driven",
+			Notes:              "Checked on br 0.7.6 and bd 1.3.4",
+			AcceptanceCriteria: "- [x] All fields decoded",
+			Status:             "in-progress",
+			IssueType:          "task",
+			Priority:           1,
+			Assignee:           "worker-a",
+			Owner:              "lead-a",
+			Labels:             []string{" go ", "go", "ci"},
+			Metadata:           map[string]string{"lane": "qa"},
+			Revision:           "rev-3",
+			CloseReason:        "merged",
+			CreatedAt:          "2026-05-01T10:00:00Z",
+			UpdatedAt:          "2026-05-01 11:00:00",
+			ClosedAt:           "2026-05-01T12:00:00",
+			DeferUntil:         "2026-05-02",
 			BlockedBy: []rawBeadsDep{
 				{ID: "bd-1", Title: "Blocker 1", Type: "blocks"},
 				{DependsOnID: "bd-2", Title: "Blocker 2", DepType: "parent"},
@@ -323,11 +328,20 @@ func TestRawBeadsIssueToTask(t *testing.T) {
 			Deps: []rawBeadsDep{
 				{DependsOnID: "bd-ignored", DepType: "blocks"},
 			},
+			Comments: []rawBeadsComment{
+				{ID: json.RawMessage(`1`), Author: "alice", Text: "first comment", CreatedAt: "2026-05-01T11:30:00Z"},
+			},
 		}
 
 		got := raw.toTask()
 		if got.ID != "bd-10" || got.Title != "Ship tests" || got.Description != "Unit and contract coverage" {
 			t.Fatalf("unexpected basic fields: %+v", got)
+		}
+		if got.Design != raw.Design || got.Notes != raw.Notes || got.AcceptanceCriteria != raw.AcceptanceCriteria {
+			t.Fatalf("unexpected text fields: design=%q notes=%q ac=%q", got.Design, got.Notes, got.AcceptanceCriteria)
+		}
+		if len(got.Comments) != 1 || got.Comments[0].ID != "1" || got.Comments[0].IssueID != "bd-10" || got.Comments[0].Author != "alice" || got.Comments[0].Body != "first comment" {
+			t.Fatalf("unexpected comments: %+v", got.Comments)
 		}
 		if got.Status != StatusInProgress || got.State != "in-progress" || got.Type != "task" || got.Priority != 1 {
 			t.Fatalf("unexpected status/type/priority: %+v", got)
@@ -401,6 +415,50 @@ func TestRawBeadsCommentToComment(t *testing.T) {
 		}
 		if got.CreatedAt != nil {
 			t.Fatalf("expected nil CreatedAt, got %v", got.CreatedAt)
+		}
+	})
+}
+
+func TestParseJSONLIssues(t *testing.T) {
+	t.Run("full_fields_non_issue_skip_large_line_and_dep_titles", func(t *testing.T) {
+		hugeDesign := strings.Repeat("d", 130*1024)
+		lines := []string{
+			`{"_type":"config","key":"prefix","value":"bd"}`,
+			``,
+			`{"_type":"issue","id":"bd-1","title":"Closed Blocker","status":"closed","design":"arch","notes":"done note","acceptance_criteria":"- [x] ok"}`,
+			fmt.Sprintf(`{"_type":"issue","id":"bd-2","title":"Child","status":"open","design":%q,"notes":"working","acceptance_criteria":"- [ ] ship","dependencies":[{"issue_id":"bd-2","depends_on_id":"bd-1","type":"blocks"}],"comments":[{"id":"c-1","issue_id":"bd-2","author":"alice","text":"looks good","created_at":"2026-05-01T12:00:00Z"}]}`, hugeDesign),
+		}
+		// Omit trailing newline to verify io.EOF handling on the final line.
+		tasks, err := parseJSONLIssues([]byte(strings.Join(lines, "\n")))
+		if err != nil {
+			t.Fatalf("parseJSONLIssues: %v", err)
+		}
+		if len(tasks) != 2 {
+			t.Fatalf("got %d tasks, want 2: %+v", len(tasks), tasks)
+		}
+		if tasks[0].ID != "bd-1" || tasks[0].Design != "arch" || tasks[0].Notes != "done note" || tasks[0].AcceptanceCriteria != "- [x] ok" {
+			t.Fatalf("unexpected tasks[0]: %+v", tasks[0])
+		}
+		child := tasks[1]
+		if child.ID != "bd-2" || len(child.Design) != len(hugeDesign) || child.Notes != "working" || child.AcceptanceCriteria != "- [ ] ship" {
+			t.Fatalf("unexpected child text fields: id=%q designLen=%d notes=%q ac=%q", child.ID, len(child.Design), child.Notes, child.AcceptanceCriteria)
+		}
+		wantDeps := []DependencyRef{{ID: "bd-1", Title: "Closed Blocker", Type: "blocks"}}
+		if !slices.Equal(child.BlockedBy, wantDeps) {
+			t.Fatalf("child.BlockedBy = %+v, want %+v", child.BlockedBy, wantDeps)
+		}
+		if len(child.Comments) != 1 || child.Comments[0].ID != "c-1" || child.Comments[0].Author != "alice" || child.Comments[0].Body != "looks good" {
+			t.Fatalf("child.Comments = %+v", child.Comments)
+		}
+	})
+
+	t.Run("empty_and_malformed", func(t *testing.T) {
+		tasks, err := parseJSONLIssues([]byte("  \n\t\n"))
+		if err != nil || len(tasks) != 0 {
+			t.Fatalf("empty JSONL = (%+v, %v), want empty, nil", tasks, err)
+		}
+		if _, err := parseJSONLIssues([]byte("{bad-json\n")); err == nil {
+			t.Fatal("expected error for malformed JSONL")
 		}
 	})
 }
