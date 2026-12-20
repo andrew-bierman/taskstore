@@ -22,6 +22,12 @@ type Capabilities struct {
 	RenameTask bool `json:"rename_task"`
 	MoveTask   bool `json:"move_task"`
 	DeleteTask bool `json:"delete_task"`
+	// AtomicClaim reports that Claim is decided by the backend in one
+	// step, so two concurrent claimers cannot both win.
+	AtomicClaim bool `json:"atomic_claim"`
+	// CrossHostClaim reports that AtomicClaim holds for claimers on
+	// different machines, not only for processes sharing one workspace.
+	CrossHostClaim bool `json:"cross_host_claim"`
 }
 
 // DependencyRef describes an edge between two tasks.
@@ -60,15 +66,6 @@ type Comment struct {
 	Author    string     `json:"author,omitempty"`
 	Body      string     `json:"body"`
 	CreatedAt *time.Time `json:"created_at,omitempty"`
-}
-
-// Event is a journaled mutation emitted by a store that supports event streaming.
-type Event struct {
-	Seq     int64      `json:"seq"`
-	At      *time.Time `json:"at,omitempty"`
-	Op      string     `json:"op"`
-	IssueID string     `json:"issue_id"`
-	Actor   string     `json:"actor,omitempty"`
 }
 
 // ListQuery filters tasks returned by List or Ready.
@@ -135,6 +132,4 @@ type TaskStore interface {
 
 	GetMetadata(ctx context.Context, id, key string) (string, error)
 	SetMetadata(ctx context.Context, id, key, value string) error
-
-	Events(ctx context.Context, since int64) ([]Event, error)
 }

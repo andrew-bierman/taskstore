@@ -17,11 +17,24 @@ var (
 	ErrFrozen = errors.New("store frozen")
 	// ErrUnsupported indicates the configured adapter does not support this operation.
 	ErrUnsupported = errors.New("unsupported operation")
-	// ErrJournalDisabled indicates the adapter does not expose an event journal.
-	ErrJournalDisabled = errors.New("event journal disabled")
 	// ErrInvalidConfig indicates invalid or incomplete TaskStore configuration.
 	ErrInvalidConfig = errors.New("invalid taskstore config")
 )
+
+// LostRaceError reports a claim lost to another owner. It matches
+// ErrLostRace with errors.Is.
+type LostRaceError struct {
+	ID    string
+	Owner string
+}
+
+// Error implements error.
+func (e *LostRaceError) Error() string {
+	return fmt.Sprintf("lost race: task %s held by %q", e.ID, e.Owner)
+}
+
+// Is reports whether target is ErrLostRace.
+func (e *LostRaceError) Is(target error) bool { return target == ErrLostRace }
 
 // AdapterError wraps an adapter-reported or transport failure with a category code.
 type AdapterError struct {
@@ -39,18 +52,7 @@ func (e *AdapterError) Unwrap() error {
 	return e.Cause
 }
 
-// TruncatedError indicates a requested event sequence is older than the journal floor.
-type TruncatedError struct {
-	Floor int64
-	Head  int64
-}
-
-// Error implements error.
-func (e *TruncatedError) Error() string {
-	return fmt.Sprintf("journal truncated: floor=%d head=%d", e.Floor, e.Head)
-}
-
-func mapProtocolError(code, message string, floor, head int64) error {
+func mapProtocolError(code, message string) error {
 	switch code {
 	case "not_found":
 		return fmt.Errorf("%w: %s", ErrNotFound, message)
@@ -62,10 +64,6 @@ func mapProtocolError(code, message string, floor, head int64) error {
 		return fmt.Errorf("%w: %s", ErrFrozen, message)
 	case "unsupported":
 		return fmt.Errorf("%w: %s", ErrUnsupported, message)
-	case "journal_disabled":
-		return fmt.Errorf("%w: %s", ErrJournalDisabled, message)
-	case "journal_truncated":
-		return &TruncatedError{Floor: floor, Head: head}
 	default:
 		cat := strings.TrimSpace(code)
 		if cat == "" {

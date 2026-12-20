@@ -2,8 +2,8 @@ package taskstore
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"sync"
 	"testing"
@@ -24,7 +24,11 @@ func requireBinary(t *testing.T, name string) string {
 	t.Helper()
 	p, err := exec.LookPath(name)
 	if err != nil {
-		t.Fatalf("required binary %q not in PATH: %v", name, err)
+		// CI installs every backend, so a missing one there is a failure.
+		if os.Getenv("CI") != "" {
+			t.Fatalf("required binary %q not in PATH: %v", name, err)
+		}
+		t.Skipf("%s not in PATH", name)
 	}
 	return p
 }
@@ -265,8 +269,5 @@ func TestE2ETKRoundTrip(t *testing.T) {
 	got, err := store.Get(ctx, task.ID)
 	if err != nil || got.Status != StatusClosed {
 		t.Fatalf("Get after close: %+v, err=%v", got, err)
-	}
-	if _, err := store.Events(ctx, 0); !errors.Is(err, ErrJournalDisabled) {
-		t.Fatalf("expected ErrJournalDisabled, got %v", err)
 	}
 }

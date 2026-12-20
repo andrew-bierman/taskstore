@@ -84,9 +84,4 @@ func TestE2ECommandLambeBRSQLiteUnchanged(t *testing.T) {
 	if err != nil || got.Status != StatusClosed {
 		t.Fatalf("expected closed issue, got %+v, err=%v", got, err)
 	}
-
-	events, err := store.Events(ctx, 0)
-	if err != nil || len(events) == 0 {
-		t.Fatalf("expected journal events, got %+v, err=%v", events, err)
-	}
 }
