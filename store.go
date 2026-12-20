@@ -46,6 +46,9 @@ type Capabilities struct {
 	Dependencies bool `json:"dependencies"`
 	// ListComments reports whether Comments returns existing comments.
 	ListComments bool `json:"list_comments"`
+	// Revision reports whether the adapter implements [Revisioner] and can
+	// compute a cheap store-level revision token without a full List.
+	Revision bool `json:"revision"`
 }
 
 // DependencyRef describes a directed dependency edge pointing to a blocking task.
@@ -223,4 +226,22 @@ type TaskStore interface {
 	GetMetadata(ctx context.Context, id, key string) (string, error)
 	// SetMetadata sets key to value on task id.
 	SetMetadata(ctx context.Context, id, key, value string) error
+}
+
+// Revisioner is an optional interface implemented by [TaskStore] adapters that
+// can compute a cheap store-level revision token without running a full List.
+//
+// Callers may discover support via [Capabilities.Revision] or type-assert a
+// [TaskStore] to Revisioner and fall back to List when [ErrUnsupported] is
+// returned.
+//
+// An equal non-empty token across two calls indicates that no tracked task
+// state changed between them; any differing token or error should trigger a
+// re-read via List. Occasional false positives (a changed token when no
+// user-visible task changed) are safe; false negatives are bugs.
+type Revisioner interface {
+	// Revision returns an opaque token that changes whenever any task changes.
+	// Implementations should be substantially cheaper than List (avoiding
+	// subprocesses whenever the backend allows direct metadata inspection).
+	Revision(ctx context.Context) (string, error)
 }

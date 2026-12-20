@@ -1,0 +1,510 @@
+package taskstore
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+const (
+	// doltChunkJournalFile is Dolt's noms chunk journal filename. Local Dolt
+	// servers append commit records here (and to journal.idx) before flushing
+	// noms/manifest, so including its size alongside manifest contents catches
+	// both embedded and local sql-server mutations without false positives on
+	// read-only bd list calls (which touch mtime but leave size unchanged).
+	doltChunkJournalFile = "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+
+	maxBeadsRedirectBytes = 4 * 1024
+	maxDoltManifestBytes  = 64 * 1024
+	maxCertHeadBytes      = 4 * 1024
+	maxLastTouchedBytes   = 256
+	sqliteHeaderSampleLen = 100
+	walHeaderSampleLen    = 32
+	walTailSampleLen      = 64
+	walCertTailSampleLen  = 156
+)
+
+type beadsMetadataFile struct {
+	Backend        string `json:"backend"`
+	Database       string `json:"database"`
+	JSONLExport    string `json:"jsonl_export"`
+	DoltMode       string `json:"dolt_mode"`
+	DoltDatabase   string `json:"dolt_database"`
+	DoltDataDir    string `json:"dolt_data_dir"`
+	DoltServerHost string `json:"dolt_server_host"`
+}
+
+func resolveWorkDir(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		dir = "."
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		return abs
+	}
+	return dir
+}
+
+func resolveRelativePath(baseDir, p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	return filepath.Clean(filepath.Join(baseDir, p))
+}
+
+// findBeadsDir locates the active .beads directory for dir without spawning a
+// subprocess. It honors BEADS_DIR, walks upward from dir looking for .beads,
+// and follows a single .beads/redirect file when present.
+func findBeadsDir(dir string) (string, bool) {
+	baseDir := resolveWorkDir(dir)
+	if envDir := strings.TrimSpace(os.Getenv("BEADS_DIR")); envDir != "" {
+		candidate := resolveRelativePath(baseDir, envDir)
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			return followBeadsRedirect(candidate), true
+		}
+		return "", false
+	}
+
+	cur := baseDir
+	for {
+		candidate := filepath.Join(cur, ".beads")
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			return followBeadsRedirect(candidate), true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		cur = parent
+	}
+}
+
+func followBeadsRedirect(beadsDir string) string {
+	data, err := readFileCapped(filepath.Join(beadsDir, "redirect"), maxBeadsRedirectBytes)
+	if err != nil {
+		return beadsDir
+	}
+	target := strings.TrimSpace(string(data))
+	if target == "" {
+		return beadsDir
+	}
+	// Resolve relative redirect paths against the workspace root holding .beads
+	// (the Beads convention), falling back to beadsDir itself if that exists.
+	resolved := resolveRelativePath(filepath.Dir(beadsDir), target)
+	if info, err := os.Stat(resolved); err == nil && info.IsDir() {
+		return resolved
+	}
+	if !filepath.IsAbs(target) {
+		alt := resolveRelativePath(beadsDir, target)
+		if info, err := os.Stat(alt); err == nil && info.IsDir() {
+			return alt
+		}
+	}
+	return beadsDir
+}
+
+func readBeadsMetadata(beadsDir string) beadsMetadataFile {
+	var meta beadsMetadataFile
+	data, err := readFileCapped(filepath.Join(beadsDir, "metadata.json"), maxDoltManifestBytes)
+	if err != nil {
+		return meta
+	}
+	_ = json.Unmarshal(data, &meta)
+	return meta
+}
+
+func readFileCapped(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxBytes))
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return true
+	}
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		h = parsedHost
+	}
+	h = strings.Trim(h, "[]")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+type brRevisionPaths struct {
+	dbPath      string
+	beadsDir    string
+	jsonlPath   string
+	lastTouched string
+}
+
+func resolveBRRevisionPaths(dir string) (brRevisionPaths, bool) {
+	baseDir := resolveWorkDir(dir)
+	if envDB := strings.TrimSpace(os.Getenv("BEADS_DB")); envDB != "" {
+		dbPath := resolveRelativePath(baseDir, envDB)
+		if info, err := os.Stat(dbPath); err == nil && !info.IsDir() {
+			beadsDir := filepath.Dir(dbPath)
+			meta := readBeadsMetadata(beadsDir)
+			jsonlName := strings.TrimSpace(meta.JSONLExport)
+			if jsonlName == "" {
+				jsonlName = "issues.jsonl"
+			}
+			return brRevisionPaths{
+				dbPath:      dbPath,
+				beadsDir:    beadsDir,
+				jsonlPath:   resolveRelativePath(beadsDir, jsonlName),
+				lastTouched: filepath.Join(beadsDir, "last-touched"),
+			}, true
+		}
+		return brRevisionPaths{}, false
+	}
+
+	beadsDir, ok := findBeadsDir(baseDir)
+	if !ok {
+		return brRevisionPaths{}, false
+	}
+	meta := readBeadsMetadata(beadsDir)
+	dbName := strings.TrimSpace(meta.Database)
+	if dbName == "" || strings.EqualFold(dbName, "dolt") {
+		dbName = "beads.db"
+	}
+	dbPath := resolveRelativePath(beadsDir, dbName)
+	info, err := os.Stat(dbPath)
+	if err != nil || info.IsDir() {
+		return brRevisionPaths{}, false
+	}
+	jsonlName := strings.TrimSpace(meta.JSONLExport)
+	if jsonlName == "" {
+		jsonlName = "issues.jsonl"
+	}
+	return brRevisionPaths{
+		dbPath:      dbPath,
+		beadsDir:    beadsDir,
+		jsonlPath:   resolveRelativePath(beadsDir, jsonlName),
+		lastTouched: filepath.Join(beadsDir, "last-touched"),
+	}, true
+}
+
+func computeBRSQLiteRevision(paths brRevisionPaths) (string, error) {
+	h := sha256.New()
+	hashString(h, "br:v1")
+
+	// Primary SQLite database file: stat + 100-byte SQLite header (includes
+	// 4-byte file change counter at offset 24..27 and schema cookie at 40..43).
+	if err := hashFileStatAndSamples(h, "db", paths.dbPath, sqliteHeaderSampleLen, 0, true); err != nil {
+		return "", err
+	}
+	// SQLite / FrankenSQLite WAL sidecars.
+	if err := hashFileStatAndSamples(h, "wal", paths.dbPath+"-wal", walHeaderSampleLen, walTailSampleLen, false); err != nil {
+		return "", err
+	}
+	if err := hashFileStatAndSamples(h, "wal-cert", paths.dbPath+"-wal-cert", 0, walCertTailSampleLen, false); err != nil {
+		return "", err
+	}
+	if err := hashFileStatAndFull(h, "wal-cert-head", paths.dbPath+"-wal-cert-head", maxCertHeadBytes); err != nil {
+		return "", err
+	}
+	if err := hashFileStatAndFull(h, "last-touched", paths.lastTouched, maxLastTouchedBytes); err != nil {
+		return "", err
+	}
+	if err := hashFileStatOnly(h, "jsonl", paths.jsonlPath); err != nil {
+		return "", err
+	}
+
+	return "br:v1:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// resolveBDDoltManifests returns the local Dolt noms/manifest path(s) for dir.
+// It returns false when no local manifest exists or when the tracker is
+// configured to use a non-loopback Dolt server.
+func resolveBDDoltManifests(dir string) ([]string, bool) {
+	if envHost := strings.TrimSpace(os.Getenv("BEADS_DOLT_SERVER_HOST")); envHost != "" && !isLoopbackHost(envHost) {
+		return nil, false
+	}
+
+	beadsDir, ok := findBeadsDir(dir)
+	if !ok {
+		return nil, false
+	}
+	meta := readBeadsMetadata(beadsDir)
+	if strings.EqualFold(strings.TrimSpace(meta.DoltMode), "server") && !isLoopbackHost(meta.DoltServerHost) {
+		return nil, false
+	}
+
+	var roots []string
+	if dataDir := strings.TrimSpace(meta.DoltDataDir); dataDir != "" {
+		roots = append(roots, resolveRelativePath(beadsDir, dataDir))
+	}
+	if strings.EqualFold(strings.TrimSpace(meta.DoltMode), "server") {
+		roots = append(roots, filepath.Join(beadsDir, "dolt"), filepath.Join(beadsDir, "embeddeddolt"))
+	} else {
+		roots = append(roots, filepath.Join(beadsDir, "embeddeddolt"), filepath.Join(beadsDir, "dolt"))
+	}
+
+	dbName := strings.TrimSpace(meta.DoltDatabase)
+	for _, root := range roots {
+		if manifests := findDoltManifestsInRoot(root, dbName); len(manifests) > 0 {
+			return manifests, true
+		}
+	}
+	return nil, false
+}
+
+func findDoltManifestsInRoot(root, dbName string) []string {
+	if dbName != "" {
+		p := filepath.Join(root, dbName, ".dolt", "noms", "manifest")
+		if isRegularFile(p) {
+			return []string{p}
+		}
+	}
+	direct := filepath.Join(root, ".dolt", "noms", "manifest")
+	if isRegularFile(direct) {
+		return []string{direct}
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	var manifests []string
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		p := filepath.Join(root, e.Name(), ".dolt", "noms", "manifest")
+		if isRegularFile(p) {
+			manifests = append(manifests, p)
+		}
+	}
+	slices.Sort(manifests)
+	return manifests
+}
+
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func computeBDDoltRevision(manifests []string) (string, error) {
+	h := sha256.New()
+	hashString(h, "bd:v1")
+
+	for _, manifestPath := range manifests {
+		// Hash manifest contents rather than mtime because read-only bd list
+		// rewrites manifest mtime while keeping its content identical.
+		data, err := readFileCapped(manifestPath, maxDoltManifestBytes)
+		if err != nil {
+			return "", err
+		}
+		hashString(h, manifestPath)
+		hashBytes(h, data)
+
+		// Also hash chunk-journal file sizes (not mtimes, which reads touch) so
+		// local dolt sql-server commits appended to the chunk journal before a
+		// manifest flush still advance the revision token.
+		nomsDir := filepath.Dir(manifestPath)
+		if err := hashFileSizeOnly(h, "journal.idx", filepath.Join(nomsDir, "journal.idx")); err != nil {
+			return "", err
+		}
+		if err := hashFileSizeOnly(h, doltChunkJournalFile, filepath.Join(nomsDir, doltChunkJournalFile)); err != nil {
+			return "", err
+		}
+	}
+
+	return "bd:v1:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func resolveTKTicketsDir(dir string) string {
+	baseDir := resolveWorkDir(dir)
+	if envDir := strings.TrimSpace(os.Getenv("TICKETS_DIR")); envDir != "" {
+		return resolveRelativePath(baseDir, envDir)
+	}
+	cur := baseDir
+	for {
+		candidate := filepath.Join(cur, ".tickets")
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			return candidate
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return filepath.Join(baseDir, ".tickets")
+}
+
+func computeTKRevision(dir string) (string, error) {
+	ticketsDir := resolveTKTicketsDir(dir)
+	h := sha256.New()
+	hashString(h, "tk:v1")
+
+	entries, err := os.ReadDir(ticketsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "tk:v1:" + hex.EncodeToString(h.Sum(nil)), nil
+		}
+		return "", err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		hashString(h, entry.Name())
+		info, err := entry.Info()
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				hashString(h, "vanished")
+				continue
+			}
+			return "", err
+		}
+		hashInt64(h, info.Size())
+		hashInt64(h, info.ModTime().UnixNano())
+	}
+	return "tk:v1:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func hashString(h hash.Hash, s string) {
+	hashInt64(h, int64(len(s)))
+	_, _ = io.WriteString(h, s)
+}
+
+func hashBytes(h hash.Hash, b []byte) {
+	hashInt64(h, int64(len(b)))
+	_, _ = h.Write(b)
+}
+
+func hashInt64(h hash.Hash, v int64) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(v))
+	_, _ = h.Write(buf[:])
+}
+
+func hashFileStatOnly(h hash.Hash, label, path string) error {
+	hashString(h, label)
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			hashString(h, "missing")
+			return nil
+		}
+		return fmt.Errorf("stat %s: %w", label, err)
+	}
+	hashString(h, "present")
+	hashInt64(h, info.Size())
+	hashInt64(h, info.ModTime().UnixNano())
+	return nil
+}
+
+func hashFileSizeOnly(h hash.Hash, label, path string) error {
+	hashString(h, label)
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			hashString(h, "missing")
+			return nil
+		}
+		return fmt.Errorf("stat %s: %w", label, err)
+	}
+	hashString(h, "present")
+	hashInt64(h, info.Size())
+	return nil
+}
+
+func hashFileStatAndFull(h hash.Hash, label, path string, maxBytes int64) error {
+	hashString(h, label)
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			hashString(h, "missing")
+			return nil
+		}
+		return fmt.Errorf("stat %s: %w", label, err)
+	}
+	hashString(h, "present")
+	hashInt64(h, info.Size())
+	hashInt64(h, info.ModTime().UnixNano())
+	data, err := readFileCapped(path, maxBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			hashString(h, "vanished")
+			return nil
+		}
+		return fmt.Errorf("read %s: %w", label, err)
+	}
+	hashBytes(h, data)
+	return nil
+}
+
+func hashFileStatAndSamples(h hash.Hash, label, path string, headLen, tailLen int, required bool) error {
+	hashString(h, label)
+	info, err := os.Stat(path)
+	if err != nil {
+		if !required && errors.Is(err, os.ErrNotExist) {
+			hashString(h, "missing")
+			return nil
+		}
+		return fmt.Errorf("stat %s: %w", label, err)
+	}
+	hashString(h, "present")
+	hashInt64(h, info.Size())
+	hashInt64(h, info.ModTime().UnixNano())
+
+	if headLen <= 0 && tailLen <= 0 {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if !required && errors.Is(err, os.ErrNotExist) {
+			hashString(h, "vanished")
+			return nil
+		}
+		return fmt.Errorf("open %s: %w", label, err)
+	}
+	defer f.Close()
+
+	if headLen > 0 {
+		buf := make([]byte, headLen)
+		n, readErr := io.ReadFull(f, buf)
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return fmt.Errorf("read %s head: %w", label, readErr)
+		}
+		hashBytes(h, buf[:n])
+	}
+	if tailLen > 0 && info.Size() > 0 {
+		offset := info.Size() - int64(tailLen)
+		if offset < 0 {
+			offset = 0
+		}
+		if _, seekErr := f.Seek(offset, io.SeekStart); seekErr == nil {
+			buf := make([]byte, tailLen)
+			n, readErr := io.ReadFull(f, buf)
+			if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+				return fmt.Errorf("read %s tail: %w", label, readErr)
+			}
+			hashBytes(h, buf[:n])
+		}
+	}
+	return nil
+}
