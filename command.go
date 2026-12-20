@@ -12,7 +12,7 @@ import (
 
 const commandProtocolVersion = 1
 
-// Command implements TaskStore over Lambe protocol v1 JSON-RPC on stdio.
+// Command implements TaskStore over taskstore command protocol v1 (JSON over stdio).
 type Command struct {
 	argv    []string
 	dir     string

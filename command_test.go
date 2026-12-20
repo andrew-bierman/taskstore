@@ -1,0 +1,886 @@
+package taskstore
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+const commandHelperFlag = "--taskstore-command-helper"
+
+func TestMain(m *testing.M) {
+	if os.Getenv("GO_WANT_TASKSTORE_HELPER") == "1" && len(os.Args) > 1 && os.Args[1] == commandHelperFlag {
+		os.Exit(runCommandHelper(os.Args[2:]))
+	}
+	os.Exit(m.Run())
+}
+
+type helperComment struct {
+	Actor string `json:"actor"`
+	Body  string `json:"body"`
+}
+
+type helperBlocker struct {
+	ID    string `json:"ID"`
+	Title string `json:"Title"`
+}
+
+type helperIssue struct {
+	ID          string            `json:"ID"`
+	Title       string            `json:"Title"`
+	Description string            `json:"Description"`
+	Status      string            `json:"Status"`
+	State       string            `json:"State"`
+	Priority    int               `json:"Priority"`
+	Assignee    string            `json:"Assignee"`
+	Labels      []string          `json:"Labels"`
+	Metadata    map[string]string `json:"Metadata"`
+	Revision    string            `json:"Revision"`
+	CreatedAt   string            `json:"CreatedAt"`
+	UpdatedAt   string            `json:"UpdatedAt"`
+	BlockedBy   []helperBlocker   `json:"BlockedBy"`
+	DeferUntil  string            `json:"defer_until,omitempty"`
+	CloseReason string            `json:"close_reason,omitempty"`
+	Comments    []helperComment   `json:"comments,omitempty"`
+}
+
+type helperState struct {
+	NextID int                     `json:"next_id"`
+	Issues map[string]*helperIssue `json:"issues"`
+	Calls  []string                `json:"calls"`
+}
+
+func loadHelperState(path string) (*helperState, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return &helperState{Issues: map[string]*helperIssue{}}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var st helperState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil, err
+	}
+	if st.Issues == nil {
+		st.Issues = map[string]*helperIssue{}
+	}
+	return &st, nil
+}
+
+func saveHelperState(path string, st *helperState) error {
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func writeHelperJSON(v any) int {
+	enc := json.NewEncoder(os.Stdout)
+	if err := enc.Encode(v); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func writeHelperError(code, msg string) int {
+	return writeHelperJSON(map[string]any{
+		"version": commandProtocolVersion,
+		"error": map[string]string{
+			"code":    code,
+			"message": msg,
+		},
+	})
+}
+
+func writeHelperResult(result any) int {
+	return writeHelperJSON(map[string]any{
+		"version": commandProtocolVersion,
+		"result":  result,
+	})
+}
+
+func runCommandHelper(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "missing helper mode")
+		return 2
+	}
+	mode := args[0]
+
+	switch mode {
+	case "bad-version":
+		return writeHelperJSON(map[string]any{
+			"version": 99,
+			"result":  map[string]any{},
+		})
+	case "bad-json":
+		fmt.Fprint(os.Stdout, "{not-valid-json")
+		return 0
+	case "exit-fail":
+		fmt.Fprint(os.Stderr, "simulated helper failure")
+		return 1
+	case "error":
+		code := ""
+		msg := "forced error"
+		if len(args) > 1 {
+			code = args[1]
+		}
+		if len(args) > 2 {
+			msg = args[2]
+		}
+		return writeHelperError(code, msg)
+	case "state":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "missing state file")
+			return 2
+		}
+		return runStatefulHelper(args[1])
+	default:
+		fmt.Fprintf(os.Stderr, "unknown helper mode %q\n", mode)
+		return 2
+	}
+}
+
+func runStatefulHelper(statePath string) int {
+	rawReq, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	var req struct {
+		Version int             `json:"version"`
+		Method  string          `json:"method"`
+		Actor   string          `json:"actor"`
+		Params  json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(rawReq, &req); err != nil {
+		return writeHelperError("invalid_request", err.Error())
+	}
+	if req.Version != commandProtocolVersion {
+		return writeHelperError("unsupported_version", fmt.Sprintf("got %d", req.Version))
+	}
+
+	st, err := loadHelperState(statePath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	st.Calls = append(st.Calls, req.Method)
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	save := func() int {
+		if err := saveHelperState(statePath, st); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	}
+
+	switch req.Method {
+	case "capabilities":
+		if code := save(); code != 0 {
+			return code
+		}
+		return writeHelperResult(map[string]bool{
+			"rename_task":      true,
+			"move_task":        true,
+			"delete_task":      true,
+			"atomic_claim":     true,
+			"cross_host_claim": true,
+			"metadata":         true,
+			"mutable_labels":   true,
+			"dependencies":     false,
+			"list_comments":    false,
+		})
+
+	case "create_task":
+		var p struct {
+			Title  string   `json:"title"`
+			Labels []string `json:"labels"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return writeHelperError("invalid_params", err.Error())
+		}
+		st.NextID++
+		id := fmt.Sprintf("ts-%d", st.NextID)
+		issue := &helperIssue{
+			ID:        id,
+			Title:     p.Title,
+			Status:    "open",
+			State:     "open",
+			Labels:    p.Labels,
+			Metadata:  map[string]string{},
+			Revision:  "1",
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		st.Issues[id] = issue
+		if code := save(); code != 0 {
+			return code
+		}
+		return writeHelperResult(issue)
+
+	case "dispatchable":
+		var p struct {
+			Query rpcQuery `json:"query"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return writeHelperError("invalid_params", err.Error())
+		}
+		ids := make([]string, 0, len(st.Issues))
+		for id := range st.Issues {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		out := make([]*helperIssue, 0, len(ids))
+		for _, id := range ids {
+			iss := st.Issues[id]
+			if !p.Query.IncludeClosed && iss.Status == "closed" {
+				continue
+			}
+			if len(p.Query.IDs) > 0 && !slices.Contains(p.Query.IDs, iss.ID) {
+				continue
+			}
+			if len(p.Query.Statuses) > 0 && !slices.Contains(p.Query.Statuses, iss.Status) {
+				continue
+			}
+			out = append(out, iss)
+		}
+		if code := save(); code != 0 {
+			return code
+		}
+		return writeHelperResult(out)
+
+	case "rename_task":
+		var p struct {
+			ID         string `json:"id"`
+			Title      string `json:"title"`
+			IfStatus   string `json:"if_status"`
+			IfAssignee string `json:"if_assignee"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return writeHelperError("invalid_params", err.Error())
+		}
+		iss, ok := st.Issues[p.ID]
+		if !ok {
+			return writeHelperError("not_found", p.ID)
+		}
+		if p.IfStatus != "" && iss.Status != p.IfStatus {
+			return writeHelperError("lost_race", fmt.Sprintf("status is %s", iss.Status))
+		}
+		if iss.Assignee != p.IfAssignee {
+			return writeHelperError("lost_race", fmt.Sprintf("assignee is %q", iss.Assignee))
+		}
+		iss.Title = p.Title
+		iss.UpdatedAt = now
+		if code := save(); code != 0 {
+			return code
+		}
+		return writeHelperResult(map[string]any{"ok": true})
+
+	case "defer":
+		var p struct {
+			ID     string `json:"id"`
+			Until  string `json:"until"`
+			Reason string `json:"reason"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return writeHelperError("invalid_params", err.Error())
+		}
+		iss, ok := st.Issues[p.ID]
+		if !ok {
+			return writeHelperError("not_found", p.ID)
+		}
+		iss.Status = "deferred"
+		iss.State = "deferred"
+		iss.DeferUntil = p.Until
+		iss.UpdatedAt = now
+		if code := save(); code != 0 {
+			return code
+		}
+		return writeHelperResult(map[string]any{"ok": true})
+
+	case "claim":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return writeHelperError("invalid_params", err.Error())
+		}
+		iss, ok := st.Issues[p.ID]
+		if !ok {
+			return writeHelperError("not_found", p.ID)
+		}
+		if iss.Status == "closed" || (iss.Assignee != "" && iss.Assignee != req.Actor) {
+			return writeHelperError("lost_race", fmt.Sprintf("held by %q", iss.Assignee))
+		}
+		iss.Status = "in_progress"
+		iss.State = "in_progress"
+		iss.Assignee = req.Actor
+		iss.UpdatedAt = now
+		if code := save(); code != 0 {
+			return code
+		}
+		return writeHelperResult(iss)
+
+	case "release":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return writeHelperError("invalid_params", err.Error())
+		}
+		iss, ok := st.Issues[p.ID]
+		if !ok {
+			return writeHelperError("not_found", p.ID)
+		}
+		if iss.Status != "in_progress" || (req.Actor != "" && iss.Assignee != req.Actor) {
+			return writeHelperError("not_owner", fmt.Sprintf("owned by %q", iss.Assignee))
+		}
+		iss.Status = "open"
+		iss.State = "open"
+		iss.Assignee = ""
+		iss.UpdatedAt = now
+		if code := save(); code != 0 {
+			return code
+		}
+		return writeHelperResult(map[string]any{"ok": true})
+
+	case "heartbeat":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return writeHelperError("invalid_params", err.Error())
+		}
+		iss, ok := st.Issues[p.ID]
+		if !ok {
+			return writeHelperError("not_found", p.ID)
+		}
+		if iss.Status != "in_progress" || (req.Actor != "" && iss.Assignee != req.Actor) {
+			return writeHelperError("not_owner", fmt.Sprintf("owned by %q", iss.Assignee))
+		}
+		iss.UpdatedAt = now
+		if code := save(); code != 0 {
+			return code
+		}
+		return writeHelperResult(map[string]any{"ok": true})
+
+	case "close":
+		var p struct {
+			ID         string `json:"id"`
+			IfAssignee string `json:"if_assignee"`
+			Reason     string `json:"reason"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return writeHelperError("invalid_params", err.Error())
+		}
+		iss, ok := st.Issues[p.ID]
+		if !ok {
+			return writeHelperError("not_found", p.ID)
+		}
+		if p.IfAssignee != "" && iss.Assignee != p.IfAssignee {
+			return writeHelperError("lost_race", fmt.Sprintf("assignee %q != %q", iss.Assignee, p.IfAssignee))
+		}
+		iss.Status = "closed"
+		iss.State = "closed"
+		iss.CloseReason = p.Reason
+		iss.UpdatedAt = now
+		if code := save(); code != 0 {
+			return code
+		}
+		return writeHelperResult(map[string]any{"ok": true})
+
+	case "move_task":
+		var p struct {
+			ID           string   `json:"id"`
+			Label        string   `json:"label"`
+			RemoveLabels []string `json:"remove_labels"`
+			IfStatus     string   `json:"if_status"`
+			IfAssignee   string   `json:"if_assignee"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return writeHelperError("invalid_params", err.Error())
+		}
+		iss, ok := st.Issues[p.ID]
+		if !ok {
+			return writeHelperError("not_found", p.ID)
+		}
+		if p.IfStatus != "" && iss.Status != p.IfStatus {
+			return writeHelperError("lost_race", fmt.Sprintf("status is %s", iss.Status))
+		}
+		if iss.Assignee != p.IfAssignee {
+			return writeHelperError("lost_race", fmt.Sprintf("assignee is %q", iss.Assignee))
+		}
+		labels := make([]string, 0, len(iss.Labels)+1)
+		for _, l := range iss.Labels {
+			if !slices.Contains(p.RemoveLabels, l) {
+				labels = append(labels, l)
+			}
+		}
+		if p.Label != "" && !slices.Contains(labels, p.Label) {
+			labels = append(labels, p.Label)
+		}
+		iss.Labels = labels
+		iss.UpdatedAt = now
+		if code := save(); code != 0 {
+			return code
+		}
+		return writeHelperResult(map[string]any{"ok": true})
+
+	case "comment":
+		var p struct {
+			ID   string `json:"id"`
+			Body string `json:"body"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return writeHelperError("invalid_params", err.Error())
+		}
+		iss, ok := st.Issues[p.ID]
+		if !ok {
+			return writeHelperError("not_found", p.ID)
+		}
+		iss.Comments = append(iss.Comments, helperComment{Actor: req.Actor, Body: p.Body})
+		iss.UpdatedAt = now
+		if code := save(); code != 0 {
+			return code
+		}
+		return writeHelperResult(map[string]any{"ok": true})
+
+	case "get_metadata":
+		var p struct {
+			ID  string `json:"id"`
+			Key string `json:"key"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return writeHelperError("invalid_params", err.Error())
+		}
+		iss, ok := st.Issues[p.ID]
+		if !ok {
+			return writeHelperError("not_found", p.ID)
+		}
+		if code := save(); code != 0 {
+			return code
+		}
+		return writeHelperResult(iss.Metadata[p.Key])
+
+	case "put_metadata":
+		var p struct {
+			ID    string `json:"id"`
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return writeHelperError("invalid_params", err.Error())
+		}
+		iss, ok := st.Issues[p.ID]
+		if !ok {
+			return writeHelperError("not_found", p.ID)
+		}
+		if iss.Metadata == nil {
+			iss.Metadata = map[string]string{}
+		}
+		iss.Metadata[p.Key] = p.Value
+		iss.UpdatedAt = now
+		if code := save(); code != 0 {
+			return code
+		}
+		return writeHelperResult(map[string]any{"ok": true})
+
+	default:
+		return writeHelperError("unsupported", fmt.Sprintf("unknown method %q", req.Method))
+	}
+}
+
+func newTestCommandStore(t *testing.T, actor string, helperArgs ...string) *Command {
+	t.Helper()
+	t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+	argv := append([]string{os.Args[0], commandHelperFlag}, helperArgs...)
+	store, err := NewCommand(Config{
+		Adapter: AdapterCommand,
+		Path:    t.TempDir(),
+		Command: argv,
+		Actor:   actor,
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewCommand: %v", err)
+	}
+	return store
+}
+
+func TestCommandValidation(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		cmd  []string
+	}{
+		{name: "empty command", cmd: nil},
+		{name: "blank executable", cmd: []string{"   "}},
+		{name: "nul in executable", cmd: []string{"foo\x00bar"}},
+		{name: "nul in arg", cmd: []string{os.Args[0], "arg\x00bad"}},
+		{name: "missing executable", cmd: []string{filepath.Join(dir, "does-not-exist-binary")}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewCommand(Config{
+				Adapter: AdapterCommand,
+				Path:    dir,
+				Command: tc.cmd,
+			})
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("expected ErrInvalidConfig, got %v", err)
+			}
+		})
+	}
+}
+
+func TestCommandProtocolV1Lifecycle(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	workerA := newTestCommandStore(t, "worker-a", "state", statePath)
+	workerB := newTestCommandStore(t, "worker-b", "state", statePath)
+	ctx := context.Background()
+
+	// Capabilities
+	caps, err := workerA.Capabilities(ctx)
+	if err != nil {
+		t.Fatalf("Capabilities: %v", err)
+	}
+	if !caps.RenameTask || !caps.MoveTask || !caps.DeleteTask || !caps.AtomicClaim || !caps.CrossHostClaim {
+		t.Fatalf("unexpected capabilities: %+v", caps)
+	}
+
+	// Create validation
+	if _, err := workerA.Create(ctx, CreateInput{Title: "   "}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig on blank title, got %v", err)
+	}
+
+	// Create with labels and metadata
+	created, err := workerA.Create(ctx, CreateInput{
+		Title:    "Initial title",
+		Labels:   []string{"core", "v1"},
+		Metadata: map[string]string{"env": "test"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if created.ID == "" || created.Title != "Initial title" || created.Status != StatusOpen {
+		t.Fatalf("unexpected created task: %+v", created)
+	}
+
+	// GetMetadata / SetMetadata
+	val, err := workerA.GetMetadata(ctx, created.ID, "env")
+	if err != nil || val != "test" {
+		t.Fatalf("GetMetadata(env) = %q, %v", val, err)
+	}
+	if err := workerA.SetMetadata(ctx, created.ID, "owner_team", "infra"); err != nil {
+		t.Fatalf("SetMetadata: %v", err)
+	}
+	val, err = workerA.GetMetadata(ctx, created.ID, "owner_team")
+	if err != nil || val != "infra" {
+		t.Fatalf("GetMetadata(owner_team) = %q, %v", val, err)
+	}
+
+	// List & Ready
+	listed, err := workerA.List(ctx, ListQuery{Labels: []string{"core"}, Metadata: map[string]string{"env": "test"}})
+	if err != nil || len(listed) != 1 || listed[0].ID != created.ID {
+		t.Fatalf("List = %+v, %v", listed, err)
+	}
+	ready, err := workerA.Ready(ctx, ListQuery{})
+	if err != nil || len(ready) != 1 || ready[0].ID != created.ID {
+		t.Fatalf("Ready = %+v, %v", ready, err)
+	}
+
+	// Get existing & missing
+	got, err := workerA.Get(ctx, created.ID)
+	if err != nil || got.ID != created.ID {
+		t.Fatalf("Get = %+v, %v", got, err)
+	}
+	if _, err := workerA.Get(ctx, "ts-missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+
+	// AddLabel & RemoveLabel
+	if err := workerA.AddLabel(ctx, created.ID, "urgent"); err != nil {
+		t.Fatalf("AddLabel: %v", err)
+	}
+	if err := workerA.RemoveLabel(ctx, created.ID, "v1"); err != nil {
+		t.Fatalf("RemoveLabel: %v", err)
+	}
+	got, err = workerA.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("Get after label mutations: %v", err)
+	}
+	if !slices.Contains(got.Labels, "urgent") || slices.Contains(got.Labels, "v1") {
+		t.Fatalf("unexpected labels: %v", got.Labels)
+	}
+
+	// Update title
+	newTitle := "Renamed title"
+	updated, err := workerA.Update(ctx, created.ID, UpdateInput{Title: &newTitle})
+	if err != nil || updated.Title != newTitle {
+		t.Fatalf("Update title = %+v, %v", updated, err)
+	}
+
+	// Update unsupported fields
+	desc := "desc"
+	st := StatusBlocked
+	prio := 2
+	assignee := "worker-b"
+	for _, tc := range []struct {
+		name  string
+		input UpdateInput
+	}{
+		{name: "description", input: UpdateInput{Description: &desc}},
+		{name: "status", input: UpdateInput{Status: &st}},
+		{name: "priority", input: UpdateInput{Priority: &prio}},
+		{name: "assignee", input: UpdateInput{Assignee: &assignee}},
+	} {
+		t.Run("unsupported_update_"+tc.name, func(t *testing.T) {
+			if _, err := workerA.Update(ctx, created.ID, tc.input); !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("expected ErrUnsupported for %s, got %v", tc.name, err)
+			}
+		})
+	}
+
+	// Update defer on a second task
+	deferTask, err := workerA.Create(ctx, CreateInput{Title: "Defer me"})
+	if err != nil {
+		t.Fatalf("Create defer task: %v", err)
+	}
+	until := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
+	deferred, err := workerA.Update(ctx, deferTask.ID, UpdateInput{DeferUntil: &until})
+	if err != nil || deferred.Status != StatusDeferred {
+		t.Fatalf("Update defer = %+v, %v", deferred, err)
+	}
+
+	// Seed a dependency directly in helper state and verify Dependencies + unsupported add/remove
+	helperSt, err := loadHelperState(statePath)
+	if err != nil {
+		t.Fatalf("loadHelperState: %v", err)
+	}
+	helperSt.Issues[created.ID].BlockedBy = []helperBlocker{{ID: deferTask.ID, Title: deferTask.Title}}
+	if err := saveHelperState(statePath, helperSt); err != nil {
+		t.Fatalf("saveHelperState: %v", err)
+	}
+	deps, err := workerA.Dependencies(ctx, created.ID)
+	if err != nil || len(deps) != 1 || deps[0].ID != deferTask.ID {
+		t.Fatalf("Dependencies = %+v, %v", deps, err)
+	}
+	if err := workerA.AddDependency(ctx, created.ID, deferTask.ID); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported from AddDependency, got %v", err)
+	}
+	if err := workerA.RemoveDependency(ctx, created.ID, deferTask.ID); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported from RemoveDependency, got %v", err)
+	}
+
+	// Claim & LostRace
+	claimed, err := workerA.Claim(ctx, created.ID)
+	if err != nil || claimed.Status != StatusInProgress || claimed.Assignee != "worker-a" {
+		t.Fatalf("Claim = %+v, %v", claimed, err)
+	}
+	if _, err := workerB.Claim(ctx, created.ID); !errors.Is(err, ErrLostRace) {
+		t.Fatalf("expected ErrLostRace for workerB, got %v", err)
+	}
+
+	// Heartbeat (owner succeeds, non-owner fails)
+	if err := workerA.Heartbeat(ctx, created.ID); err != nil {
+		t.Fatalf("Heartbeat owner: %v", err)
+	}
+	if err := workerB.Heartbeat(ctx, created.ID); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("expected ErrNotOwner on workerB Heartbeat, got %v", err)
+	}
+
+	// Release (non-owner fails, owner succeeds)
+	if err := workerB.Release(ctx, created.ID); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("expected ErrNotOwner on workerB Release, got %v", err)
+	}
+	if err := workerA.Release(ctx, created.ID); err != nil {
+		t.Fatalf("Release owner: %v", err)
+	}
+	got, err = workerA.Get(ctx, created.ID)
+	if err != nil || got.Status != StatusOpen || got.Assignee != "" {
+		t.Fatalf("expected open unassigned after Release, got %+v, %v", got, err)
+	}
+
+	// Re-claim, AddComment, Comments ErrUnsupported, Close with IfAssignee
+	if _, err := workerA.Claim(ctx, created.ID); err != nil {
+		t.Fatalf("re-Claim: %v", err)
+	}
+	if err := workerA.AddComment(ctx, created.ID, "progress update"); err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+	if _, err := workerA.Comments(ctx, created.ID); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported from Comments, got %v", err)
+	}
+	if err := workerA.Close(ctx, created.ID, CloseInput{IfAssignee: "worker-b", Reason: "wrong"}); !errors.Is(err, ErrLostRace) {
+		t.Fatalf("expected ErrLostRace on mismatched IfAssignee, got %v", err)
+	}
+	if err := workerA.Close(ctx, created.ID, CloseInput{IfAssignee: "worker-a", Reason: "done"}); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	got, err = workerA.Get(ctx, created.ID)
+	if err != nil || got.Status != StatusClosed {
+		t.Fatalf("expected closed task, got %+v, %v", got, err)
+	}
+}
+
+func TestCommandErrorMappingAndProtocolFailures(t *testing.T) {
+	ctx := context.Background()
+
+	sentinelCases := []struct {
+		code string
+		want error
+	}{
+		{code: "not_found", want: ErrNotFound},
+		{code: "lost_race", want: ErrLostRace},
+		{code: "not_owner", want: ErrNotOwner},
+		{code: "frozen", want: ErrFrozen},
+		{code: "unsupported", want: ErrUnsupported},
+	}
+	for _, tc := range sentinelCases {
+		t.Run("code_"+tc.code, func(t *testing.T) {
+			store := newTestCommandStore(t, "actor", "error", tc.code, "detail message")
+			_, err := store.Capabilities(ctx)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("code %q: expected %v, got %v", tc.code, tc.want, err)
+			}
+		})
+	}
+
+	t.Run("custom_error_code", func(t *testing.T) {
+		store := newTestCommandStore(t, "actor", "error", "rate_limited", "slow down")
+		_, err := store.Capabilities(ctx)
+		var aerr *AdapterError
+		if !errors.As(err, &aerr) || aerr.Category != "rate_limited" {
+			t.Fatalf("expected AdapterError(rate_limited), got %v", err)
+		}
+	})
+
+	t.Run("empty_error_code", func(t *testing.T) {
+		store := newTestCommandStore(t, "actor", "error", "", "unknown failure")
+		_, err := store.Capabilities(ctx)
+		var aerr *AdapterError
+		if !errors.As(err, &aerr) || aerr.Category != "tracker_response" {
+			t.Fatalf("expected AdapterError(tracker_response), got %v", err)
+		}
+	})
+
+	t.Run("protocol_version_mismatch", func(t *testing.T) {
+		store := newTestCommandStore(t, "actor", "bad-version")
+		_, err := store.Capabilities(ctx)
+		var aerr *AdapterError
+		if !errors.As(err, &aerr) || aerr.Category != "tracker_response" || !strings.Contains(err.Error(), "protocol version") {
+			t.Fatalf("expected protocol version AdapterError, got %v", err)
+		}
+	})
+
+	t.Run("malformed_json", func(t *testing.T) {
+		store := newTestCommandStore(t, "actor", "bad-json")
+		_, err := store.Capabilities(ctx)
+		var aerr *AdapterError
+		if !errors.As(err, &aerr) || aerr.Category != "tracker_response" {
+			t.Fatalf("expected tracker_response AdapterError, got %v", err)
+		}
+	})
+
+	t.Run("subprocess_exit_failure", func(t *testing.T) {
+		store := newTestCommandStore(t, "actor", "exit-fail")
+		_, err := store.Capabilities(ctx)
+		var aerr *AdapterError
+		if !errors.As(err, &aerr) || aerr.Category != "tracker_request" {
+			t.Fatalf("expected tracker_request AdapterError, got %v", err)
+		}
+	})
+}
+
+func TestE2ECommandExternal(t *testing.T) {
+	adapterBin := strings.TrimSpace(os.Getenv("TASKSTORE_COMMAND_E2E_BIN"))
+	if adapterBin == "" {
+		t.Skip("TASKSTORE_COMMAND_E2E_BIN not set")
+	}
+	dir := t.TempDir()
+
+	store, err := Open(Config{
+		Adapter: AdapterCommand,
+		Path:    dir,
+		Command: []string{adapterBin},
+		Actor:   "taskstore@e2e",
+		Timeout: 15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Open command adapter: %v", err)
+	}
+
+	ctx := context.Background()
+	if _, err := store.Capabilities(ctx); err != nil {
+		t.Fatalf("Capabilities: %v", err)
+	}
+
+	created, err := store.Create(ctx, CreateInput{
+		Title:  "Protocol v1 task",
+		Labels: []string{"taskstore", "e2e"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	if err := store.SetMetadata(ctx, created.ID, "k1", "v1"); err != nil {
+		t.Fatalf("SetMetadata: %v", err)
+	}
+	val, err := store.GetMetadata(ctx, created.ID, "k1")
+	if err != nil || val != "v1" {
+		t.Fatalf("GetMetadata got %q, err=%v", val, err)
+	}
+
+	claimed, err := store.Claim(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	if claimed.Status != StatusInProgress || claimed.Assignee != "taskstore@e2e" {
+		t.Fatalf("unexpected claimed issue: %+v", claimed)
+	}
+
+	other, err := Open(Config{
+		Adapter: AdapterCommand,
+		Path:    dir,
+		Command: []string{adapterBin},
+		Actor:   "taskstore@other",
+		Timeout: 15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Open second actor: %v", err)
+	}
+	if _, err := other.Claim(ctx, created.ID); !errors.Is(err, ErrLostRace) {
+		t.Fatalf("expected ErrLostRace for second actor, got %v", err)
+	}
+
+	if err := store.Heartbeat(ctx, created.ID); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+	if err := store.AddComment(ctx, created.ID, "protocol v1 comment"); err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+	if err := store.Close(ctx, created.ID, CloseInput{IfAssignee: "taskstore@e2e", Reason: "done"}); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	got, err := store.Get(ctx, created.ID)
+	if err != nil || got.Status != StatusClosed {
+		t.Fatalf("expected closed issue, got %+v, err=%v", got, err)
+	}
+}
