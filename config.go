@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -96,6 +97,18 @@ func ResolveConfig(cfg Config) Config {
 	}
 	if strings.TrimSpace(cfg.Path) == "" {
 		cfg.Path = "."
+	}
+	if cfg.Command != nil {
+		cfg.Command = slices.Clone(cfg.Command)
+	}
+	if cfg.Env != nil {
+		cfg.Env = slices.Clone(cfg.Env)
+	}
+	if cfg.EnvAllow != nil {
+		cfg.EnvAllow = slices.Clone(cfg.EnvAllow)
+	}
+	if cfg.EnvScrub != nil {
+		cfg.EnvScrub = slices.Clone(cfg.EnvScrub)
 	}
 	return cfg
 }

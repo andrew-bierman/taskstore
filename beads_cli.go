@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -60,15 +63,81 @@ type rawBeadsComment struct {
 }
 
 func resolveBinary(configured, fallback string) (string, error) {
+	return resolveBinaryWithEnv(configured, fallback, envPolicy{})
+}
+
+func resolveBinaryWithEnv(configured, fallback string, env envPolicy) (string, error) {
 	bin := strings.TrimSpace(configured)
 	if bin == "" {
 		bin = fallback
 	}
-	resolved, err := exec.LookPath(bin)
+	if env.isDefault() || hasPathSeparator(bin) {
+		resolved, err := exec.LookPath(bin)
+		if err != nil {
+			return "", fmt.Errorf("%w: locate %q: %v", ErrInvalidConfig, bin, err)
+		}
+		return resolved, nil
+	}
+	resolved, err := lookPathInEnv(bin, env)
 	if err != nil {
 		return "", fmt.Errorf("%w: locate %q: %v", ErrInvalidConfig, bin, err)
 	}
 	return resolved, nil
+}
+
+func hasPathSeparator(p string) bool {
+	if strings.ContainsRune(p, filepath.Separator) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		return strings.ContainsAny(p, `/\:`)
+	}
+	return false
+}
+
+func lookPathInEnv(name string, env envPolicy) (string, error) {
+	pathEnv := env.getenv("PATH")
+	if pathEnv == "" {
+		return "", fmt.Errorf("executable %q not found (PATH is empty in configured env)", name)
+	}
+	var exts []string
+	if runtime.GOOS == "windows" {
+		pathExt := env.getenv("PATHEXT")
+		if pathExt == "" {
+			pathExt = ".COM;.EXE;.BAT;.CMD"
+		}
+		for _, ext := range strings.Split(pathExt, ";") {
+			ext = strings.TrimSpace(ext)
+			if ext != "" {
+				if ext[0] != '.' {
+					ext = "." + ext
+				}
+				exts = append(exts, strings.ToLower(ext))
+			}
+		}
+	}
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			dir = "."
+		}
+		candidates := []string{filepath.Join(dir, name)}
+		if runtime.GOOS == "windows" && filepath.Ext(name) == "" {
+			candidates = make([]string, 0, len(exts))
+			for _, ext := range exts {
+				candidates = append(candidates, filepath.Join(dir, name+ext))
+			}
+		}
+		for _, cand := range candidates {
+			info, err := os.Stat(cand)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if runtime.GOOS == "windows" || info.Mode()&0o111 != 0 {
+				return cand, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("executable %q not found in configured PATH", name)
 }
 
 func parseFlexibleTime(s string) *time.Time {

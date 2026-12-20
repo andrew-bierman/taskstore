@@ -33,7 +33,7 @@ func NewBDDolt(cfg Config) (*BDDolt, error) {
 	if err != nil {
 		return nil, err
 	}
-	bin, err := resolveBinary(resolved.Binary, "bd")
+	bin, err := resolveBinaryWithEnv(resolved.Binary, "bd", env)
 	if err != nil {
 		return nil, err
 	}
@@ -61,16 +61,21 @@ func isBDReadOnlyArgs(args []string) bool {
 	if len(args) > 0 && args[0] == "--readonly" {
 		args = args[1:]
 	}
+	if len(args) > 0 && args[len(args)-1] == "--json" {
+		args = args[:len(args)-1]
+	}
 	if len(args) == 0 {
 		return false
 	}
 	switch args[0] {
-	case "list", "ready", "show", "export":
+	case "list", "ready", "show":
 		return true
+	case "export":
+		return len(args) == 1
 	case "dep":
 		return len(args) >= 2 && args[1] == "list"
 	case "comments":
-		return len(args) >= 2 && args[1] != "add"
+		return len(args) == 2 && args[1] != "add" && !strings.HasPrefix(args[1], "-")
 	default:
 		return false
 	}

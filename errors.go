@@ -21,7 +21,7 @@ var (
 	ErrInvalidConfig = errors.New("invalid taskstore config")
 	// ErrReadOnly indicates a mutating operation was attempted on a TaskStore opened with Config.ReadOnly.
 	ErrReadOnly = errors.New("store is read-only")
-	// ErrOutputLimit indicates subprocess stdout exceeded Config.MaxOutputBytes.
+	// ErrOutputLimit indicates subprocess stdout (Config.MaxOutputBytes) or stderr (1 MiB) exceeded its byte limit.
 	ErrOutputLimit = errors.New("subprocess output limit exceeded")
 )
 

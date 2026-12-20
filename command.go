@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -53,9 +52,9 @@ func NewCommand(cfg Config) (*Command, error) {
 		}
 		exe = abs
 	}
-	bin, err := exec.LookPath(exe)
+	bin, err := resolveBinaryWithEnv(exe, exe, env)
 	if err != nil {
-		return nil, fmt.Errorf("%w: find command %q: %v", ErrInvalidConfig, exe, err)
+		return nil, err
 	}
 	argv := append([]string{bin}, resolved.Command[1:]...)
 	return &Command{

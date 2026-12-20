@@ -77,7 +77,7 @@ func NewBRSQLite(cfg Config) (*BRSQLite, error) {
 	if err != nil {
 		return nil, err
 	}
-	bin, err := resolveBinary(resolved.Binary, "br")
+	bin, err := resolveBinaryWithEnv(resolved.Binary, "br", env)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +111,7 @@ func isBRReadOnlyArgs(args []string) bool {
 	case "dep", "comments":
 		return len(args) >= 2 && args[1] == "list"
 	case "sync":
-		return len(args) >= 2 && args[1] == "--status"
+		return len(args) == 2 && args[1] == "--status"
 	default:
 		return false
 	}

@@ -34,7 +34,7 @@ func NewTK(cfg Config) (*TK, error) {
 	if err != nil {
 		return nil, err
 	}
-	bin, err := resolveBinary(resolved.Binary, "tk")
+	bin, err := resolveBinaryWithEnv(resolved.Binary, "tk", env)
 	if err != nil {
 		return nil, err
 	}

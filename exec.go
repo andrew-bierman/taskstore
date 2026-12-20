@@ -17,6 +17,7 @@ const maxOutputBytes = DefaultMaxOutputBytes
 
 type limitedBuffer struct {
 	buf         bytes.Buffer
+	stream      string
 	max         int
 	overflowErr error
 }
@@ -24,7 +25,11 @@ type limitedBuffer struct {
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	if len(p) > b.max-b.buf.Len() {
 		if b.overflowErr == nil {
-			b.overflowErr = fmt.Errorf("%w: exceeds %d bytes", ErrOutputLimit, b.max)
+			stream := b.stream
+			if stream == "" {
+				stream = "output"
+			}
+			b.overflowErr = fmt.Errorf("%w: %s exceeds %d bytes", ErrOutputLimit, stream, b.max)
 		}
 		return 0, b.overflowErr
 	}
@@ -203,8 +208,8 @@ func runSubprocessWithOptions(ctx context.Context, opts subprocessOptions, bin s
 	configureProcessGroup(cmd)
 	cmd.WaitDelay = time.Second
 
-	stdout := &limitedBuffer{max: maxOut}
-	stderr := &limitedBuffer{max: 1 << 20}
+	stdout := &limitedBuffer{stream: "stdout", max: maxOut}
+	stderr := &limitedBuffer{stream: "stderr", max: 1 << 20}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
