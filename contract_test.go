@@ -1406,4 +1406,45 @@ func TestContractAdapters(t *testing.T) {
 			return s
 		})
 	})
+
+	t.Run("board-direct", func(t *testing.T) {
+		mem := newMemBoardBackend()
+		runTaskStoreContract(t, func(t *testing.T, actor string) TaskStore {
+			t.Helper()
+			s, err := NewBoardWithBackend(mem.forActor(actor), Config{
+				Actor: actor,
+				Board: &BoardConfig{Channel: "tasks"},
+			})
+			if err != nil {
+				t.Fatalf("NewBoardWithBackend(%s): %v", actor, err)
+			}
+			return s
+		})
+	})
+
+	t.Run("board-http", func(t *testing.T) {
+		mem := newMemBoardBackend()
+		srv := newFakeBoardHTTPServer(t, mem, "contract-token", "cf-id", "cf-secret")
+		t.Cleanup(srv.Close)
+
+		runTaskStoreContract(t, func(t *testing.T, actor string) TaskStore {
+			t.Helper()
+			s, err := Open(Config{
+				Adapter: AdapterBoard,
+				Actor:   actor,
+				Timeout: 10 * time.Second,
+				Board: &BoardConfig{
+					URL:                  srv.URL + "/api/board",
+					Token:                "contract-token",
+					Channel:              "tasks",
+					CFAccessClientID:     "cf-id",
+					CFAccessClientSecret: "cf-secret",
+				},
+			})
+			if err != nil {
+				t.Fatalf("Open board(%s): %v", actor, err)
+			}
+			return s
+		})
+	})
 }
