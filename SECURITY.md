@@ -1,0 +1,53 @@
+# Security Policy
+
+## Reporting a Vulnerability
+
+Please report security issues privately through
+[GitHub Security Advisories](https://github.com/andrew-bierman/taskstore/security/advisories/new)
+on this repository rather than opening a public issue.
+
+Include a clear description of the issue, reproduction steps or a minimal proof
+of concept, and the affected commit or version. You can expect an initial
+response within 7 days.
+
+## Supported Versions
+
+`taskstore` is pre-1.0. Security fixes are applied to `main` and the latest
+tagged release.
+
+## Security Model and Boundaries
+
+`taskstore` executes local tracker CLIs and custom adapter binaries on behalf
+of the calling process. Understanding the trust boundaries helps you deploy it
+safely:
+
+### Trusted Operator Configuration
+
+- **`Config.Binary` and `Config.Command`** are treated as trusted operator
+  configuration, not untrusted end-user input. Do not populate these fields
+  from unvalidated external requests or untrusted repository files.
+- **`Config.Path`** sets the subprocess working directory and is used to
+  resolve relative `Config.Command[0]` paths that contain a path separator.
+- **No shell interpolation:** All subprocesses are launched directly through
+  `os/exec.CommandContext` with explicit argument slices, never via `sh -c`.
+- **NUL byte rejection:** `NewCommand` rejects any `Config.Command` element
+  containing a NUL byte (`\x00`) with `ErrInvalidConfig`.
+
+### Subprocess Resource Bounds and Cleanup
+
+- **Output caps:** Subprocess `stdout` is bounded to **16 MiB** and `stderr` to
+  **1 MiB** in memory; exceeding either limit aborts the call.
+- **Per-call timeouts:** Every subprocess runs under a `context.WithTimeout`
+  deadline (`Config.Timeout`, defaulting to `30s`) in addition to the caller's
+  context.
+- **Process-group cleanup:** On Unix platforms, child processes run in their
+  own process group (`Setpgid: true`). On context cancellation, timeout, or
+  exit, the entire process group receives `SIGKILL` (with a `1s` wait delay) so
+  orphaned helper processes are not left behind. On non-Unix platforms, the
+  child process itself is killed.
+
+### Storage Isolation
+
+- Built-in adapters never open tracker SQLite or Dolt databases directly; they
+  always go through the tracker's own CLI so lock files, schema migrations, and
+  write serialization remain owned by the tracker.
