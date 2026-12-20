@@ -38,7 +38,7 @@ jobs:
           go-version: "1.23"
       - uses: actions/setup-node@v4
         with:
-          node-version: ">=22.18.0"
+          node-version: "^22.18.0"
       - name: Install br and tk for E2E
         run: |
           mkdir -p "$HOME/.local/bin"
