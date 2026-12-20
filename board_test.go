@@ -1743,4 +1743,128 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 			t.Fatalf("setClaim regressed epoch: %+v", c)
 		}
 	})
+
+	t.Run("updateClaimUntil_does_not_resurrect_deleted_claim_or_regress_until", func(t *testing.T) {
+		store, err := NewBoardWithBackend(newMemBoardBackend().forActor("w"), Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		later := time.Now().UTC().Add(10 * time.Minute).Format(time.RFC3339Nano)
+		earlier := time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339Nano)
+		store.setClaim("1", BoardClaim{Epoch: 1, Token: "tok", Until: later})
+		store.updateClaimUntil("1", 1, earlier)
+		if c, ok := store.getClaim("1"); !ok || c.Until != later {
+			t.Fatalf("updateClaimUntil regressed Until: %+v", c)
+		}
+		store.deleteClaim("1", 1)
+		store.updateClaimUntil("1", 1, later)
+		if _, ok := store.getClaim("1"); ok {
+			t.Fatal("updateClaimUntil resurrected deleted claim")
+		}
+	})
+
+	t.Run("close_if_assignee_rejects_same_profile_on_other_principal", func(t *testing.T) {
+		mem := newMemBoardBackend()
+		store, err := NewBoardWithBackend(mem.forActor("worker-a"), Config{Actor: "worker-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		task, err := store.Create(ctx, CreateInput{Title: "Cross-principal guard"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulate another principal holding the same profile name "worker-a".
+		mem.mu.Lock()
+		th := mem.tasks[task.ID]
+		th.root.Task.State = "claimed"
+		th.root.Task.Claim = &BoardTaskClaim{
+			Actor: "other:user:bob+worker-a",
+			Until: time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339Nano),
+		}
+		mem.mu.Unlock()
+
+		if err := store.Close(ctx, task.ID, CloseInput{IfAssignee: "worker-a", Force: true}); !errors.Is(err, ErrLostRace) {
+			t.Fatalf("Close matched bare profile across different principal: err = %v, want ErrLostRace", err)
+		}
+	})
+
+	t.Run("unclaimed_close_does_not_cache_dead_claim_when_release_returns_claim_lost", func(t *testing.T) {
+		mem := newMemBoardBackend()
+		wrapped := &failingCompleteBoardBackend{
+			BoardBackend:    mem.forActor("worker-a"),
+			failCompleteErr: &BoardAPIError{Status: 504, Code: "unavailable", Message: "timeout"},
+			failReleaseErr:  &BoardAPIError{Status: 409, Code: "claim_lost", Message: "already settled"},
+		}
+		store, err := NewBoardWithBackend(wrapped, Config{Actor: "worker-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		task, err := store.Create(ctx, CreateInput{Title: "Terminal release error"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(ctx, task.ID, CloseInput{Reason: "done"}); err == nil {
+			t.Fatal("expected Close error on CompleteTask 504")
+		}
+		if _, held := store.getClaim(task.ID); held {
+			t.Fatal("Close cached dead temporary claim after ReleaseTask returned claim_lost")
+		}
+	})
+
+	t.Run("update_status_open_evicts_expired_claim_even_when_deferred", func(t *testing.T) {
+		mem := newMemBoardBackend()
+		store, err := NewBoardWithBackend(mem.forActor("worker-a"), Config{Actor: "worker-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		task, err := store.Create(ctx, CreateInput{Title: "Expired deferred claim"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		deferAt := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+		if _, err := store.Update(ctx, task.ID, UpdateInput{DeferUntil: &deferAt}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Claim(ctx, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		past := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)
+		mem.expireClaim(task.ID)
+		store.setClaim(task.ID, BoardClaim{Epoch: 1, Token: "expired-tok", Until: past})
+
+		openStatus := StatusOpen
+		if _, err := store.Update(ctx, task.ID, UpdateInput{Status: &openStatus}); err != nil {
+			t.Fatalf("Update(StatusOpen) on expired deferred claim failed: %v", err)
+		}
+		if _, held := store.getClaim(task.ID); held {
+			t.Fatal("expired local claim was not evicted by Update(StatusOpen)")
+		}
+	})
+
+	t.Run("update_revision_conflict_maps_to_lost_race", func(t *testing.T) {
+		mem := newMemBoardBackend()
+		store, err := NewBoardWithBackend(&conflictEditBoardBackend{BoardBackend: mem.forActor("worker-a")}, Config{Actor: "worker-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		task, err := store.Create(ctx, CreateInput{Title: "Original"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		renamed := "Concurrent edit"
+		if _, err := store.Update(ctx, task.ID, UpdateInput{Title: &renamed}); !errors.Is(err, ErrLostRace) {
+			t.Fatalf("Update on revision_conflict = %v, want ErrLostRace", err)
+		}
+	})
+}
+
+type conflictEditBoardBackend struct {
+	BoardBackend
+}
+
+func (c *conflictEditBoardBackend) EditMessage(ctx context.Context, id string, req BoardEditRequest) error {
+	if req.Revision == nil {
+		return fmt.Errorf("expected non-nil Revision for CAS edit")
+	}
+	return &BoardAPIError{Status: 409, Code: "revision_conflict", Message: "stale revision"}
 }
