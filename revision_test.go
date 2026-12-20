@@ -10,7 +10,23 @@ import (
 	"time"
 )
 
+func clearTrackerEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"BEADS_DB",
+		"BEADS_DIR",
+		"BEADS_DOLT_SERVER_HOST",
+		"BEADS_DOLT_SHARED_SERVER",
+		"BEADS_DOLT_DATA_DIR",
+		"BEADS_DOLT_SERVER_DATABASE",
+		"TICKETS_DIR",
+	} {
+		t.Setenv(key, "")
+	}
+}
+
 func TestBRSQLiteRevisionZeroSubprocessAndEdgeCases(t *testing.T) {
+	clearTrackerEnv(t)
 	ctx := context.Background()
 
 	t.Run("zero_subprocess_and_detects_all_storage_changes", func(t *testing.T) {
@@ -108,13 +124,51 @@ func TestBRSQLiteRevisionZeroSubprocessAndEdgeCases(t *testing.T) {
 			t.Fatalf("WAL tail change not detected: rev5=%q rev4=%q err=%v", rev5, rev4, err)
 		}
 
+		// SHM WalIndexHdr (bytes 0..95) change must advance Revision even with
+		// same size & mtime, while aReadMark changes past offset 96 must not.
+		shmPath := dbPath + "-shm"
+		shmData := make([]byte, 256)
+		shmData[16] = 1 // mxFrame inside WalIndexHdr
+		if err := os.WriteFile(shmPath, shmData, 0o600); err != nil {
+			t.Fatalf("write shm: %v", err)
+		}
+		revSHM1, err := store.Revision(ctx)
+		if err != nil || revSHM1 == rev5 {
+			t.Fatalf("shm creation not detected: revSHM1=%q rev5=%q err=%v", revSHM1, rev5, err)
+		}
+		shmInfo, err := os.Stat(shmPath)
+		if err != nil {
+			t.Fatalf("stat shm: %v", err)
+		}
+		// Modifying offset 104 (aReadMark read-lock slot) + mtime must NOT cause false positive.
+		shmData[104] = 99
+		if err := os.WriteFile(shmPath, shmData, 0o600); err != nil {
+			t.Fatalf("rewrite shm read mark: %v", err)
+		}
+		revSHMRead, err := store.Revision(ctx)
+		if err != nil || revSHMRead != revSHM1 {
+			t.Fatalf("shm read-lock slot change caused false positive: got %q, want %q (err=%v)", revSHMRead, revSHM1, err)
+		}
+		// Modifying WalIndexHdr (offset 16) with restored mtime MUST advance Revision.
+		shmData[16] = 2
+		if err := os.WriteFile(shmPath, shmData, 0o600); err != nil {
+			t.Fatalf("rewrite shm wal index hdr: %v", err)
+		}
+		if err := os.Chtimes(shmPath, shmInfo.ModTime(), shmInfo.ModTime()); err != nil {
+			t.Fatalf("chtimes shm: %v", err)
+		}
+		revSHM2, err := store.Revision(ctx)
+		if err != nil || revSHM2 == revSHM1 {
+			t.Fatalf("shm WalIndexHdr change not detected: revSHM2=%q revSHM1=%q err=%v", revSHM2, revSHM1, err)
+		}
+
 		// WAL cert head & last-touched & issues.jsonl changes.
 		if err := os.WriteFile(dbPath+"-wal-cert-head", []byte("cert-head-1"), 0o600); err != nil {
 			t.Fatalf("write wal-cert-head: %v", err)
 		}
 		rev6, err := store.Revision(ctx)
-		if err != nil || rev6 == rev5 {
-			t.Fatalf("wal-cert-head change not detected: rev6=%q rev5=%q err=%v", rev6, rev5, err)
+		if err != nil || rev6 == revSHM2 {
+			t.Fatalf("wal-cert-head change not detected: rev6=%q revSHM2=%q err=%v", rev6, revSHM2, err)
 		}
 		if err := os.WriteFile(filepath.Join(beadsDir, "last-touched"), []byte("bd-1\n"), 0o600); err != nil {
 			t.Fatalf("write last-touched: %v", err)
@@ -225,6 +279,7 @@ func TestBRSQLiteRevisionZeroSubprocessAndEdgeCases(t *testing.T) {
 }
 
 func TestBDDoltRevisionZeroSubprocessAndEdgeCases(t *testing.T) {
+	clearTrackerEnv(t)
 	ctx := context.Background()
 
 	t.Run("embedded_manifest_stable_on_mtime_touch_and_detects_writes", func(t *testing.T) {
@@ -387,6 +442,70 @@ func TestBDDoltRevisionZeroSubprocessAndEdgeCases(t *testing.T) {
 		if _, err := store.Revision(ctx); !errors.Is(err, ErrUnsupported) {
 			t.Fatalf("remote env dolt Revision err = %v, want ErrUnsupported", err)
 		}
+		t.Setenv("BEADS_DOLT_SERVER_HOST", "")
+
+		// Remote dolt_server_host with unset dolt_mode must still be rejected.
+		implicitRemoteMeta := `{"dolt_database":"proj","dolt_server_host":"dolt.remote.example"}`
+		if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(implicitRemoteMeta), 0o600); err != nil {
+			t.Fatalf("write implicit remote metadata: %v", err)
+		}
+		if _, err := store.Revision(ctx); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("implicit remote dolt_server_host Revision err = %v, want ErrUnsupported", err)
+		}
+
+		// Shared Dolt server env override must refuse local manifest.
+		if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(localMeta), 0o600); err != nil {
+			t.Fatalf("restore local metadata: %v", err)
+		}
+		t.Setenv("BEADS_DOLT_SHARED_SERVER", "1")
+		if _, err := store.Revision(ctx); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("BEADS_DOLT_SHARED_SERVER Revision err = %v, want ErrUnsupported", err)
+		}
+		t.Setenv("BEADS_DOLT_SHARED_SERVER", "")
+	})
+
+	t.Run("strict_root_and_database_matching", func(t *testing.T) {
+		dir := t.TempDir()
+		beadsDir := filepath.Join(dir, ".beads")
+		// Leftover embeddeddolt DB + sibling DB under dolt/.
+		staleEmbedded := filepath.Join(beadsDir, "embeddeddolt", "proj", ".dolt", "noms")
+		siblingServer := filepath.Join(beadsDir, "dolt", "other", ".dolt", "noms")
+		for _, d := range []string{staleEmbedded, siblingServer} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+			if err := os.WriteFile(filepath.Join(d, "manifest"), []byte("5:__DOLT__:stale"), 0o600); err != nil {
+				t.Fatalf("write manifest: %v", err)
+			}
+		}
+
+		store, err := NewBDDolt(Config{Adapter: AdapterBDDolt, Path: dir, Binary: os.Args[0]})
+		if err != nil {
+			t.Fatalf("NewBDDolt: %v", err)
+		}
+
+		// dolt_mode=server with explicit dolt_database="proj" must NOT fall back
+		// to stale embeddeddolt/proj or sibling dolt/other.
+		serverMeta := `{"dolt_mode":"server","dolt_database":"proj"}`
+		if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(serverMeta), 0o600); err != nil {
+			t.Fatalf("write server metadata: %v", err)
+		}
+		if _, err := store.Revision(ctx); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("missing server db fell back to stale/sibling dir: err=%v, want ErrUnsupported", err)
+		}
+
+		// Explicit dolt_data_dir with no manifest must NOT fall back to embeddeddolt.
+		customDataDir := filepath.Join(dir, "custom-dolt")
+		if err := os.MkdirAll(customDataDir, 0o700); err != nil {
+			t.Fatalf("mkdir custom-dolt: %v", err)
+		}
+		customMeta := `{"dolt_mode":"embedded","dolt_database":"proj","dolt_data_dir":"` + filepath.ToSlash(customDataDir) + `"}`
+		if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(customMeta), 0o600); err != nil {
+			t.Fatalf("write custom metadata: %v", err)
+		}
+		if _, err := store.Revision(ctx); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("explicit dolt_data_dir fell back to embeddeddolt: err=%v, want ErrUnsupported", err)
+		}
 	})
 
 	t.Run("missing_manifest_and_canceled_ctx", func(t *testing.T) {
@@ -411,6 +530,7 @@ func TestBDDoltRevisionZeroSubprocessAndEdgeCases(t *testing.T) {
 }
 
 func TestTKRevisionZeroSubprocessAndEdgeCases(t *testing.T) {
+	clearTrackerEnv(t)
 	ctx := context.Background()
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "tk.log")
@@ -499,6 +619,35 @@ func TestTKRevisionZeroSubprocessAndEdgeCases(t *testing.T) {
 	revDeleted, err := store.Revision(ctx)
 	if err != nil || revDeleted != revEmpty {
 		t.Fatalf("ticket deletion Revision = (%q, %v), want %q", revDeleted, err, revEmpty)
+	}
+
+	// Symlinked .md ticket must follow the target file's size/mtime, while a
+	// symlinked directory ending in .md must be skipped.
+	targetPath := filepath.Join(dir, "external-ticket.md")
+	if err := os.WriteFile(targetPath, []byte("# External v1\n"), 0o600); err != nil {
+		t.Fatalf("write external target: %v", err)
+	}
+	linkPath := filepath.Join(ticketsDir, "tk-link.md")
+	if err := os.Symlink(targetPath, linkPath); err != nil {
+		t.Fatalf("symlink ticket: %v", err)
+	}
+	dirTarget := filepath.Join(dir, "dir-target")
+	if err := os.MkdirAll(dirTarget, 0o700); err != nil {
+		t.Fatalf("mkdir dir-target: %v", err)
+	}
+	if err := os.Symlink(dirTarget, filepath.Join(ticketsDir, "subdir.md")); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+	revSym1, err := store.Revision(ctx)
+	if err != nil || revSym1 == revEmpty {
+		t.Fatalf("symlink ticket not detected: revSym1=%q revEmpty=%q err=%v", revSym1, revEmpty, err)
+	}
+	if err := os.WriteFile(targetPath, []byte("# External v2 updated body\n"), 0o600); err != nil {
+		t.Fatalf("update external target: %v", err)
+	}
+	revSym2, err := store.Revision(ctx)
+	if err != nil || revSym2 == revSym1 {
+		t.Fatalf("symlink target update not detected: revSym2=%q revSym1=%q err=%v", revSym2, revSym1, err)
 	}
 
 	// Prove Revision never spawned a single subprocess.

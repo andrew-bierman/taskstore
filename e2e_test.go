@@ -39,6 +39,7 @@ func requireBinary(t *testing.T, name string) string {
 }
 
 func TestE2EBRSQLiteRoundTripAndConcurrency(t *testing.T) {
+	clearTrackerEnv(t)
 	brBin := requireBinary(t, "br")
 	dir := t.TempDir()
 	runSetupCmd(t, dir, brBin, "init")
@@ -228,6 +229,7 @@ func assertDepRefsEqual(t *testing.T, got, want []DependencyRef) {
 }
 
 func TestE2EBRSQLiteListDependencies(t *testing.T) {
+	clearTrackerEnv(t)
 	brBin := requireBinary(t, "br")
 	ctx := context.Background()
 
@@ -556,6 +558,7 @@ func TestE2EBRSQLiteListDependencies(t *testing.T) {
 }
 
 func TestE2EBDDoltRoundTrip(t *testing.T) {
+	clearTrackerEnv(t)
 	bdBin := requireBinary(t, "bd")
 	dir := t.TempDir()
 	runSetupCmd(t, dir, bdBin, "init", "--non-interactive", "--prefix", "e2e")
@@ -645,6 +648,7 @@ func TestE2EBDDoltRoundTrip(t *testing.T) {
 }
 
 func TestE2EBRSQLiteRevisionNoAutoFlush(t *testing.T) {
+	clearTrackerEnv(t)
 	brBin := requireBinary(t, "br")
 	dir := t.TempDir()
 	runSetupCmd(t, dir, brBin, "init", "--prefix", "rev")
@@ -710,6 +714,7 @@ func mustRevisionChanged(t *testing.T, ctx context.Context, r Revisioner, prev, 
 }
 
 func TestE2ETKRoundTrip(t *testing.T) {
+	clearTrackerEnv(t)
 	requireBinary(t, "tk")
 	dir := t.TempDir()
 
@@ -738,12 +743,6 @@ func TestE2ETKRoundTrip(t *testing.T) {
 	}
 	revStore := store.(Revisioner)
 	rev := mustRevision(t, ctx, revStore)
-	if _, err := store.List(ctx, ListQuery{IncludeClosed: true}); err != nil {
-		t.Fatalf("initial List: %v", err)
-	}
-	if afterList := mustRevision(t, ctx, revStore); afterList != rev {
-		t.Fatalf("tk Revision changed across read-only List: before=%q after=%q", rev, afterList)
-	}
 
 	p2 := 2
 	blocker, err := store.Create(ctx, CreateInput{Title: "TK blocker", Priority: &p2})
@@ -751,6 +750,12 @@ func TestE2ETKRoundTrip(t *testing.T) {
 		t.Fatalf("Create blocker: %v", err)
 	}
 	rev = mustRevisionChanged(t, ctx, revStore, rev, "Create blocker")
+	if _, err := store.List(ctx, ListQuery{IncludeClosed: true}); err != nil {
+		t.Fatalf("List after first create: %v", err)
+	}
+	if afterList := mustRevision(t, ctx, revStore); afterList != rev {
+		t.Fatalf("tk Revision changed across read-only List: before=%q after=%q", rev, afterList)
+	}
 	task, err := store.Create(ctx, CreateInput{Title: "TK main", Priority: &p2, Labels: []string{"backend"}})
 	if err != nil {
 		t.Fatalf("Create main: %v", err)

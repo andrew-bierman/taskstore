@@ -1409,6 +1409,7 @@ func containsTaskID(tasks []Task, id string) bool {
 
 func TestContractAdapters(t *testing.T) {
 	t.Run("br-sqlite", func(t *testing.T) {
+		clearTrackerEnv(t)
 		dir := t.TempDir()
 		statePath := filepath.Join(dir, "br-state.json")
 		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
@@ -1432,6 +1433,7 @@ func TestContractAdapters(t *testing.T) {
 	})
 
 	t.Run("bd-dolt", func(t *testing.T) {
+		clearTrackerEnv(t)
 		dir := t.TempDir()
 		statePath := filepath.Join(dir, "bd-state.json")
 		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
@@ -1455,6 +1457,7 @@ func TestContractAdapters(t *testing.T) {
 	})
 
 	t.Run("tk", func(t *testing.T) {
+		clearTrackerEnv(t)
 		dir := t.TempDir()
 		statePath := filepath.Join(dir, "tk-state.json")
 		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")

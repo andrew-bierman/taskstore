@@ -299,6 +299,7 @@ func TestParseTKShowCRLF(t *testing.T) {
 }
 
 func TestBRSQLiteEdgeCases(t *testing.T) {
+	clearTrackerEnv(t)
 	logPath := filepath.Join(t.TempDir(), "br.log")
 	t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
 	t.Setenv("TASKSTORE_FAKE_CLI_MODE", "br")
@@ -385,6 +386,7 @@ func TestBRSQLiteEdgeCases(t *testing.T) {
 }
 
 func TestBDDoltEdgeCases(t *testing.T) {
+	clearTrackerEnv(t)
 	logPath := filepath.Join(t.TempDir(), "bd.log")
 	t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
 	t.Setenv("TASKSTORE_FAKE_CLI_MODE", "bd")
@@ -472,6 +474,7 @@ func TestBDDoltEdgeCases(t *testing.T) {
 }
 
 func TestTKEdgeCases(t *testing.T) {
+	clearTrackerEnv(t)
 	logPath := filepath.Join(t.TempDir(), "tk.log")
 	t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
 	t.Setenv("TASKSTORE_FAKE_CLI_MODE", "tk")
