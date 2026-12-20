@@ -16,8 +16,7 @@ Adapters shell out to each tracker's CLI with timeouts. They never open a
 tracker's database directly, so the tracker keeps ownership of its own locks
 and writes. The library is pure Go and builds with `CGO_ENABLED=0`.
 
-> **Status:** pre-1.0. The interface is changing; a slimmer core interface is
-> in progress. Pin a version and expect breaking changes between minor
+> **Status:** pre-1.0. Pin a version and expect breaking changes between minor
 > releases.
 
 ## Install

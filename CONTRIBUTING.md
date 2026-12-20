@@ -9,10 +9,11 @@ changing, so open an issue before starting a large change.
 go test ./...
 ```
 
-The full suite includes end-to-end tests that run real tracker CLIs and fail
-if the binary is not on `PATH`. Install [`br`](https://github.com/Dicklesworthstone/beads_rust)
-and [`tk`](https://github.com/wedow/ticket) (and `bd`, `lambe-br-sqlite` for
-those tests), or run only the unit tests:
+The full suite includes end-to-end tests that run real tracker CLIs and skip
+locally when a binary is not on `PATH` (in CI, missing binaries fail). Install
+[`br`](https://github.com/Dicklesworthstone/beads_rust),
+[`bd`](https://github.com/steveyegge/beads), and
+[`tk`](https://github.com/wedow/ticket) to run them, or run only the unit tests:
 
 ```sh
 go test -run TestConfig ./...
