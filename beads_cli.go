@@ -1,9 +1,12 @@
 package taskstore
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -12,25 +15,30 @@ import (
 )
 
 type rawBeadsIssue struct {
-	ID              string            `json:"id"`
-	Title           string            `json:"title"`
-	Description     string            `json:"description"`
-	Status          string            `json:"status"`
-	IssueType       string            `json:"issue_type"`
-	Priority        int               `json:"priority"`
-	Assignee        string            `json:"assignee"`
-	Owner           string            `json:"owner"`
-	Labels          []string          `json:"labels"`
-	Metadata        map[string]string `json:"metadata"`
-	Revision        string            `json:"revision"`
-	CloseReason     string            `json:"close_reason"`
-	CreatedAt       string            `json:"created_at"`
-	UpdatedAt       string            `json:"updated_at"`
-	ClosedAt        string            `json:"closed_at"`
-	DeferUntil      string            `json:"defer_until"`
-	BlockedBy       []rawBeadsDep     `json:"blocked_by"`
-	Deps            []rawBeadsDep     `json:"dependencies"`
-	DependencyCount int               `json:"dependency_count"`
+	RecordType         string            `json:"_type"`
+	ID                 string            `json:"id"`
+	Title              string            `json:"title"`
+	Description        string            `json:"description"`
+	Design             string            `json:"design"`
+	Notes              string            `json:"notes"`
+	AcceptanceCriteria string            `json:"acceptance_criteria"`
+	Status             string            `json:"status"`
+	IssueType          string            `json:"issue_type"`
+	Priority           int               `json:"priority"`
+	Assignee           string            `json:"assignee"`
+	Owner              string            `json:"owner"`
+	Labels             []string          `json:"labels"`
+	Metadata           map[string]string `json:"metadata"`
+	Revision           string            `json:"revision"`
+	CloseReason        string            `json:"close_reason"`
+	CreatedAt          string            `json:"created_at"`
+	UpdatedAt          string            `json:"updated_at"`
+	ClosedAt           string            `json:"closed_at"`
+	DeferUntil         string            `json:"defer_until"`
+	BlockedBy          []rawBeadsDep     `json:"blocked_by"`
+	Deps               []rawBeadsDep     `json:"dependencies"`
+	DependencyCount    int               `json:"dependency_count"`
+	Comments           []rawBeadsComment `json:"comments"`
 }
 
 type rawBeadsDep struct {
@@ -118,30 +126,45 @@ func normalizeLabels(labels []string) []string {
 
 func (r rawBeadsIssue) toTask() Task {
 	t := Task{
-		ID:          r.ID,
-		Title:       r.Title,
-		Description: r.Description,
-		Status:      normalizeStatus(r.Status),
-		State:       r.Status,
-		Type:        r.IssueType,
-		Priority:    r.Priority,
-		Assignee:    r.Assignee,
-		Owner:       r.Owner,
-		Labels:      normalizeLabels(r.Labels),
-		Metadata:    r.Metadata,
-		Revision:    r.Revision,
-		CloseReason: r.CloseReason,
-		CreatedAt:   parseFlexibleTime(r.CreatedAt),
-		UpdatedAt:   parseFlexibleTime(r.UpdatedAt),
-		ClosedAt:    parseFlexibleTime(r.ClosedAt),
-		DeferUntil:  parseFlexibleTime(r.DeferUntil),
+		ID:                 r.ID,
+		Title:              r.Title,
+		Description:        r.Description,
+		Design:             r.Design,
+		Notes:              r.Notes,
+		AcceptanceCriteria: r.AcceptanceCriteria,
+		Status:             normalizeStatus(r.Status),
+		State:              r.Status,
+		Type:               r.IssueType,
+		Priority:           r.Priority,
+		Assignee:           r.Assignee,
+		Owner:              r.Owner,
+		Labels:             normalizeLabels(r.Labels),
+		Metadata:           r.Metadata,
+		Revision:           r.Revision,
+		CloseReason:        r.CloseReason,
+		CreatedAt:          parseFlexibleTime(r.CreatedAt),
+		UpdatedAt:          parseFlexibleTime(r.UpdatedAt),
+		ClosedAt:           parseFlexibleTime(r.ClosedAt),
+		DeferUntil:         parseFlexibleTime(r.DeferUntil),
 	}
 	deps := r.BlockedBy
 	if len(deps) == 0 {
 		deps = r.Deps
 	}
 	t.BlockedBy = rawDepsToRefs(deps)
+	t.Comments = rawCommentsToComments(r.Comments, r.ID)
 	return t
+}
+
+func rawCommentsToComments(raws []rawBeadsComment, defaultIssueID string) []Comment {
+	if len(raws) == 0 {
+		return nil
+	}
+	out := make([]Comment, 0, len(raws))
+	for _, c := range raws {
+		out = append(out, c.toComment(defaultIssueID))
+	}
+	return out
 }
 
 func rawDepsToRefs(deps []rawBeadsDep) []DependencyRef {
@@ -229,6 +252,54 @@ func parseSingleOrSliceIssues(data []byte) ([]Task, error) {
 		out = append(out, r.toTask())
 	}
 	return out, nil
+}
+
+// parseJSONLIssues decodes newline-delimited Beads issue records (such as
+// `bd export` output), skipping non-issue records when `_type` is set to
+// another type and filling missing DependencyRef titles from the parsed set.
+func parseJSONLIssues(data []byte) ([]Task, error) {
+	reader := bufio.NewReader(bytes.NewReader(data))
+	var tasks []Task
+	titleByID := make(map[string]string)
+
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var header struct {
+				RecordType string `json:"_type"`
+			}
+			if err := json.Unmarshal(trimmed, &header); err != nil {
+				return nil, err
+			}
+			if header.RecordType == "" || header.RecordType == "issue" {
+				var raw rawBeadsIssue
+				if err := json.Unmarshal(trimmed, &raw); err != nil {
+					return nil, err
+				}
+				if raw.ID != "" {
+					t := raw.toTask()
+					titleByID[t.ID] = t.Title
+					tasks = append(tasks, t)
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, readErr
+		}
+	}
+
+	for i := range tasks {
+		for j := range tasks[i].BlockedBy {
+			if tasks[i].BlockedBy[j].Title == "" {
+				tasks[i].BlockedBy[j].Title = titleByID[tasks[i].BlockedBy[j].ID]
+			}
+		}
+	}
+	return tasks, nil
 }
 
 func filterTasks(tasks []Task, q ListQuery) []Task {

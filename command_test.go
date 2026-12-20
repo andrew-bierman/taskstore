@@ -194,6 +194,7 @@ func runCommandHelper(args []string) int {
 			"mutable_labels":   true,
 			"dependencies":     true,
 			"list_comments":    true,
+			"bulk_comments":    true,
 		})
 	case "caps-legacy-v1":
 		return writeHelperResult(map[string]bool{

@@ -51,33 +51,42 @@ Two core invariants keep adapters predictable:
    `BoardBackend`. Each backend retains full control over write locks, schema
    migrations, and crash recovery.
 2. **Runtime capability discovery.** Trackers differ in what they support
-   (atomic claims, cross-host coordination, metadata, mutable labels, cheap
-   store-level change detection via `Revisioner`, etc.). Call `Capabilities(ctx)`
-   to inspect feature flags (`RenameTask`, `MoveTask`, `DeleteTask`,
-   `AtomicClaim`, `CrossHostClaim`, `Metadata`, `MutableLabels`,
-   `Dependencies`, `ListComments`, `Revision`) and handle `ErrUnsupported` when
+   (atomic claims, cross-host coordination, metadata, mutable labels, bulk
+   comment hydration via `ListQuery.IncludeComments`, cheap store-level change
+   detection via `Revisioner`, etc.). Call `Capabilities(ctx)` to inspect
+   feature flags (`RenameTask`, `MoveTask`, `DeleteTask`, `AtomicClaim`,
+   `CrossHostClaim`, `Metadata`, `MutableLabels`, `Dependencies`,
+   `ListComments`, `BulkComments`, `Revision`) and handle `ErrUnsupported` when
    an optional operation is unavailable.
 
 ## Adapter Matrix
 
-| Adapter | Backend | Transport | `AtomicClaim` | `CrossHostClaim` | `RenameTask` | `Metadata` | `MutableLabels` | `Dependencies` | `ListComments` | `Revision` |
-| --- | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `br-sqlite` *(default)* | `beads_rust` (`br`), SQLite | `br ... --json` | Yes | No | Yes | No | Yes | Yes | Yes | Local DB\* |
-| `bd-dolt` | classic Beads (`bd`), Dolt | `bd ... --json` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Local Dolt\* |
-| `tk` | `wedow/ticket` (`tk`), Markdown+YAML | `tk ...` | No | No | No | No | No | Yes | Yes | Yes |
-| `board` | `@vercel/board` (`0.87.1`): Vercel Board, Boardwalk (`boardwalk-cf`), `board-beads`, `local()` | HTTP (`net/http`) or direct `BoardBackend` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No |
-| `command` | Any executable (protocol v1) | JSON over stdin/stdout | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Read-only\* | No\* | Dynamic\* |
+| Adapter | Backend | Transport | `AtomicClaim` | `CrossHostClaim` | `RenameTask` | `Metadata` | `MutableLabels` | `Dependencies` | `ListComments` | `BulkComments` | `Revision` |
+| --- | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `br-sqlite` *(default)* | `beads_rust` (`br`), SQLite | `br ... --json` | Yes | No | Yes | No | Yes | Yes | Yes | Yes\* | Local DB\* |
+| `bd-dolt` | classic Beads (`bd`), Dolt | `bd ... --json` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes\* | Local Dolt\* |
+| `tk` | `wedow/ticket` (`tk`), Markdown+YAML | `tk ...` | No | No | No | No | No | Yes | Yes | Yes\* | Yes |
+| `board` | `@vercel/board` (`0.87.1`): Vercel Board, Boardwalk (`boardwalk-cf`), `board-beads`, `local()` | HTTP (`net/http`) or direct `BoardBackend` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No\* | No |
+| `command` | Any executable (protocol v1) | JSON over stdin/stdout | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Read-only\* | No\* | No\* | Dynamic\* |
 
-\* `br-sqlite`, `bd-dolt`, and `tk` implement the optional `Revisioner` interface
-by fingerprinting local backend metadata directly (SQLite header/WAL sidecars,
-Dolt `noms/manifest` + chunk-journal sizes, or `.tickets/*.md` stats) with zero
-subprocesses; `bd-dolt` reports `Revision: false` (and returns `ErrUnsupported`)
-when configured against a remote Dolt server. The `command` adapter reports
-`AtomicClaim`, `CrossHostClaim`, `RenameTask`, `Metadata`, `MutableLabels`, and
-`Revision` (plus `MoveTask` and `DeleteTask`) dynamically at runtime via the
-`capabilities` RPC method. Protocol v1 exposes `Dependencies` read-only via
-`BlockedBy` (`AddDependency`/`RemoveDependency` return `ErrUnsupported`) and
-does not define comment listing (`Comments` returns `ErrUnsupported`).
+\* `BulkComments` indicates whether `List(ctx, ListQuery{IncludeComments: true})`
+hydrates `Task.Comments` without issuing one call per task: `br-sqlite` reads
+verified-fresh `.beads/issues.jsonl` (falling back to batched `br show`),
+`bd-dolt` runs a single read-only `bd --readonly export`, and `tk` reuses the
+notes already parsed during `List`; `board` still honors `IncludeComments: true`
+by fetching replies per task with `Replies > 0`, while `command` returns
+`ErrUnsupported`. `br-sqlite`, `bd-dolt`, and `tk` also implement the optional
+`Revisioner` interface by fingerprinting local backend metadata directly
+(SQLite header/WAL/SHM sidecars, Dolt `noms/manifest` + chunk-journal sizes, or
+`.tickets/*.md` stats) with zero subprocesses; `bd-dolt` reports
+`Revision: false` (and returns `ErrUnsupported`) when configured against a
+remote or shared Dolt server. The `command` adapter reports `AtomicClaim`,
+`CrossHostClaim`, `RenameTask`, `Metadata`, `MutableLabels`, and `Revision`
+(plus `MoveTask` and `DeleteTask`) dynamically at runtime via the `capabilities`
+RPC method. Protocol v1 exposes `Dependencies` read-only via `BlockedBy`
+(`AddDependency`/`RemoveDependency` return `ErrUnsupported`) and does not define
+comment listing (`Comments` and `ListQuery.IncludeComments` return
+`ErrUnsupported`).
 
 ## Quickstart
 

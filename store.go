@@ -46,6 +46,9 @@ type Capabilities struct {
 	Dependencies bool `json:"dependencies"`
 	// ListComments reports whether Comments returns existing comments.
 	ListComments bool `json:"list_comments"`
+	// BulkComments reports whether List with ListQuery.IncludeComments can
+	// hydrate Task.Comments in bulk without issuing additional per-task comment calls.
+	BulkComments bool `json:"bulk_comments"`
 	// Revision reports whether the adapter implements [Revisioner] and can
 	// compute a cheap store-level revision token without a full List.
 	Revision bool `json:"revision"`
@@ -69,6 +72,12 @@ type Task struct {
 	Title string `json:"title"`
 	// Description is the optional longer body or specification of the task.
 	Description string `json:"description,omitempty"`
+	// Design is the optional design notes or architectural plan for the task.
+	Design string `json:"design,omitempty"`
+	// Notes is the optional supplemental working notes for the task.
+	Notes string `json:"notes,omitempty"`
+	// AcceptanceCriteria is the optional acceptance criteria or checklist for the task.
+	AcceptanceCriteria string `json:"acceptance_criteria,omitempty"`
 	// Status is the normalized lifecycle state of the task.
 	Status Status `json:"status"`
 	// State is the raw backend-specific status string prior to normalization.
@@ -85,6 +94,9 @@ type Task struct {
 	Labels []string `json:"labels,omitempty"`
 	// BlockedBy lists tasks that must complete before this task is unblocked.
 	BlockedBy []DependencyRef `json:"blocked_by,omitempty"`
+	// Comments holds the task's comments when populated (for example, via List
+	// with ListQuery.IncludeComments set, or Get when returned by the backend).
+	Comments []Comment `json:"comments,omitempty"`
 	// Metadata holds arbitrary key-value attributes stored on the task.
 	Metadata map[string]string `json:"metadata,omitempty"`
 	// Revision is an optional backend-supplied version or concurrency token.
@@ -128,6 +140,9 @@ type ListQuery struct {
 	Metadata map[string]string `json:"metadata,omitempty"`
 	// IncludeClosed includes closed tasks when true; otherwise closed tasks are excluded unless StatusClosed is in Statuses.
 	IncludeClosed bool `json:"include_closed,omitempty"`
+	// IncludeComments populates Task.Comments on tasks returned by List or Ready when true.
+	// Adapters without comment listing return ErrUnsupported.
+	IncludeComments bool `json:"include_comments,omitempty"`
 	// Limit caps the maximum number of returned tasks when greater than zero.
 	Limit int `json:"limit,omitempty"`
 }
