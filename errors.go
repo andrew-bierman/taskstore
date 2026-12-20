@@ -17,18 +17,21 @@ var (
 	ErrFrozen = errors.New("store frozen")
 	// ErrUnsupported indicates the configured adapter does not support this operation.
 	ErrUnsupported = errors.New("unsupported operation")
-	// ErrInvalidConfig indicates invalid or incomplete TaskStore configuration.
+	// ErrInvalidConfig indicates invalid or incomplete TaskStore configuration or input.
 	ErrInvalidConfig = errors.New("invalid taskstore config")
 )
 
-// LostRaceError reports a claim lost to another owner. It matches
-// ErrLostRace with errors.Is.
+// LostRaceError reports a claim that failed because the task is no longer
+// claimable or is already held by another owner. It matches [ErrLostRace] with
+// [errors.Is].
 type LostRaceError struct {
-	ID    string
+	// ID is the identifier of the task that could not be claimed.
+	ID string
+	// Owner is the current holder of the task, or empty if the task is unclaimable (for example, closed).
 	Owner string
 }
 
-// Error implements error.
+// Error implements the error interface.
 func (e *LostRaceError) Error() string {
 	if e.Owner == "" {
 		return fmt.Sprintf("lost race: task %s is not claimable", e.ID)
@@ -36,21 +39,23 @@ func (e *LostRaceError) Error() string {
 	return fmt.Sprintf("lost race: task %s held by %q", e.ID, e.Owner)
 }
 
-// Is reports whether target is ErrLostRace.
+// Is reports whether target is [ErrLostRace].
 func (e *LostRaceError) Is(target error) bool { return target == ErrLostRace }
 
 // AdapterError wraps an adapter-reported or transport failure with a category code.
 type AdapterError struct {
+	// Category identifies the failure domain (for example, "br_cli", "bd_cli", "tk_cli", "tracker_request", or "tracker_response").
 	Category string
-	Cause    error
+	// Cause is the underlying error reported by the subprocess, decoder, or protocol.
+	Cause error
 }
 
-// Error implements error.
+// Error implements the error interface.
 func (e *AdapterError) Error() string {
 	return fmt.Sprintf("%s: %v", e.Category, e.Cause)
 }
 
-// Unwrap returns the underlying cause.
+// Unwrap returns the underlying cause for use with [errors.Is] and [errors.As].
 func (e *AdapterError) Unwrap() error {
 	return e.Cause
 }

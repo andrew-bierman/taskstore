@@ -241,7 +241,9 @@ func (c *Command) Create(ctx context.Context, input CreateInput) (Task, error) {
 	return task, nil
 }
 
-// Update applies supported protocol v1 mutations (title via rename_task, defer via defer).
+// Update applies supported protocol v1 mutations (title via rename_task and
+// defer via defer). Setting unsupported fields (including ClearDefer) returns
+// ErrUnsupported, and a no-op Update returns the current task via Get.
 func (c *Command) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
 	if input.Description != nil || input.Status != nil || input.Priority != nil || input.Assignee != nil || input.ClearDefer {
 		return Task{}, fmt.Errorf("%w: command protocol v1 only supports title and defer updates", ErrUnsupported)

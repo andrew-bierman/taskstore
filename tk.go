@@ -158,7 +158,8 @@ func (t *TK) Capabilities(ctx context.Context) (Capabilities, error) {
 	}, nil
 }
 
-// List returns tasks across ready, blocked, and (when IncludeClosed is true) closed tickets.
+// List returns tasks across ready, blocked, and (when query.IncludeClosed is
+// true or query.Statuses contains StatusClosed) closed tickets.
 func (t *TK) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	cmds := [][]string{{"ready"}, {"blocked"}}
 	if query.IncludeClosed || slices.Contains(query.Statuses, StatusClosed) {
@@ -218,7 +219,8 @@ func (t *TK) Get(ctx context.Context, id string) (Task, error) {
 	return task, nil
 }
 
-// Create creates a ticket via tk create.
+// Create creates a ticket via tk create. It returns ErrUnsupported if
+// input.Metadata is non-empty because tk does not support key-value metadata.
 func (t *TK) Create(ctx context.Context, input CreateInput) (Task, error) {
 	if strings.TrimSpace(input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)

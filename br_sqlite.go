@@ -99,7 +99,8 @@ func (b *BRSQLite) Capabilities(ctx context.Context) (Capabilities, error) {
 	}, nil
 }
 
-// List returns tasks matching query from br list --json.
+// List returns tasks matching query from br list --json. Closed tasks are
+// fetched when query.IncludeClosed is true or query.Statuses contains StatusClosed.
 func (b *BRSQLite) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	args := []string{"list", "--limit", "0"}
 	if query.IncludeClosed || slices.Contains(query.Statuses, StatusClosed) {
@@ -145,7 +146,8 @@ func (b *BRSQLite) Get(ctx context.Context, id string) (Task, error) {
 	return tasks[0], nil
 }
 
-// Create creates a new task via br create --json.
+// Create creates a new task via br create --json. It returns ErrUnsupported if
+// input.Metadata is non-empty because br does not expose task metadata via CLI.
 func (b *BRSQLite) Create(ctx context.Context, input CreateInput) (Task, error) {
 	if strings.TrimSpace(input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
@@ -183,7 +185,8 @@ func (b *BRSQLite) Create(ctx context.Context, input CreateInput) (Task, error) 
 	return tasks[0], nil
 }
 
-// Update modifies mutable task fields via br update --json.
+// Update modifies mutable task fields via br update --json. If no mutable field
+// is set in input, it returns the current task via Get without invoking br update.
 func (b *BRSQLite) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
 	if input.Title == nil && input.Description == nil && input.Status == nil &&
 		input.Priority == nil && input.Assignee == nil && input.DeferUntil == nil && !input.ClearDefer {

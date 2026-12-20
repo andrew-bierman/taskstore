@@ -75,7 +75,8 @@ func (b *BDDolt) Capabilities(ctx context.Context) (Capabilities, error) {
 	}, nil
 }
 
-// List returns tasks matching query from bd list --json.
+// List returns tasks matching query from bd list --json. Closed tasks are
+// fetched when query.IncludeClosed is true or query.Statuses contains StatusClosed.
 func (b *BDDolt) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	args := []string{"list", "--limit", "0"}
 	if query.IncludeClosed || slices.Contains(query.Statuses, StatusClosed) {
@@ -163,7 +164,8 @@ func (b *BDDolt) Create(ctx context.Context, input CreateInput) (Task, error) {
 	return tasks[0], nil
 }
 
-// Update modifies mutable task fields via bd update --json.
+// Update modifies mutable task fields via bd update --json. If no mutable field
+// is set in input, it returns the current task via Get without invoking bd update.
 func (b *BDDolt) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
 	if input.Title == nil && input.Description == nil && input.Status == nil &&
 		input.Priority == nil && input.Assignee == nil && input.DeferUntil == nil && !input.ClearDefer {
@@ -364,7 +366,8 @@ func (b *BDDolt) GetMetadata(ctx context.Context, id, key string) (string, error
 	return t.Metadata[key], nil
 }
 
-// SetMetadata sets a metadata key=value via bd update --set-metadata.
+// SetMetadata sets a metadata key=value via bd update --set-metadata. Keys that
+// are blank or contain '=' fail with ErrInvalidConfig.
 func (b *BDDolt) SetMetadata(ctx context.Context, id, key, value string) error {
 	if strings.TrimSpace(key) == "" || strings.Contains(key, "=") {
 		return fmt.Errorf("%w: metadata key must be non-empty and must not contain '='", ErrInvalidConfig)
