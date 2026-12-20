@@ -45,10 +45,21 @@ safely:
   CLI adapters, or use the `command` adapter (which transports all task fields
   as JSON over `stdin`).
 
-### Subprocess Resource Bounds and Cleanup
+### Subprocess Resource Bounds, Isolation, and Cleanup
 
-- **Output caps:** Subprocess `stdout` is bounded to **16 MiB** and `stderr` to
-  **1 MiB** in memory; exceeding either limit aborts the call.
+- **Read-only mode (`Config.ReadOnly`):** Blocks all mutating `TaskStore`
+  methods fail-closed with `ErrReadOnly` before spawning subprocesses or
+  issuing HTTP writes, enforces internal read-only subcommand/RPC allow-lists,
+  and passes read-only CLI flags where supported (`--readonly` for `bd-dolt`,
+  `--no-auto-import` for `br-sqlite`).
+- **Environment isolation (`Config.Env`, `Config.EnvAllow`, `Config.EnvScrub`):**
+  Callers embedding `taskstore` can replace, allow-list, or scrub ambient
+  environment variables (exact names or trailing `*` prefixes). The resolved
+  policy applies consistently to subprocess execution, bare-binary `PATH`
+  lookup, zero-subprocess `Revision()` discovery, and `Board` env fallbacks.
+- **Output caps:** Subprocess `stdout` is bounded to `Config.MaxOutputBytes`
+  (defaults to **16 MiB**) and `stderr` to **1 MiB** in memory; exceeding
+  either limit aborts the call with an error matching `ErrOutputLimit`.
 - **Per-call timeouts:** Every subprocess runs under a `context.WithTimeout`
   deadline (`Config.Timeout`, defaulting to `30s`) in addition to the caller's
   context.
