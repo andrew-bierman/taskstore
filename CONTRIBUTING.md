@@ -7,10 +7,11 @@ change.
 ## Prerequisites
 
 - Go 1.23+
-- Optional tracker CLIs for end-to-end tests:
+- Optional tracker CLIs and runtimes for end-to-end tests:
   - [`br`](https://github.com/Dicklesworthstone/beads_rust) (`br-sqlite`)
   - [`bd`](https://github.com/steveyegge/beads) (`bd-dolt`)
   - [`tk`](https://github.com/wedow/ticket) (`tk`)
+  - Node.js 22.18+ with `npm ci` inside `testdata/board-local-server` (`board` local backend E2E)
 
 ## Running Tests
 
@@ -21,12 +22,13 @@ detector enabled:
 go test -race ./...
 ```
 
-End-to-end tests invoke real tracker binaries on `PATH`:
+End-to-end tests invoke real tracker binaries (`br`, `bd`, `tk`) or a local
+`@vercel/board` Node server:
 
-- **Locally:** if a tracker binary (`br`, `bd`, or `tk`) is missing from `PATH`,
-  its E2E test skips automatically.
-- **In CI (`CI` env var set):** missing required binaries fail the test run
-  instead of skipping.
+- **Locally:** if a tracker binary (`br`, `bd`, or `tk`) or the local
+  `@vercel/board` dependency is missing, its E2E test skips automatically.
+- **In CI (`CI` env var set):** missing required binaries or packages fail the
+  test run instead of skipping.
 
 To run all unit and contract tests without tracker binaries installed:
 
@@ -45,8 +47,9 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./... ./examples/...
 go vet ./... ./examples/...
 ```
 
-Built-in adapters should always shell out to the tracker CLI rather than
-opening a tracker's database directly, so each tracker retains ownership of its
+Built-in CLI adapters should always shell out to the tracker CLI rather than
+opening a tracker's database directly, and HTTP/backend adapters should go
+through the backend's protocol API, so each backend retains ownership of its
 locks and storage format.
 
 ## Commits and Pull Requests

@@ -60,6 +60,25 @@ safely:
 
 ### Storage Isolation
 
-- Built-in adapters never open tracker SQLite or Dolt databases directly; they
-  always go through the tracker's own CLI so lock files, schema migrations, and
-  write serialization remain owned by the tracker.
+- Built-in CLI adapters never open tracker SQLite or Dolt databases directly;
+  they always go through the tracker's own CLI so lock files, schema migrations,
+  and write serialization remain owned by the tracker.
+
+### HTTP Adapter (`board`) Boundaries
+
+- **`BoardConfig.URL`, `Token`, `CFAccessClientID`, `CFAccessClientSecret`, and `Headers`**
+  are trusted operator configuration. Keep credentials in environment variables
+  (`BOARD_TOKEN`, `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET`) rather than
+  committed config files.
+- **No CLI argument surface:** `AdapterBoard` communicates over JSON HTTP APIs
+  with `url.PathEscape` applied to task IDs, avoiding CLI argument injection.
+- **Bounded responses & timeouts:** HTTP responses are capped at **16 MiB** and
+  every request honors `Config.Timeout` (default `30s`) and the caller's
+  `context.Context`.
+- **Auth header scoping & redirect blocking:** `Authorization: Bearer` and
+  `x-board-profile` are omitted on unauthenticated `GET /` discovery calls (and
+  rejected in `BoardConfig.Headers`), while Cloudflare Access and static proxy
+  headers are sent on all requests so edge access gates pass. HTTP redirects
+  are disabled by default (`http.ErrUseLastResponse`) so credentials and proxy
+  headers cannot leak across redirect hops and redirected mutations cannot
+  succeed silently.

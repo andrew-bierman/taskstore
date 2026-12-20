@@ -4,7 +4,7 @@
 // # Interface and Built-in Adapters
 //
 // Callers interact with tasks through the [TaskStore] interface, opened from a
-// [Config] via [Open] (or loaded from YAML/JSON via [LoadConfig]). Four
+// [Config] via [Open] (or loaded from YAML/JSON via [LoadConfig]). Five
 // adapters are built in:
 //
 //   - [AdapterBRSQLite] ([BRSQLite], default): shells out to the beads_rust (br) CLI.
@@ -12,14 +12,18 @@
 //   - [AdapterTK] ([TK]): shells out to the wedow/ticket (tk) CLI.
 //   - [AdapterCommand] ([Command]): speaks taskstore command protocol v1 (JSON
 //     over stdio) with any external adapter executable.
+//   - [AdapterBoard] ([Board]): talks to any @vercel/board (0.87.1) backend
+//     (Vercel Board, Boardwalk / boardwalk-cf, board-beads, or local servers)
+//     over HTTP or via direct [BoardBackend] injection.
 //
-// # Pure-Go CLI and Stdio Model
+// # Pure-Go CLI, Stdio, and HTTP Model
 //
 // This package is pure Go with no CGo dependencies. Rather than opening
-// backend databases or ticket files directly, every adapter delegates reads
-// and mutations to the backend CLI or command subprocess with bounded timeouts
-// and process-group cleanup. Backends remain the sole owners of their storage
-// formats, write locks, and concurrency invariants.
+// backend databases or ticket files directly, CLI and command adapters delegate
+// reads and mutations to subprocesses with bounded timeouts and process-group
+// cleanup, while [Board] communicates over HTTP or an injected [BoardBackend].
+// Backends remain the sole owners of their storage formats, write locks, and
+// concurrency invariants.
 //
 // # Capability Discovery
 //

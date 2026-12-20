@@ -36,6 +36,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "^22.18.0"
       - name: Install br and tk for E2E
         run: |
           mkdir -p "$HOME/.local/bin"
@@ -44,9 +47,12 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/wedow/ticket/master/ticket -o "$HOME/.local/bin/tk"
           chmod +x "$HOME/.local/bin/br" "$HOME/.local/bin/tk"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install @vercel/board for E2E
+        working-directory: testdata/board-local-server
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Vet
         run: go vet ./...
       - name: Run unit and contract tests
         run: go test -race -v -skip '^TestE2E' ./...
-      - name: Run E2E tests (br-sqlite and tk)
-        run: go test -race -v -run 'TestE2E(BRSQLite|TK)' ./...
+      - name: Run E2E tests (br-sqlite, tk, and board)
+        run: go test -race -v -run 'TestE2E(BRSQLite|TK|BoardLocalBackend)' ./...
