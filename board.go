@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -296,21 +297,39 @@ func (b *Board) Capabilities(ctx context.Context) (Capabilities, error) {
 }
 
 // List returns tasks matching query from the configured board channel.
+// When query.IncludeComments is true, tasks with non-zero thread replies are
+// hydrated via Comments(id) (Capabilities.BulkComments is false).
 func (b *Board) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	state := "open"
 	if query.includesClosed() {
 		state = "all"
 	}
-	tasks, err := b.listByState(ctx, state)
+	tasks, repliesByID, err := b.listByState(ctx, state)
 	if err != nil {
 		return nil, err
 	}
-	return filterTasks(tasks, query), nil
+	filtered := filterTasks(tasks, query)
+	if query.IncludeComments {
+		for i := range filtered {
+			if repliesByID[filtered[i].ID] == 0 {
+				continue
+			}
+			comments, err := b.Comments(ctx, filtered[i].ID)
+			if err != nil {
+				if errors.Is(err, ErrNotFound) {
+					continue
+				}
+				return nil, err
+			}
+			filtered[i].Comments = comments
+		}
+	}
+	return filtered, nil
 }
 
 // Ready returns unblocked, unclaimed, non-deferred open tasks (board state "ready") matching query.
 func (b *Board) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
-	tasks, err := b.listByState(ctx, "ready")
+	tasks, _, err := b.listByState(ctx, "ready")
 	if err != nil {
 		return nil, err
 	}
@@ -324,12 +343,13 @@ func (b *Board) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 	return filterTasks(ready, query), nil
 }
 
-func (b *Board) listByState(ctx context.Context, state string) ([]Task, error) {
+func (b *Board) listByState(ctx context.Context, state string) ([]Task, map[string]int, error) {
 	var (
-		out   []Task
-		seen  = make(map[string]struct{})
-		after string
-		now   = time.Now().UTC()
+		out         []Task
+		seen        = make(map[string]struct{})
+		repliesByID = make(map[string]int)
+		after       string
+		now         = time.Now().UTC()
 	)
 	for pageNum := 0; pageNum < maxBoardPages; pageNum++ {
 		page, err := b.backend.ListTasks(ctx, BoardTasksQuery{
@@ -339,10 +359,10 @@ func (b *Board) listByState(ctx context.Context, state string) ([]Task, error) {
 			Limit:   boardPageLimit,
 		})
 		if err != nil {
-			return nil, mapBoardError("", err)
+			return nil, nil, mapBoardError("", err)
 		}
 		if len(page.Tasks) == 0 {
-			return out, nil
+			return out, repliesByID, nil
 		}
 		lastID := ""
 		for _, summary := range page.Tasks {
@@ -357,14 +377,15 @@ func (b *Board) listByState(ctx context.Context, state string) ([]Task, error) {
 				continue
 			}
 			seen[msg.ID] = struct{}{}
+			repliesByID[msg.ID] = summary.Replies
 			out = append(out, boardMessageToTaskAt(msg, now))
 		}
 		if lastID == "" || lastID == after {
-			return out, nil
+			return out, repliesByID, nil
 		}
 		after = lastID
 	}
-	return nil, &AdapterError{
+	return nil, nil, &AdapterError{
 		Category: "board_api",
 		Cause:    fmt.Errorf("board list exceeded maximum page count (%d)", maxBoardPages),
 	}

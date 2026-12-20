@@ -160,6 +160,7 @@ func (t *TK) Capabilities(ctx context.Context) (Capabilities, error) {
 	return Capabilities{
 		Dependencies: true,
 		ListComments: true,
+		BulkComments: true,
 		Revision:     true,
 	}, nil
 }
@@ -199,9 +200,12 @@ func (t *TK) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	}
 	tasks := make([]Task, 0, len(ids))
 	for _, id := range ids {
-		task, err := t.Get(ctx, id)
+		task, comments, err := t.getWithComments(ctx, id)
 		if err != nil {
 			return nil, err
+		}
+		if query.IncludeComments {
+			task.Comments = comments
 		}
 		tasks = append(tasks, task)
 	}
@@ -217,7 +221,7 @@ func (t *TK) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 	ids := parseTKListingIDs(out)
 	tasks := make([]Task, 0, len(ids))
 	for _, id := range ids {
-		task, err := t.Get(ctx, id)
+		task, _, err := t.getWithComments(ctx, id)
 		if err != nil {
 			return nil, err
 		}
@@ -226,16 +230,21 @@ func (t *TK) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 	return filterTasks(tasks, query), nil
 }
 
-// Get retrieves a ticket via tk show.
-func (t *TK) Get(ctx context.Context, id string) (Task, error) {
+func (t *TK) getWithComments(ctx context.Context, id string) (Task, []Comment, error) {
 	out, err := t.run(ctx, "show", id)
 	if err != nil {
-		return Task{}, err
+		return Task{}, nil, err
 	}
-	task, _, err := parseTKShow(out)
+	return parseTKShow(out)
+}
+
+// Get retrieves a ticket via tk show.
+func (t *TK) Get(ctx context.Context, id string) (Task, error) {
+	task, comments, err := t.getWithComments(ctx, id)
 	if err != nil {
 		return Task{}, err
 	}
+	task.Comments = comments
 	return task, nil
 }
 

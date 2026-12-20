@@ -78,19 +78,22 @@ type rpcResponse struct {
 }
 
 type rpcIssue struct {
-	ID          string            `json:"ID"`
-	Title       string            `json:"Title"`
-	Description string            `json:"Description"`
-	Status      string            `json:"Status"`
-	State       string            `json:"State"`
-	Priority    int               `json:"Priority"`
-	Assignee    string            `json:"Assignee"`
-	Labels      []string          `json:"Labels"`
-	Metadata    map[string]string `json:"Metadata"`
-	Revision    string            `json:"Revision"`
-	CreatedAt   string            `json:"CreatedAt"`
-	UpdatedAt   string            `json:"UpdatedAt"`
-	BlockedBy   []struct {
+	ID                 string            `json:"ID"`
+	Title              string            `json:"Title"`
+	Description        string            `json:"Description"`
+	Design             string            `json:"Design"`
+	Notes              string            `json:"Notes"`
+	AcceptanceCriteria string            `json:"AcceptanceCriteria"`
+	Status             string            `json:"Status"`
+	State              string            `json:"State"`
+	Priority           int               `json:"Priority"`
+	Assignee           string            `json:"Assignee"`
+	Labels             []string          `json:"Labels"`
+	Metadata           map[string]string `json:"Metadata"`
+	Revision           string            `json:"Revision"`
+	CreatedAt          string            `json:"CreatedAt"`
+	UpdatedAt          string            `json:"UpdatedAt"`
+	BlockedBy          []struct {
 		ID    string `json:"ID"`
 		Title string `json:"Title"`
 	} `json:"BlockedBy"`
@@ -98,18 +101,21 @@ type rpcIssue struct {
 
 func (r rpcIssue) toTask() Task {
 	t := Task{
-		ID:          r.ID,
-		Title:       r.Title,
-		Description: r.Description,
-		Status:      normalizeStatus(r.Status),
-		State:       r.State,
-		Priority:    r.Priority,
-		Assignee:    r.Assignee,
-		Labels:      normalizeLabels(r.Labels),
-		Metadata:    r.Metadata,
-		Revision:    r.Revision,
-		CreatedAt:   parseFlexibleTime(r.CreatedAt),
-		UpdatedAt:   parseFlexibleTime(r.UpdatedAt),
+		ID:                 r.ID,
+		Title:              r.Title,
+		Description:        r.Description,
+		Design:             r.Design,
+		Notes:              r.Notes,
+		AcceptanceCriteria: r.AcceptanceCriteria,
+		Status:             normalizeStatus(r.Status),
+		State:              r.State,
+		Priority:           r.Priority,
+		Assignee:           r.Assignee,
+		Labels:             normalizeLabels(r.Labels),
+		Metadata:           r.Metadata,
+		Revision:           r.Revision,
+		CreatedAt:          parseFlexibleTime(r.CreatedAt),
+		UpdatedAt:          parseFlexibleTime(r.UpdatedAt),
 	}
 	for _, b := range r.BlockedBy {
 		if b.ID != "" {
@@ -267,8 +273,12 @@ func (c *Command) Revision(ctx context.Context) (string, error) {
 	return token, nil
 }
 
-// List queries tasks via dispatchable.
+// List queries tasks via dispatchable. It returns ErrUnsupported when
+// query.IncludeComments is true because protocol v1 does not support listing comments.
 func (c *Command) List(ctx context.Context, query ListQuery) ([]Task, error) {
+	if query.IncludeComments {
+		return nil, fmt.Errorf("%w: command protocol v1 does not support listing comments", ErrUnsupported)
+	}
 	raws, err := rpcCall[[]rpcIssue](ctx, c, "dispatchable", map[string]any{"query": toRPCQuery(query)})
 	if err != nil {
 		return nil, err

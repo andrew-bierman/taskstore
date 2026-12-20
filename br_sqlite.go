@@ -56,9 +56,15 @@ type brSyncStatusResponse struct {
 }
 
 type brJSONLIssue struct {
-	ID    string        `json:"id"`
-	Title string        `json:"title"`
-	Deps  []rawBeadsDep `json:"dependencies"`
+	ID       string            `json:"id"`
+	Title    string            `json:"title"`
+	Deps     []rawBeadsDep     `json:"dependencies"`
+	Comments []rawBeadsComment `json:"comments"`
+}
+
+type brHydratedFields struct {
+	BlockedBy []DependencyRef
+	Comments  []Comment
 }
 
 // NewBRSQLite constructs a BRSQLite adapter after locating the br executable.
@@ -140,6 +146,7 @@ func (b *BRSQLite) Capabilities(ctx context.Context) (Capabilities, error) {
 		MutableLabels: true,
 		Dependencies:  true,
 		ListComments:  true,
+		BulkComments:  true,
 		Revision:      hasRevision,
 	}, nil
 }
@@ -163,8 +170,10 @@ func (b *BRSQLite) Revision(ctx context.Context) (string, error) {
 }
 
 // List returns tasks matching query from br list --json, hydrating BlockedBy
-// dependencies so returned tasks match Dependencies(id). Closed tasks are
-// fetched when query.IncludeClosed is true or query.Statuses contains StatusClosed.
+// dependencies so returned tasks match Dependencies(id) and (when
+// query.IncludeComments is true) hydrating Task.Comments in bulk without
+// issuing one subprocess per task. Closed tasks are fetched when
+// query.IncludeClosed is true or query.Statuses contains StatusClosed.
 func (b *BRSQLite) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	args := []string{"list", "--limit", "0"}
 	if query.includesClosed() {
@@ -188,21 +197,21 @@ func (b *BRSQLite) List(ctx context.Context, query ListQuery) ([]Task, error) {
 		tasks = append(tasks, t)
 	}
 	filtered := filterTasks(tasks, query)
-	if len(depCounts) == 0 || len(filtered) == 0 {
+	if len(filtered) == 0 || (len(depCounts) == 0 && !query.IncludeComments) {
 		return filtered, nil
 	}
-	if err := b.hydrateListDependencies(ctx, filtered, depCounts); err != nil {
+	if err := b.hydrateListFields(ctx, filtered, depCounts, query.IncludeComments); err != nil {
 		return nil, err
 	}
 	return filtered, nil
 }
 
-func (b *BRSQLite) hydrateListDependencies(ctx context.Context, tasks []Task, depCounts map[string]int) error {
+func (b *BRSQLite) hydrateListFields(ctx context.Context, tasks []Task, depCounts map[string]int, includeComments bool) error {
 	needIdx := make(map[string][]int)
 	needIDs := make([]string, 0, len(tasks))
 	for i := range tasks {
 		id := tasks[i].ID
-		if depCounts[id] <= 0 {
+		if !includeComments && depCounts[id] <= 0 {
 			continue
 		}
 		if _, seen := needIdx[id]; !seen {
@@ -216,12 +225,17 @@ func (b *BRSQLite) hydrateListDependencies(ctx context.Context, tasks []Task, de
 
 	remaining := needIDs
 	if len(needIDs) > brShowDirectThreshold {
-		if depsByID, ok := b.tryLoadFreshJSONLDeps(ctx, needIDs, depCounts); ok {
+		if hydrated, ok := b.tryLoadFreshJSONLFields(ctx, needIDs, depCounts, includeComments); ok {
 			var unresolved []string
 			for _, id := range needIDs {
-				if refs, found := depsByID[id]; found {
+				if fields, found := hydrated[id]; found {
 					for _, idx := range needIdx[id] {
-						tasks[idx].BlockedBy = slices.Clone(refs)
+						if depCounts[id] > 0 {
+							tasks[idx].BlockedBy = slices.Clone(fields.BlockedBy)
+						}
+						if includeComments {
+							tasks[idx].Comments = slices.Clone(fields.Comments)
+						}
 					}
 				} else {
 					unresolved = append(unresolved, id)
@@ -237,21 +251,26 @@ func (b *BRSQLite) hydrateListDependencies(ctx context.Context, tasks []Task, de
 	if ctx.Err() != nil {
 		return &AdapterError{Category: "br_cli", Cause: ctx.Err()}
 	}
-	depsByID, err := b.loadDepsViaShow(ctx, remaining)
+	hydrated, err := b.loadFieldsViaShow(ctx, remaining, depCounts, includeComments)
 	if err != nil {
 		return err
 	}
 	for _, id := range remaining {
-		if refs, found := depsByID[id]; found {
+		if fields, found := hydrated[id]; found {
 			for _, idx := range needIdx[id] {
-				tasks[idx].BlockedBy = slices.Clone(refs)
+				if depCounts[id] > 0 {
+					tasks[idx].BlockedBy = slices.Clone(fields.BlockedBy)
+				}
+				if includeComments {
+					tasks[idx].Comments = slices.Clone(fields.Comments)
+				}
 			}
 		}
 	}
 	return nil
 }
 
-func (b *BRSQLite) tryLoadFreshJSONLDeps(ctx context.Context, needIDs []string, depCounts map[string]int) (map[string][]DependencyRef, bool) {
+func (b *BRSQLite) tryLoadFreshJSONLFields(ctx context.Context, needIDs []string, depCounts map[string]int, includeComments bool) (map[string]brHydratedFields, bool) {
 	statusOut, err := b.run(ctx, "sync", "--status")
 	if err != nil {
 		return nil, false
@@ -269,18 +288,22 @@ func (b *BRSQLite) tryLoadFreshJSONLDeps(ctx context.Context, needIDs []string, 
 		return nil, false
 	}
 
-	needCounts := make(map[string]int, len(needIDs))
+	needDepCounts := make(map[string]int, len(needIDs))
+	needSet := make(map[string]struct{}, len(needIDs))
 	for _, id := range needIDs {
-		needCounts[id] = depCounts[id]
+		needSet[id] = struct{}{}
+		if depCounts[id] > 0 {
+			needDepCounts[id] = depCounts[id]
+		}
 	}
-	depsByID, err := readBRJSONLDependencies(jsonlPath, needCounts)
+	hydrated, err := readBRJSONLFields(jsonlPath, needSet, needDepCounts, includeComments)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			b.invalidateJSONLPath(jsonlPath)
 		}
 		return nil, false
 	}
-	return depsByID, true
+	return hydrated, true
 }
 
 func brJSONLEnvKey() string {
@@ -330,6 +353,22 @@ func (b *BRSQLite) invalidateJSONLPath(path string) {
 }
 
 func readBRJSONLDependencies(path string, needCounts map[string]int) (map[string][]DependencyRef, error) {
+	needSet := make(map[string]struct{}, len(needCounts))
+	for id := range needCounts {
+		needSet[id] = struct{}{}
+	}
+	fields, err := readBRJSONLFields(path, needSet, needCounts, false)
+	if err != nil {
+		return nil, err
+	}
+	resolved := make(map[string][]DependencyRef, len(fields))
+	for id, f := range fields {
+		resolved[id] = f.BlockedBy
+	}
+	return resolved, nil
+}
+
+func readBRJSONLFields(path string, needIDs map[string]struct{}, needDepCounts map[string]int, includeComments bool) (map[string]brHydratedFields, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -338,7 +377,7 @@ func readBRJSONLDependencies(path string, needCounts map[string]int) (map[string
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	titleByID := make(map[string]string)
-	rawMatched := make(map[string][]DependencyRef, len(needCounts))
+	rawMatched := make(map[string]brHydratedFields, len(needIDs))
 
 	for {
 		line, readErr := reader.ReadBytes('\n')
@@ -350,8 +389,15 @@ func readBRJSONLDependencies(path string, needCounts map[string]int) (map[string
 			}
 			if item.ID != "" {
 				titleByID[item.ID] = item.Title
-				if _, needed := needCounts[item.ID]; needed {
-					rawMatched[item.ID] = rawDepsToRefs(item.Deps)
+				if _, needed := needIDs[item.ID]; needed {
+					var hf brHydratedFields
+					if _, checkDep := needDepCounts[item.ID]; checkDep {
+						hf.BlockedBy = rawDepsToRefs(item.Deps)
+					}
+					if includeComments {
+						hf.Comments = rawCommentsToComments(item.Comments, item.ID)
+					}
+					rawMatched[item.ID] = hf
 				}
 			}
 		}
@@ -363,24 +409,53 @@ func readBRJSONLDependencies(path string, needCounts map[string]int) (map[string
 		}
 	}
 
-	resolved := make(map[string][]DependencyRef, len(needCounts))
-	for id, wantCount := range needCounts {
-		refs, ok := rawMatched[id]
-		if !ok || len(refs) != wantCount {
+	resolved := make(map[string]brHydratedFields, len(needIDs))
+	for id := range needIDs {
+		hf, ok := rawMatched[id]
+		if !ok {
 			continue
 		}
-		for i := range refs {
-			if refs[i].Title == "" {
-				refs[i].Title = titleByID[refs[i].ID]
+		if wantCount, checkDep := needDepCounts[id]; checkDep && len(hf.BlockedBy) != wantCount {
+			continue
+		}
+		for i := range hf.BlockedBy {
+			if hf.BlockedBy[i].Title == "" {
+				hf.BlockedBy[i].Title = titleByID[hf.BlockedBy[i].ID]
 			}
 		}
-		resolved[id] = refs
+		resolved[id] = hf
 	}
 	return resolved, nil
 }
 
-func (b *BRSQLite) loadDepsViaShow(ctx context.Context, ids []string) (map[string][]DependencyRef, error) {
-	depsByID := make(map[string][]DependencyRef, len(ids))
+func (b *BRSQLite) loadFieldsViaShow(ctx context.Context, ids []string, depCounts map[string]int, includeComments bool) (map[string]brHydratedFields, error) {
+	hydrated := make(map[string]brHydratedFields, len(ids))
+	hydrateOne := func(id string) error {
+		var hf brHydratedFields
+		if depCounts[id] > 0 {
+			refs, depErr := b.Dependencies(ctx, id)
+			if depErr != nil {
+				if errors.Is(depErr, ErrNotFound) {
+					return nil
+				}
+				return depErr
+			}
+			hf.BlockedBy = refs
+		}
+		if includeComments {
+			comments, cErr := b.Comments(ctx, id)
+			if cErr != nil {
+				if errors.Is(cErr, ErrNotFound) {
+					return nil
+				}
+				return cErr
+			}
+			hf.Comments = comments
+		}
+		hydrated[id] = hf
+		return nil
+	}
+
 	for start := 0; start < len(ids); start += brShowBatchSize {
 		end := min(start+brShowBatchSize, len(ids))
 		batch := ids[start:end]
@@ -391,14 +466,9 @@ func (b *BRSQLite) loadDepsViaShow(ctx context.Context, ids []string) (map[strin
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
 				for _, id := range batch {
-					refs, depErr := b.Dependencies(ctx, id)
-					if depErr != nil {
-						if errors.Is(depErr, ErrNotFound) {
-							continue
-						}
-						return nil, depErr
+					if err := hydrateOne(id); err != nil {
+						return nil, err
 					}
-					depsByID[id] = refs
 				}
 				continue
 			}
@@ -409,23 +479,21 @@ func (b *BRSQLite) loadDepsViaShow(ctx context.Context, ids []string) (map[strin
 			return nil, fmt.Errorf("parse br show: %w", err)
 		}
 		for _, t := range shown {
-			depsByID[t.ID] = t.BlockedBy
+			hydrated[t.ID] = brHydratedFields{
+				BlockedBy: t.BlockedBy,
+				Comments:  t.Comments,
+			}
 		}
 		for _, id := range batch {
-			if _, ok := depsByID[id]; ok {
+			if _, ok := hydrated[id]; ok {
 				continue
 			}
-			refs, depErr := b.Dependencies(ctx, id)
-			if depErr != nil {
-				if errors.Is(depErr, ErrNotFound) {
-					continue
-				}
-				return nil, depErr
+			if err := hydrateOne(id); err != nil {
+				return nil, err
 			}
-			depsByID[id] = refs
 		}
 	}
-	return depsByID, nil
+	return hydrated, nil
 }
 
 // Ready returns unblocked open tasks from br ready --json.

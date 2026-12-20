@@ -38,17 +38,19 @@ func NewBDDolt(cfg Config) (*BDDolt, error) {
 	}, nil
 }
 
-func (b *BDDolt) run(ctx context.Context, args ...string) ([]byte, error) {
-	fullArgs := make([]string, 0, len(args)+3)
+func (b *BDDolt) runRaw(ctx context.Context, args ...string) ([]byte, error) {
+	fullArgs := make([]string, 0, len(args)+2)
 	fullArgs = append(fullArgs, args...)
 	if b.actor != "" {
 		fullArgs = append(fullArgs, "--actor", b.actor)
 	}
-	fullArgs = append(fullArgs, "--json")
 
 	stdout, stderr, exitCode, err := runSubprocess(ctx, b.dir, b.bin, fullArgs, nil, b.timeout)
 	if err == nil {
 		return stdout, nil
+	}
+	if ctx.Err() != nil {
+		return nil, &AdapterError{Category: "bd_cli", Cause: ctx.Err()}
 	}
 	msg := strings.ToLower(strings.TrimSpace(string(stderr) + " " + string(stdout) + " " + err.Error()))
 	if exitCode == 13 || strings.Contains(msg, "already claimed") || strings.Contains(msg, "precondition") {
@@ -61,6 +63,13 @@ func (b *BDDolt) run(ctx context.Context, args ...string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %s", ErrNotOwner, msg)
 	}
 	return nil, &AdapterError{Category: "bd_cli", Cause: fmt.Errorf("%w: %s", err, strings.TrimSpace(msg))}
+}
+
+func (b *BDDolt) run(ctx context.Context, args ...string) ([]byte, error) {
+	withJSON := make([]string, 0, len(args)+1)
+	withJSON = append(withJSON, args...)
+	withJSON = append(withJSON, "--json")
+	return b.runRaw(ctx, withJSON...)
 }
 
 // Capabilities reports supported optional operations for bd-dolt.
@@ -77,6 +86,7 @@ func (b *BDDolt) Capabilities(ctx context.Context) (Capabilities, error) {
 		MutableLabels:  true,
 		Dependencies:   true,
 		ListComments:   true,
+		BulkComments:   true,
 		Revision:       hasRevision,
 	}, nil
 }
@@ -100,9 +110,22 @@ func (b *BDDolt) Revision(ctx context.Context) (string, error) {
 	return rev, nil
 }
 
-// List returns tasks matching query from bd list --json. Closed tasks are
-// fetched when query.IncludeClosed is true or query.Statuses contains StatusClosed.
+// List returns tasks matching query from bd list --json, or via a single
+// read-only `bd --readonly export` JSONL snapshot when query.IncludeComments
+// is true so Task.Comments are hydrated in bulk. Closed tasks are included
+// when query.IncludeClosed is true or query.Statuses contains StatusClosed.
 func (b *BDDolt) List(ctx context.Context, query ListQuery) ([]Task, error) {
+	if query.IncludeComments {
+		out, err := b.runRaw(ctx, "--readonly", "export")
+		if err != nil {
+			return nil, err
+		}
+		tasks, err := parseJSONLIssues(out)
+		if err != nil {
+			return nil, fmt.Errorf("parse bd export: %w", err)
+		}
+		return filterTasks(tasks, query), nil
+	}
 	args := []string{"list", "--limit", "0"}
 	if query.includesClosed() {
 		args = append(args, "--all")
