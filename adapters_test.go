@@ -120,6 +120,30 @@ func runFakeCLI(mode string, args []string) int {
 			return 0
 		}
 
+	case "br-show-notfound":
+		switch args[0] {
+		case "list":
+			fmt.Fprintln(os.Stdout, `{"issues":[{"id":"t-alive","title":"Alive","status":"open","dependency_count":1},{"id":"t-gone","title":"Gone","status":"open","dependency_count":1}]}`)
+			return 0
+		case "show":
+			// Simulate t-gone deleted between br list and batched br show.
+			fmt.Fprintln(os.Stderr, `{"error":{"code":"ISSUE_NOT_FOUND","message":"issue t-gone not found"}}`)
+			return 3
+		case "dep":
+			if len(args) >= 3 && args[1] == "list" {
+				if args[2] == "t-alive" {
+					fmt.Fprintln(os.Stdout, `[{"issue_id":"t-alive","depends_on_id":"t-blocker","title":"Blocker","type":"blocks"}]`)
+					return 0
+				}
+				fmt.Fprintln(os.Stderr, `{"error":{"code":"ISSUE_NOT_FOUND","message":"issue t-gone not found"}}`)
+				return 3
+			}
+			return 1
+		default:
+			fmt.Fprintln(os.Stderr, "unsupported subcommand")
+			return 1
+		}
+
 	case "tk":
 		switch args[0] {
 		case "help":
@@ -1053,5 +1077,91 @@ func TestAdaptersTimeoutAndCancelWrapAdapterError(t *testing.T) {
 			_, err := store.Get(ctx, "t-1")
 			assertWrappedCtxErr(t, err, ad.wantCategory, context.Canceled)
 		})
+	}
+}
+
+func TestBRSQLiteListShowNotFoundFallback(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "br.log")
+	t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+	t.Setenv("TASKSTORE_FAKE_CLI_MODE", "br-show-notfound")
+	t.Setenv("TASKSTORE_FAKE_CLI_LOG", logPath)
+
+	store, err := NewBRSQLite(Config{Path: dir, Binary: os.Args[0], Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatalf("NewBRSQLite: %v", err)
+	}
+
+	tasks, err := store.List(context.Background(), ListQuery{})
+	if err != nil {
+		t.Fatalf("List with concurrent delete: %v", err)
+	}
+	if len(tasks) != 2 {
+		t.Fatalf("got %d tasks, want 2: %+v", len(tasks), tasks)
+	}
+	byID := make(map[string]Task, len(tasks))
+	for _, task := range tasks {
+		byID[task.ID] = task
+	}
+	want := []DependencyRef{{ID: "t-blocker", Title: "Blocker", Type: "blocks"}}
+	if !slices.Equal(byID["t-alive"].BlockedBy, want) {
+		t.Fatalf("t-alive.BlockedBy = %+v, want %+v", byID["t-alive"].BlockedBy, want)
+	}
+	if len(byID["t-gone"].BlockedBy) != 0 {
+		t.Fatalf("t-gone.BlockedBy = %+v, want empty", byID["t-gone"].BlockedBy)
+	}
+
+	calls := readFakeCLILog(t, logPath)
+	if len(calls) != 4 {
+		t.Fatalf("expected 4 br calls (list, batched show, 2x dep list), got %d: %v", len(calls), calls)
+	}
+	if calls[0][0] != "list" {
+		t.Fatalf("call 0 = %v, want list", calls[0])
+	}
+	if len(calls[1]) < 3 || calls[1][0] != "show" || calls[1][1] != "t-alive" || calls[1][2] != "t-gone" {
+		t.Fatalf("call 1 = %v, want batched show t-alive t-gone", calls[1])
+	}
+	if len(calls[2]) < 3 || calls[2][0] != "dep" || calls[2][1] != "list" || calls[2][2] != "t-alive" {
+		t.Fatalf("call 2 = %v, want dep list t-alive", calls[2])
+	}
+	if len(calls[3]) < 3 || calls[3][0] != "dep" || calls[3][1] != "list" || calls[3][2] != "t-gone" {
+		t.Fatalf("call 3 = %v, want dep list t-gone", calls[3])
+	}
+}
+
+func TestReadBRJSONLDependenciesLargeLineAndCountMismatch(t *testing.T) {
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "issues.jsonl")
+
+	// Include a >128 KiB description to prove parsing is not limited by bufio.Scanner's 64 KiB token limit.
+	hugeDesc := strings.Repeat("x", 130*1024)
+	lines := []string{
+		`{"id":"b-closed","title":"Closed Blocker","status":"closed"}`,
+		fmt.Sprintf(`{"id":"t-big","title":"Big Task","description":%q,"dependencies":[{"issue_id":"t-big","depends_on_id":"b-closed","type":"blocks"}]}`, hugeDesc),
+		`{"id":"t-stale","title":"Stale Count","dependencies":[{"issue_id":"t-stale","depends_on_id":"b-closed","type":"blocks"}]}`,
+	}
+	// Omit trailing newline to also verify io.EOF handling on the final line.
+	if err := os.WriteFile(jsonlPath, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+		t.Fatalf("write jsonl: %v", err)
+	}
+
+	got, err := readBRJSONLDependencies(jsonlPath, map[string]int{
+		"t-big":     1,
+		"t-stale":   2, // mismatched count must be left unresolved for br show fallback
+		"t-missing": 1,
+	})
+	if err != nil {
+		t.Fatalf("readBRJSONLDependencies: %v", err)
+	}
+
+	wantBig := []DependencyRef{{ID: "b-closed", Title: "Closed Blocker", Type: "blocks"}}
+	if !slices.Equal(got["t-big"], wantBig) {
+		t.Fatalf("got[t-big] = %+v, want %+v", got["t-big"], wantBig)
+	}
+	if _, ok := got["t-stale"]; ok {
+		t.Fatalf("count-mismatched t-stale should be omitted for fallback, got %+v", got["t-stale"])
+	}
+	if _, ok := got["t-missing"]; ok {
+		t.Fatalf("missing t-missing should be omitted for fallback, got %+v", got["t-missing"])
 	}
 }

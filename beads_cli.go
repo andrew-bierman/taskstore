@@ -12,24 +12,25 @@ import (
 )
 
 type rawBeadsIssue struct {
-	ID          string            `json:"id"`
-	Title       string            `json:"title"`
-	Description string            `json:"description"`
-	Status      string            `json:"status"`
-	IssueType   string            `json:"issue_type"`
-	Priority    int               `json:"priority"`
-	Assignee    string            `json:"assignee"`
-	Owner       string            `json:"owner"`
-	Labels      []string          `json:"labels"`
-	Metadata    map[string]string `json:"metadata"`
-	Revision    string            `json:"revision"`
-	CloseReason string            `json:"close_reason"`
-	CreatedAt   string            `json:"created_at"`
-	UpdatedAt   string            `json:"updated_at"`
-	ClosedAt    string            `json:"closed_at"`
-	DeferUntil  string            `json:"defer_until"`
-	BlockedBy   []rawBeadsDep     `json:"blocked_by"`
-	Deps        []rawBeadsDep     `json:"dependencies"`
+	ID              string            `json:"id"`
+	Title           string            `json:"title"`
+	Description     string            `json:"description"`
+	Status          string            `json:"status"`
+	IssueType       string            `json:"issue_type"`
+	Priority        int               `json:"priority"`
+	Assignee        string            `json:"assignee"`
+	Owner           string            `json:"owner"`
+	Labels          []string          `json:"labels"`
+	Metadata        map[string]string `json:"metadata"`
+	Revision        string            `json:"revision"`
+	CloseReason     string            `json:"close_reason"`
+	CreatedAt       string            `json:"created_at"`
+	UpdatedAt       string            `json:"updated_at"`
+	ClosedAt        string            `json:"closed_at"`
+	DeferUntil      string            `json:"defer_until"`
+	BlockedBy       []rawBeadsDep     `json:"blocked_by"`
+	Deps            []rawBeadsDep     `json:"dependencies"`
+	DependencyCount int               `json:"dependency_count"`
 }
 
 type rawBeadsDep struct {
@@ -139,21 +140,30 @@ func (r rawBeadsIssue) toTask() Task {
 	if len(deps) == 0 {
 		deps = r.Deps
 	}
+	t.BlockedBy = rawDepsToRefs(deps)
+	return t
+}
+
+func rawDepsToRefs(deps []rawBeadsDep) []DependencyRef {
+	if len(deps) == 0 {
+		return nil
+	}
+	refs := make([]DependencyRef, 0, len(deps))
 	for _, d := range deps {
-		id := d.ID
+		id := d.DependsOnID
 		if id == "" {
-			id = d.DependsOnID
+			id = d.ID
 		}
 		if id == "" {
 			continue
 		}
-		typ := d.Type
+		typ := d.DepType
 		if typ == "" {
-			typ = d.DepType
+			typ = d.Type
 		}
-		t.BlockedBy = append(t.BlockedBy, DependencyRef{ID: id, Title: d.Title, Type: typ})
+		refs = append(refs, DependencyRef{ID: id, Title: d.Title, Type: typ})
 	}
-	return t
+	return refs
 }
 
 func (c rawBeadsComment) toComment(defaultIssueID string) Comment {
@@ -175,7 +185,7 @@ func (c rawBeadsComment) toComment(defaultIssueID string) Comment {
 	}
 }
 
-func parseSingleOrSliceIssues(data []byte) ([]Task, error) {
+func parseSingleOrSliceRawIssues(data []byte) ([]rawBeadsIssue, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
@@ -185,22 +195,14 @@ func parseSingleOrSliceIssues(data []byte) ([]Task, error) {
 		if err := json.Unmarshal(trimmed, &raws); err != nil {
 			return nil, err
 		}
-		out := make([]Task, 0, len(raws))
-		for _, r := range raws {
-			out = append(out, r.toTask())
-		}
-		return out, nil
+		return raws, nil
 	}
 	if trimmed[0] == '{' {
 		var env struct {
 			Issues []rawBeadsIssue `json:"issues"`
 		}
 		if err := json.Unmarshal(trimmed, &env); err == nil && env.Issues != nil {
-			out := make([]Task, 0, len(env.Issues))
-			for _, r := range env.Issues {
-				out = append(out, r.toTask())
-			}
-			return out, nil
+			return env.Issues, nil
 		}
 		var single rawBeadsIssue
 		if err := json.Unmarshal(trimmed, &single); err != nil {
@@ -209,9 +211,24 @@ func parseSingleOrSliceIssues(data []byte) ([]Task, error) {
 		if single.ID == "" {
 			return nil, nil
 		}
-		return []Task{single.toTask()}, nil
+		return []rawBeadsIssue{single}, nil
 	}
 	return nil, fmt.Errorf("unexpected JSON payload")
+}
+
+func parseSingleOrSliceIssues(data []byte) ([]Task, error) {
+	raws, err := parseSingleOrSliceRawIssues(data)
+	if err != nil {
+		return nil, err
+	}
+	if raws == nil {
+		return nil, nil
+	}
+	out := make([]Task, 0, len(raws))
+	for _, r := range raws {
+		out = append(out, r.toTask())
+	}
+	return out, nil
 }
 
 func filterTasks(tasks []Task, q ListQuery) []Task {
