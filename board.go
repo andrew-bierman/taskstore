@@ -17,6 +17,7 @@ import (
 const (
 	defaultBoardChannel   = "tasks"
 	boardPageLimit        = 500
+	maxBoardPages         = 1000
 	boardLabelPrefix      = "label."
 	boardMetaPrefix       = "meta."
 	boardPriorityLabelKey = "taskstore.priority"
@@ -225,7 +226,7 @@ func (b *Board) listByState(ctx context.Context, state string) ([]Task, error) {
 		seen  = make(map[string]struct{})
 		after string
 	)
-	for {
+	for pageNum := 0; pageNum < maxBoardPages; pageNum++ {
 		page, err := b.backend.ListTasks(ctx, BoardTasksQuery{
 			Channel: b.channel,
 			State:   state,
@@ -253,7 +254,7 @@ func (b *Board) listByState(ctx context.Context, state string) ([]Task, error) {
 			seen[msg.ID] = struct{}{}
 			out = append(out, boardMessageToTask(msg))
 		}
-		if len(page.Tasks) < boardPageLimit || lastID == "" || lastID == after {
+		if lastID == "" || lastID == after {
 			break
 		}
 		after = lastID
@@ -646,7 +647,7 @@ func (b *Board) Comments(ctx context.Context, id string) ([]Comment, error) {
 		seen  = make(map[string]struct{})
 		after = id
 	)
-	for {
+	for pageNum := 0; pageNum < maxBoardPages; pageNum++ {
 		thread, err := b.backend.GetThread(ctx, id, BoardThreadQuery{
 			After: after,
 			Limit: boardPageLimit,
@@ -680,7 +681,7 @@ func (b *Board) Comments(ctx context.Context, id string) ([]Comment, error) {
 				CreatedAt: parseFlexibleTime(r.CreatedAt),
 			})
 		}
-		if len(thread.Replies) < boardPageLimit || lastID == "" || lastID == after {
+		if lastID == "" || lastID == after {
 			break
 		}
 		after = lastID
