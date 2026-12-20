@@ -1,10 +1,15 @@
 package taskstore
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -83,9 +88,26 @@ func TestE2EBRSQLiteRoundTripAndConcurrency(t *testing.T) {
 	if len(deps) != 1 || deps[0].ID != blocker.ID {
 		t.Fatalf("unexpected dependencies: %+v", deps)
 	}
+	listed, err := store.List(ctx, ListQuery{IncludeClosed: true})
+	if err != nil {
+		t.Fatalf("List with dependency: %v", err)
+	}
+	mainIdx := slices.IndexFunc(listed, func(task Task) bool { return task.ID == mainTask.ID })
+	if mainIdx == -1 {
+		t.Fatalf("List missing main task %s", mainTask.ID)
+	}
+	assertDepRefsEqual(t, listed[mainIdx].BlockedBy, deps)
 
 	if err := store.RemoveDependency(ctx, mainTask.ID, blocker.ID); err != nil {
 		t.Fatalf("RemoveDependency: %v", err)
+	}
+	listedAfterRemove, err := store.List(ctx, ListQuery{IncludeClosed: true})
+	if err != nil {
+		t.Fatalf("List after RemoveDependency: %v", err)
+	}
+	mainIdx = slices.IndexFunc(listedAfterRemove, func(task Task) bool { return task.ID == mainTask.ID })
+	if mainIdx == -1 || len(listedAfterRemove[mainIdx].BlockedBy) != 0 {
+		t.Fatalf("expected empty BlockedBy after RemoveDependency, got %+v", listedAfterRemove)
 	}
 
 	if err := store.AddLabel(ctx, mainTask.ID, "urgent"); err != nil {
@@ -158,6 +180,335 @@ func TestE2EBRSQLiteRoundTripAndConcurrency(t *testing.T) {
 	for err := range errs {
 		t.Fatalf("concurrent br writer failed: %v", err)
 	}
+}
+
+func sortDepRefs(refs []DependencyRef) []DependencyRef {
+	cp := slices.Clone(refs)
+	slices.SortFunc(cp, func(a, b DependencyRef) int {
+		if c := cmp.Compare(a.ID, b.ID); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Type, b.Type); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Title, b.Title)
+	})
+	return cp
+}
+
+func assertDepRefsEqual(t *testing.T, got, want []DependencyRef) {
+	t.Helper()
+	sg := sortDepRefs(got)
+	sw := sortDepRefs(want)
+	if !slices.Equal(sg, sw) {
+		t.Fatalf("BlockedBy mismatch:\n got: %+v\nwant: %+v", sg, sw)
+	}
+}
+
+func TestE2EBRSQLiteListDependencies(t *testing.T) {
+	brBin := requireBinary(t, "br")
+	ctx := context.Background()
+
+	t.Run("auto_flushed_types_and_closed_blockers", func(t *testing.T) {
+		dir := t.TempDir()
+		runSetupCmd(t, dir, brBin, "init", "--prefix", "dep")
+
+		store, err := Open(Config{Adapter: AdapterBRSQLite, Path: dir, Actor: "worker-dep", Timeout: 15 * time.Second})
+		if err != nil {
+			t.Fatalf("Open br-sqlite: %v", err)
+		}
+
+		openBlocker, err := store.Create(ctx, CreateInput{Title: "Open blocker"})
+		if err != nil {
+			t.Fatalf("Create openBlocker: %v", err)
+		}
+		closedBlocker, err := store.Create(ctx, CreateInput{Title: "Closed blocker"})
+		if err != nil {
+			t.Fatalf("Create closedBlocker: %v", err)
+		}
+		relatedTask, err := store.Create(ctx, CreateInput{Title: "Related task"})
+		if err != nil {
+			t.Fatalf("Create relatedTask: %v", err)
+		}
+		dependent, err := store.Create(ctx, CreateInput{Title: "Dependent task"})
+		if err != nil {
+			t.Fatalf("Create dependent: %v", err)
+		}
+
+		if err := store.AddDependency(ctx, dependent.ID, openBlocker.ID); err != nil {
+			t.Fatalf("AddDependency open: %v", err)
+		}
+		if err := store.AddDependency(ctx, dependent.ID, closedBlocker.ID); err != nil {
+			t.Fatalf("AddDependency closed: %v", err)
+		}
+		runSetupCmd(t, dir, brBin, "dep", "add", dependent.ID, relatedTask.ID, "--type", "related")
+		if err := store.Close(ctx, closedBlocker.ID, CloseInput{Reason: "done"}); err != nil {
+			t.Fatalf("Close closedBlocker: %v", err)
+		}
+
+		wantDeps, err := store.Dependencies(ctx, dependent.ID)
+		if err != nil {
+			t.Fatalf("Dependencies: %v", err)
+		}
+		if len(wantDeps) != 3 {
+			t.Fatalf("expected 3 dependencies, got %+v", wantDeps)
+		}
+
+		// Both default open-only List and IncludeClosed List must match Dependencies(id).
+		for _, q := range []ListQuery{{}, {IncludeClosed: true}, {IDs: []string{dependent.ID}}} {
+			listed, err := store.List(ctx, q)
+			if err != nil {
+				t.Fatalf("List(%+v): %v", q, err)
+			}
+			idx := slices.IndexFunc(listed, func(task Task) bool { return task.ID == dependent.ID })
+			if idx == -1 {
+				t.Fatalf("List(%+v) missing %s", q, dependent.ID)
+			}
+			assertDepRefsEqual(t, listed[idx].BlockedBy, wantDeps)
+		}
+	})
+
+	t.Run("bulk_import_fresh_jsonl_fast_path", func(t *testing.T) {
+		dir := t.TempDir()
+		runSetupCmd(t, dir, brBin, "init", "--prefix", "bulk")
+
+		const totalIssues = 50
+		const withDeps = 35
+		now := "2026-06-01T12:00:00Z"
+
+		type jsonlDep struct {
+			IssueID     string `json:"issue_id"`
+			DependsOnID string `json:"depends_on_id"`
+			Type        string `json:"type"`
+			CreatedAt   string `json:"created_at"`
+			CreatedBy   string `json:"created_by"`
+			Metadata    string `json:"metadata"`
+			ThreadID    string `json:"thread_id"`
+		}
+		type jsonlIssue struct {
+			ID              string     `json:"id"`
+			Title           string     `json:"title"`
+			Status          string     `json:"status"`
+			Priority        int        `json:"priority"`
+			IssueType       string     `json:"issue_type"`
+			CreatedAt       string     `json:"created_at"`
+			CreatedBy       string     `json:"created_by"`
+			UpdatedAt       string     `json:"updated_at"`
+			CompactionLevel int        `json:"compaction_level"`
+			OriginalSize    int        `json:"original_size"`
+			Dependencies    []jsonlDep `json:"dependencies,omitempty"`
+		}
+
+		var buf strings.Builder
+		wantByID := make(map[string][]DependencyRef, withDeps)
+		for i := 0; i < totalIssues; i++ {
+			id := fmt.Sprintf("bulk-%03d", i)
+			status := "open"
+			if i < 5 {
+				status = "closed"
+			}
+			item := jsonlIssue{
+				ID:        id,
+				Title:     fmt.Sprintf("Bulk task %03d", i),
+				Status:    status,
+				Priority:  2,
+				IssueType: "task",
+				CreatedAt: now,
+				CreatedBy: "tester",
+				UpdatedAt: now,
+			}
+			if i >= totalIssues-withDeps {
+				blockerIdx := i - 1
+				blockerID := fmt.Sprintf("bulk-%03d", blockerIdx)
+				item.Dependencies = append(item.Dependencies, jsonlDep{
+					IssueID:     id,
+					DependsOnID: blockerID,
+					Type:        "blocks",
+					CreatedAt:   now,
+					CreatedBy:   "tester",
+					Metadata:    "{}",
+				})
+				wantByID[id] = append(wantByID[id], DependencyRef{
+					ID:    blockerID,
+					Title: fmt.Sprintf("Bulk task %03d", blockerIdx),
+					Type:  "blocks",
+				})
+				if i%5 == 0 {
+					closedBlockerID := "bulk-000"
+					item.Dependencies = append(item.Dependencies, jsonlDep{
+						IssueID:     id,
+						DependsOnID: closedBlockerID,
+						Type:        "related",
+						CreatedAt:   now,
+						CreatedBy:   "tester",
+						Metadata:    "{}",
+					})
+					wantByID[id] = append(wantByID[id], DependencyRef{
+						ID:    closedBlockerID,
+						Title: "Bulk task 000",
+						Type:  "related",
+					})
+				}
+			}
+			line, err := json.Marshal(item)
+			if err != nil {
+				t.Fatalf("marshal jsonl issue %d: %v", i, err)
+			}
+			buf.Write(line)
+			buf.WriteByte('\n')
+		}
+
+		jsonlPath := filepath.Join(dir, ".beads", "issues.jsonl")
+		if err := os.WriteFile(jsonlPath, []byte(buf.String()), 0o600); err != nil {
+			t.Fatalf("write issues.jsonl: %v", err)
+		}
+		runSetupCmd(t, dir, brBin, "sync", "--import-only")
+
+		store, err := Open(Config{Adapter: AdapterBRSQLite, Path: dir, Actor: "worker-bulk", Timeout: 20 * time.Second})
+		if err != nil {
+			t.Fatalf("Open br-sqlite: %v", err)
+		}
+
+		beforeInfo, err := os.Stat(jsonlPath)
+		if err != nil {
+			t.Fatalf("stat issues.jsonl before List: %v", err)
+		}
+
+		// Call List twice (second call uses cached jsonlPath) and verify open-only too.
+		for call := 0; call < 2; call++ {
+			listed, err := store.List(ctx, ListQuery{IncludeClosed: true})
+			if err != nil {
+				t.Fatalf("List call %d: %v", call, err)
+			}
+			if len(listed) != totalIssues {
+				t.Fatalf("List call %d returned %d tasks, want %d", call, len(listed), totalIssues)
+			}
+			hydratedCount := 0
+			for _, task := range listed {
+				want := wantByID[task.ID]
+				if len(task.BlockedBy) > 0 {
+					hydratedCount++
+				}
+				assertDepRefsEqual(t, task.BlockedBy, want)
+			}
+			if hydratedCount != withDeps {
+				t.Fatalf("List call %d hydrated %d tasks with BlockedBy, want %d", call, hydratedCount, withDeps)
+			}
+		}
+
+		// Open-only List must still populate titles for closed blockers (bulk-000).
+		openListed, err := store.List(ctx, ListQuery{})
+		if err != nil {
+			t.Fatalf("List(open-only): %v", err)
+		}
+		for _, task := range openListed {
+			assertDepRefsEqual(t, task.BlockedBy, wantByID[task.ID])
+		}
+
+		// Cross-check a sample against Dependencies(id) for exact field parity.
+		for _, sampleID := range []string{"bulk-015", "bulk-020", "bulk-049"} {
+			gotDeps, err := store.Dependencies(ctx, sampleID)
+			if err != nil {
+				t.Fatalf("Dependencies(%s): %v", sampleID, err)
+			}
+			assertDepRefsEqual(t, wantByID[sampleID], gotDeps)
+		}
+
+		// Concurrent List calls on one *BRSQLite must be race-free and consistent.
+		const readers = 4
+		var wg sync.WaitGroup
+		errs := make(chan error, readers)
+		for i := 0; i < readers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tasks, err := store.List(ctx, ListQuery{IncludeClosed: true})
+				if err != nil {
+					errs <- err
+					return
+				}
+				count := 0
+				for _, task := range tasks {
+					if len(task.BlockedBy) > 0 {
+						count++
+					}
+				}
+				if count != withDeps {
+					errs <- fmt.Errorf("concurrent List hydrated %d tasks, want %d", count, withDeps)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+
+		afterInfo, err := os.Stat(jsonlPath)
+		if err != nil {
+			t.Fatalf("stat issues.jsonl after List: %v", err)
+		}
+		if !afterInfo.ModTime().Equal(beforeInfo.ModTime()) || afterInfo.Size() != beforeInfo.Size() {
+			t.Fatalf("List mutated issues.jsonl: before=(%v,%d) after=(%v,%d)",
+				beforeInfo.ModTime(), beforeInfo.Size(), afterInfo.ModTime(), afterInfo.Size())
+		}
+	})
+
+	t.Run("dirty_unflushed_db_falls_back_to_show", func(t *testing.T) {
+		dir := t.TempDir()
+		runSetupCmd(t, dir, brBin, "init", "--prefix", "dirty")
+
+		store, err := Open(Config{Adapter: AdapterBRSQLite, Path: dir, Actor: "worker-dirty", Timeout: 20 * time.Second})
+		if err != nil {
+			t.Fatalf("Open br-sqlite: %v", err)
+		}
+
+		// Create 8 auto-flushed tasks so issues.jsonl exists and is clean.
+		created := make([]Task, 8)
+		for i := range created {
+			task, err := store.Create(ctx, CreateInput{Title: fmt.Sprintf("Dirty task %d", i)})
+			if err != nil {
+				t.Fatalf("Create %d: %v", i, err)
+			}
+			created[i] = task
+		}
+
+		jsonlPath := filepath.Join(dir, ".beads", "issues.jsonl")
+		beforeInfo, err := os.Stat(jsonlPath)
+		if err != nil {
+			t.Fatalf("stat issues.jsonl before unflushed deps: %v", err)
+		}
+
+		// Add 6 dependencies with --no-auto-flush (> brShowDirectThreshold) so
+		// SQLite has edges that are NOT in issues.jsonl.
+		wantByID := make(map[string][]DependencyRef, 6)
+		for i := 2; i < 8; i++ {
+			runSetupCmd(t, dir, brBin, "dep", "add", created[i].ID, created[i-1].ID, "--no-auto-flush")
+			wantByID[created[i].ID] = []DependencyRef{{
+				ID:    created[i-1].ID,
+				Title: created[i-1].Title,
+				Type:  "blocks",
+			}}
+		}
+
+		listed, err := store.List(ctx, ListQuery{IncludeClosed: true})
+		if err != nil {
+			t.Fatalf("List on dirty DB: %v", err)
+		}
+		for _, task := range listed {
+			assertDepRefsEqual(t, task.BlockedBy, wantByID[task.ID])
+		}
+
+		// List must stay strictly read-only and must not flush issues.jsonl.
+		afterInfo, err := os.Stat(jsonlPath)
+		if err != nil {
+			t.Fatalf("stat issues.jsonl after List: %v", err)
+		}
+		if !afterInfo.ModTime().Equal(beforeInfo.ModTime()) || afterInfo.Size() != beforeInfo.Size() {
+			t.Fatalf("List flushed issues.jsonl on dirty DB: before=(%v,%d) after=(%v,%d)",
+				beforeInfo.ModTime(), beforeInfo.Size(), afterInfo.ModTime(), afterInfo.Size())
+		}
+	})
 }
 
 func TestE2EBDDoltRoundTrip(t *testing.T) {

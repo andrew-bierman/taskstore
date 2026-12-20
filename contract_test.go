@@ -220,7 +220,18 @@ func runContractFakeBeads(mode, statePath string, rawArgs []string) int {
 			if !includeAll && t.Status == string(StatusClosed) {
 				continue
 			}
-			out = append(out, contractToRawBeadsIssue(st, t))
+			raw := contractToRawBeadsIssue(st, t)
+			if mode == "br" {
+				// Match real br list --json, which reports dependency_count
+				// without embedding the dependencies array.
+				raw.DependencyCount = len(t.Deps)
+				raw.BlockedBy = nil
+				raw.Deps = nil
+			}
+			out = append(out, raw)
+		}
+		if mode == "br" {
+			return writeHelperJSON(map[string]any{"issues": out})
 		}
 		return writeHelperJSON(out)
 
@@ -240,12 +251,19 @@ func runContractFakeBeads(mode, statePath string, rawArgs []string) int {
 			fmt.Fprintln(os.Stderr, "missing issue id")
 			return 1
 		}
-		t, ok := st.Tasks[args[1]]
-		if !ok {
-			fmt.Fprintf(os.Stderr, "issue %s not found\n", args[1])
-			return 1
+		shown := make([]rawBeadsIssue, 0, len(args)-1)
+		for _, id := range args[1:] {
+			t, ok := st.Tasks[id]
+			if !ok {
+				fmt.Fprintf(os.Stderr, "issue %s not found\n", id)
+				return 1
+			}
+			shown = append(shown, contractToRawBeadsIssue(st, t))
 		}
-		return writeHelperJSON(contractToRawBeadsIssue(st, t))
+		if len(shown) == 1 {
+			return writeHelperJSON(shown[0])
+		}
+		return writeHelperJSON(shown)
 
 	case "create":
 		if len(args) < 2 {
@@ -1021,6 +1039,19 @@ func runTaskStoreContract(t *testing.T, newStore func(t *testing.T, actor string
 				t.Fatalf("Dependencies = %+v, want %s", deps, blocker.ID)
 			}
 
+			// List must hydrate BlockedBy so it matches Dependencies.
+			listed, err := storeA.List(ctx, ListQuery{IncludeClosed: true})
+			if err != nil {
+				t.Fatalf("List while blocked: %v", err)
+			}
+			depIdx := slices.IndexFunc(listed, func(task Task) bool { return task.ID == dependent.ID })
+			if depIdx == -1 {
+				t.Fatalf("List missing dependent task %s", dependent.ID)
+			}
+			if !slices.ContainsFunc(listed[depIdx].BlockedBy, func(d DependencyRef) bool { return d.ID == blocker.ID }) {
+				t.Fatalf("List[%s].BlockedBy = %+v, want %s", dependent.ID, listed[depIdx].BlockedBy, blocker.ID)
+			}
+
 			// Blocked task is excluded from Ready while blocker is open.
 			readyWhileBlocked, err := storeA.Ready(ctx, ListQuery{})
 			if err != nil {
@@ -1039,6 +1070,18 @@ func runTaskStoreContract(t *testing.T, newStore func(t *testing.T, actor string
 			}
 			if slices.ContainsFunc(deps, func(d DependencyRef) bool { return d.ID == blocker.ID }) {
 				t.Fatalf("Dependencies still contains %s after RemoveDependency: %+v", blocker.ID, deps)
+			}
+
+			listedAfterRemove, err := storeA.List(ctx, ListQuery{IncludeClosed: true})
+			if err != nil {
+				t.Fatalf("List after RemoveDependency: %v", err)
+			}
+			depIdx = slices.IndexFunc(listedAfterRemove, func(task Task) bool { return task.ID == dependent.ID })
+			if depIdx == -1 {
+				t.Fatalf("List after RemoveDependency missing dependent task %s", dependent.ID)
+			}
+			if slices.ContainsFunc(listedAfterRemove[depIdx].BlockedBy, func(d DependencyRef) bool { return d.ID == blocker.ID }) {
+				t.Fatalf("List[%s].BlockedBy still contains %s after RemoveDependency: %+v", dependent.ID, blocker.ID, listedAfterRemove[depIdx].BlockedBy)
 			}
 
 			readyAfterUnblock, err := storeA.Ready(ctx, ListQuery{})
