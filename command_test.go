@@ -24,9 +24,19 @@ func TestMain(m *testing.M) {
 		if len(os.Args) > 1 && os.Args[1] == execHelperFlag {
 			os.Exit(runExecHelper(os.Args[2:]))
 		}
+		if mode := os.Getenv("TASKSTORE_CONTRACT_CLI_MODE"); mode != "" {
+			os.Exit(runContractFakeCLI(mode, os.Args[1:]))
+		}
 		if mode := os.Getenv("TASKSTORE_FAKE_CLI_MODE"); mode != "" {
 			os.Exit(runFakeCLI(mode, os.Args[1:]))
 		}
+	}
+	if !strings.Contains(os.Getenv("GORACE"), "atexit_sleep_ms") {
+		val := strings.TrimSpace(os.Getenv("GORACE"))
+		if val != "" {
+			val += " "
+		}
+		_ = os.Setenv("GORACE", val+"atexit_sleep_ms=0")
 	}
 	os.Exit(m.Run())
 }
@@ -222,6 +232,13 @@ func runStatefulHelper(statePath string) int {
 	if req.Version != commandProtocolVersion {
 		return writeHelperError("unsupported_version", fmt.Sprintf("got %d", req.Version))
 	}
+
+	unlock, err := lockTestStateFile(statePath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer unlock()
 
 	st, err := loadHelperState(statePath)
 	if err != nil {
