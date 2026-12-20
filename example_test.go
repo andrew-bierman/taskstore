@@ -61,3 +61,20 @@ func ExampleOpen() {
 	// invalid config: true
 	// opened: *taskstore.Command
 }
+
+func ExampleNewBoard() {
+	store, err := taskstore.NewBoard(taskstore.Config{
+		Actor: "worker-1",
+		Board: &taskstore.BoardConfig{
+			URL:     "https://board.example.com/api/board",
+			Token:   "example-token",
+			Channel: "work",
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("opened: %T\n", store)
+	// Output:
+	// opened: *taskstore.Board
+}

@@ -7,10 +7,11 @@ change.
 ## Prerequisites
 
 - Go 1.23+
-- Optional tracker CLIs for end-to-end tests:
+- Optional tracker CLIs and runtimes for end-to-end tests:
   - [`br`](https://github.com/Dicklesworthstone/beads_rust) (`br-sqlite`)
   - [`bd`](https://github.com/steveyegge/beads) (`bd-dolt`)
   - [`tk`](https://github.com/wedow/ticket) (`tk`)
+  - Node.js 22.18+ with `npm ci` inside `testdata/board-local-server` (`board` local backend E2E)
 
 ## Running Tests
 

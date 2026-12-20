@@ -5,9 +5,11 @@ A pluggable Go `TaskStore` library and adapter kit for local task trackers.
 `taskstore` gives worker pools, CLIs, and automation tools a single Go interface
 over multiple task backends—[beads_rust](https://github.com/Dicklesworthstone/beads_rust)
 (`br`), classic [Beads](https://github.com/steveyegge/beads) (`bd`) on Dolt,
-[ticket](https://github.com/wedow/ticket) (`tk`), and any custom executable
+[ticket](https://github.com/wedow/ticket) (`tk`),
+[@vercel/board](https://www.npmjs.com/package/@vercel/board) (Vercel Board,
+Boardwalk / `boardwalk-cf`, and `board-beads`), and any custom executable
 speaking a small JSON protocol over stdio—so your application can switch
-trackers through configuration instead of rewriting CLI wrappers.
+trackers through configuration instead of rewriting CLI or HTTP wrappers.
 
 It requires Go 1.23+, is pure Go (`CGO_ENABLED=0`), and never opens a tracker's
 database files directly.
@@ -25,18 +27,19 @@ database files directly.
           │                    Claim, Release, Heartbeat, Close, Dependencies,
           │                    Labels, Comments, Metadata)
           ▼
-  ┌───────────────┬───────────────┬───────────────┬──────────────────────────┐
-  │   br-sqlite   │    bd-dolt    │      tk       │         command          │
-  │ (default)     │               │               │  (protocol v1 JSON-RPC)  │
-  └───────┬───────┴───────┬───────┴───────┬───────┴────────────┬─────────────┘
-          │               │               │                    │
-          ▼               ▼               ▼                    ▼
-     Subprocess transport (os/exec, no shell, per-call timeout, bounded stdio,
-                           Unix Setpgid + SIGKILL process-group cleanup)
-          │               │               │                    │
-          ▼               ▼               ▼                    ▼
-    br ... --json   bd ... --json      tk ...         custom executable (stdio)
-    (SQLite + lock) (Dolt server)   (Markdown+YAML)    (any language / store)
+  ┌─────────────┬─────────────┬───────────┬────────────────────┬───────────────────────┐
+  │  br-sqlite  │   bd-dolt   │    tk     │       board        │        command        │
+  │  (default)  │             │           │ (@vercel/board API)│ (protocol v1 JSON-RPC)│
+  └──────┬──────┴──────┬──────┴─────┬─────┴─────────┬──────────┴───────────┬───────────┘
+         │             │            │               │                      │
+         ▼             ▼            ▼               ▼                      ▼
+     Subprocess transport (os/exec, no shell,    HTTP / direct        Subprocess stdio
+     timeouts, bounded stdio, Unix Setpgid)      BoardBackend         (JSON request/resp)
+         │             │            │               │                      │
+         ▼             ▼            ▼               ▼                      ▼
+   br ... --json bd ... --json    tk ...     Vercel Board /         custom executable
+   (SQLite+lock) (Dolt server) (Markdown)    Boardwalk /            (any language/store)
+                                             board-beads / local()
 ```
 
 Two core invariants keep adapters predictable:
@@ -59,6 +62,7 @@ Two core invariants keep adapters predictable:
 | `br-sqlite` *(default)* | `beads_rust` (`br`), SQLite | `br ... --json` | Yes | No | Yes | No | Yes | Yes | Yes |
 | `bd-dolt` | classic Beads (`bd`), Dolt | `bd ... --json` | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `tk` | `wedow/ticket` (`tk`), Markdown+YAML | `tk ...` | No | No | No | No | No | Yes | Yes |
+| `board` | `@vercel/board` (`0.87.1`): Vercel Board, Boardwalk (`boardwalk-cf`), `board-beads`, `local()` | HTTP (`net/http`) or direct `BoardBackend` | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `command` | Any executable (protocol v1) | JSON over stdin/stdout | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Read-only\* | No\* |
 
 \* The `command` adapter reports `AtomicClaim`, `CrossHostClaim`, `RenameTask`,
@@ -152,12 +156,19 @@ block (an omitted `adapter` defaults to `br-sqlite`, and `timeout` defaults to
 
 ```yaml
 task_store:
-  adapter: br-sqlite # br-sqlite (default) | bd-dolt | tk | command
+  adapter: br-sqlite # br-sqlite (default) | bd-dolt | tk | board | command
   path: /path/to/repo
   actor: worker-1
   timeout: 30s
   # binary: /usr/local/bin/br
   # command: [./custom-adapter, -file, .taskstore-custom.json]
+  # board:
+  #   url: https://board.example.com/api/board # falls back to BOARD_URL
+  #   token: ${BOARD_TOKEN}                    # falls back to BOARD_TOKEN
+  #   channel: tasks                           # default: tasks
+  #   lease: 5m
+  #   cf_access_client_id: ...                 # optional; falls back to CF_ACCESS_CLIENT_ID
+  #   cf_access_client_secret: ...             # optional; falls back to CF_ACCESS_CLIENT_SECRET
 ```
 
 ```json
@@ -234,10 +245,43 @@ If your Go tool currently shells out directly to `bd` or `br`, you can adopt
    `Metadata` or `MutableLabels`.
 4. **Switch backends via config.** Once your code depends only on `TaskStore`,
    changing `task_store.adapter` in YAML/JSON moves between `br-sqlite`,
-   `bd-dolt`, `tk`, or a `command` adapter with no Go code changes.
+   `bd-dolt`, `tk`, `board`, or a `command` adapter with no Go code changes.
 
 See [`examples/beads-migration/main.go`](examples/beads-migration/main.go) for a
 complete runnable worker loop.
+
+## `@vercel/board` Adapter (Vercel Board, Boardwalk, `board-beads`)
+
+`AdapterBoard` (`adapter: board`) speaks the `@vercel/board` (`0.87.1`) task and
+thread protocol in two modes:
+
+- **HTTP mode** (`Board.URL` / `BOARD_URL` + `Board.Token` / `BOARD_TOKEN`, plus
+  optional Cloudflare Access `CF-Access-Client-Id` / `CF-Access-Client-Secret`
+  or arbitrary static `Headers`): works out of the box with Vercel Board,
+  Boardwalk (`boardwalk-cf`), `board-beads`, and `vb serve` / `local()`.
+- **Direct `BoardBackend` injection** (`BoardConfig.Backend` or
+  `NewBoardWithBackend`): plug in any Go implementation of `BoardBackend`
+  directly without opening HTTP sockets.
+
+```go
+store, err := taskstore.Open(taskstore.Config{
+	Adapter: taskstore.AdapterBoard,
+	Actor:   "worker-1", // sent as x-board-profile
+	Board: &taskstore.BoardConfig{
+		URL:                  os.Getenv("BOARD_URL"),
+		Token:                os.Getenv("BOARD_TOKEN"),
+		Channel:              "work",
+		CFAccessClientID:     os.Getenv("CF_ACCESS_CLIENT_ID"),
+		CFAccessClientSecret: os.Getenv("CF_ACCESS_CLIENT_SECRET"),
+	},
+})
+```
+
+Claims track the server-issued `{epoch, token}` fencing credentials in memory so
+`Heartbeat`, `Release`, and `Close` renew, release, or complete the leased task
+safely across concurrent workers. Labels formatted as `key=value` are stored as
+native `@vercel/board` labels (`step=fix`), bare tags are stored under `label.*`,
+and metadata keys are stored under `meta.*`.
 
 ## Custom Adapters
 
