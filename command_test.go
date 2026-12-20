@@ -17,8 +17,13 @@ import (
 const commandHelperFlag = "--taskstore-command-helper"
 
 func TestMain(m *testing.M) {
-	if os.Getenv("GO_WANT_TASKSTORE_HELPER") == "1" && len(os.Args) > 1 && os.Args[1] == commandHelperFlag {
-		os.Exit(runCommandHelper(os.Args[2:]))
+	if os.Getenv("GO_WANT_TASKSTORE_HELPER") == "1" {
+		if len(os.Args) > 1 && os.Args[1] == commandHelperFlag {
+			os.Exit(runCommandHelper(os.Args[2:]))
+		}
+		if mode := os.Getenv("TASKSTORE_FAKE_CLI_MODE"); mode != "" {
+			os.Exit(runFakeCLI(mode, os.Args[1:]))
+		}
 	}
 	os.Exit(m.Run())
 }
@@ -647,6 +652,26 @@ func TestCommandProtocolV1Lifecycle(t *testing.T) {
 		t.Fatalf("Update title = %+v, %v", updated, err)
 	}
 
+	// No-op update must not call rename_task or defer, only Get (dispatchable).
+	stBefore, err := loadHelperState(statePath)
+	if err != nil {
+		t.Fatalf("loadHelperState: %v", err)
+	}
+	callsBefore := len(stBefore.Calls)
+	noop, err := workerA.Update(ctx, created.ID, UpdateInput{})
+	if err != nil || noop.Title != newTitle {
+		t.Fatalf("no-op Update = %+v, %v", noop, err)
+	}
+	stAfter, err := loadHelperState(statePath)
+	if err != nil {
+		t.Fatalf("loadHelperState: %v", err)
+	}
+	for _, method := range stAfter.Calls[callsBefore:] {
+		if method == "rename_task" || method == "defer" {
+			t.Fatalf("no-op Update unexpectedly called %q", method)
+		}
+	}
+
 	// Update unsupported fields
 	desc := "desc"
 	st := StatusBlocked
@@ -660,6 +685,7 @@ func TestCommandProtocolV1Lifecycle(t *testing.T) {
 		{name: "status", input: UpdateInput{Status: &st}},
 		{name: "priority", input: UpdateInput{Priority: &prio}},
 		{name: "assignee", input: UpdateInput{Assignee: &assignee}},
+		{name: "clear_defer", input: UpdateInput{ClearDefer: true}},
 	} {
 		t.Run("unsupported_update_"+tc.name, func(t *testing.T) {
 			if _, err := workerA.Update(ctx, created.ID, tc.input); !errors.Is(err, ErrUnsupported) {
@@ -747,6 +773,12 @@ func TestCommandProtocolV1Lifecycle(t *testing.T) {
 	got, err = workerA.Get(ctx, created.ID)
 	if err != nil || got.Status != StatusClosed {
 		t.Fatalf("expected closed task, got %+v, %v", got, err)
+	}
+
+	// List with StatusClosed in Statuses returns closed tasks without IncludeClosed.
+	closedList, err := workerA.List(ctx, ListQuery{Statuses: []Status{StatusClosed}})
+	if err != nil || len(closedList) != 1 || closedList[0].ID != created.ID {
+		t.Fatalf("List(StatusClosed) = %+v, %v", closedList, err)
 	}
 }
 

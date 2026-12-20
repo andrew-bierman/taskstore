@@ -58,6 +58,7 @@ type tkFrontmatter struct {
 }
 
 func parseTKShow(raw string) (Task, []Comment, error) {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
 	const sep = "---\n"
 	idx := strings.Index(raw, sep)
 	if idx == -1 {
@@ -160,7 +161,7 @@ func (t *TK) Capabilities(ctx context.Context) (Capabilities, error) {
 // List returns tasks across ready, blocked, and (when IncludeClosed is true) closed tickets.
 func (t *TK) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	cmds := [][]string{{"ready"}, {"blocked"}}
-	if query.IncludeClosed {
+	if query.IncludeClosed || slices.Contains(query.Statuses, StatusClosed) {
 		cmds = append(cmds, []string{"closed", "--limit=1000"})
 	}
 	var ids []string
@@ -221,6 +222,9 @@ func (t *TK) Get(ctx context.Context, id string) (Task, error) {
 func (t *TK) Create(ctx context.Context, input CreateInput) (Task, error) {
 	if strings.TrimSpace(input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
+	}
+	if len(input.Metadata) > 0 {
+		return Task{}, fmt.Errorf("%w: tk CLI does not support metadata", ErrUnsupported)
 	}
 	args := []string{"create", input.Title}
 	if input.Description != "" {

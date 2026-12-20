@@ -30,6 +30,9 @@ type LostRaceError struct {
 
 // Error implements error.
 func (e *LostRaceError) Error() string {
+	if e.Owner == "" {
+		return fmt.Sprintf("lost race: task %s is not claimable", e.ID)
+	}
 	return fmt.Sprintf("lost race: task %s held by %q", e.ID, e.Owner)
 }
 

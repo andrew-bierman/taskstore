@@ -1,11 +1,13 @@
 package taskstore
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
+	"slices"
 	"strings"
 	"time"
 )
@@ -50,7 +52,7 @@ func (b *BRSQLite) run(ctx context.Context, args ...string) ([]byte, error) {
 		}
 		msg := strings.ToLower(strings.TrimSpace(string(stderr) + " " + string(stdout) + " " + err.Error()))
 		if isTransientBRLock(msg) && attempt < maxAttempts-1 && ctx.Err() == nil {
-			backoff := time.Duration(30*(1<<attempt)+rand.Intn(40)) * time.Millisecond
+			backoff := time.Duration(30*(1<<attempt)+rand.IntN(40)) * time.Millisecond
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -76,7 +78,7 @@ func mapBRError(msg string, err error) error {
 		return fmt.Errorf("%w: %s", ErrNotFound, msg)
 	case strings.Contains(msg, "already claimed") || strings.Contains(msg, "lost_race"):
 		return fmt.Errorf("%w: %s", ErrLostRace, msg)
-	case strings.Contains(msg, "not owner") || strings.Contains(msg, "assignee"):
+	case strings.Contains(msg, "not owner") || (strings.Contains(msg, "cannot close") && strings.Contains(msg, "assignee")):
 		return fmt.Errorf("%w: %s", ErrNotOwner, msg)
 	default:
 		return &AdapterError{Category: "br_cli", Cause: fmt.Errorf("%w: %s", err, strings.TrimSpace(msg))}
@@ -100,7 +102,7 @@ func (b *BRSQLite) Capabilities(ctx context.Context) (Capabilities, error) {
 // List returns tasks matching query from br list --json.
 func (b *BRSQLite) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	args := []string{"list", "--limit", "0"}
-	if query.IncludeClosed {
+	if query.IncludeClosed || slices.Contains(query.Statuses, StatusClosed) {
 		args = append(args, "--all")
 	}
 	out, err := b.run(ctx, args...)
@@ -148,6 +150,9 @@ func (b *BRSQLite) Create(ctx context.Context, input CreateInput) (Task, error) 
 	if strings.TrimSpace(input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
 	}
+	if len(input.Metadata) > 0 {
+		return Task{}, fmt.Errorf("%w: br-sqlite CLI does not support task metadata", ErrUnsupported)
+	}
 	args := []string{"create", input.Title}
 	if input.Description != "" {
 		args = append(args, "-d", input.Description)
@@ -180,6 +185,10 @@ func (b *BRSQLite) Create(ctx context.Context, input CreateInput) (Task, error) 
 
 // Update modifies mutable task fields via br update --json.
 func (b *BRSQLite) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
+	if input.Title == nil && input.Description == nil && input.Status == nil &&
+		input.Priority == nil && input.Assignee == nil && input.DeferUntil == nil && !input.ClearDefer {
+		return b.Get(ctx, id)
+	}
 	args := []string{"update", id}
 	if input.Title != nil {
 		args = append(args, "--title", *input.Title)
@@ -307,7 +316,7 @@ func (b *BRSQLite) Dependencies(ctx context.Context, id string) ([]DependencyRef
 		return nil, err
 	}
 	var raws []rawBeadsDep
-	if err := json.Unmarshal(bytesTrimSpace(out), &raws); err != nil {
+	if err := json.Unmarshal(bytes.TrimSpace(out), &raws); err != nil {
 		return nil, fmt.Errorf("parse br dep list: %w", err)
 	}
 	refs := make([]DependencyRef, 0, len(raws))
@@ -354,7 +363,7 @@ func (b *BRSQLite) Comments(ctx context.Context, id string) ([]Comment, error) {
 		return nil, err
 	}
 	var raws []rawBeadsComment
-	if err := json.Unmarshal(bytesTrimSpace(out), &raws); err != nil {
+	if err := json.Unmarshal(bytes.TrimSpace(out), &raws); err != nil {
 		return nil, fmt.Errorf("parse br comments: %w", err)
 	}
 	outComments := make([]Comment, 0, len(raws))
