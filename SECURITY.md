@@ -33,6 +33,18 @@ safely:
 - **NUL byte rejection:** `NewCommand` rejects any `Config.Command` element
   containing a NUL byte (`\x00`) with `ErrInvalidConfig`.
 
+### CLI Argument Boundary (CWE-88)
+
+- Although built-in CLI adapters (`br-sqlite`, `bd-dolt`, `tk`) execute
+  binaries directly via `os/exec` without shell interpolation, they pass task
+  fields (IDs, titles, descriptions, labels, and comment bodies) as CLI
+  arguments without an end-of-flags `--` separator.
+- A value starting with `-` may be interpreted as a flag by the underlying
+  tracker CLI (argument injection, CWE-88). Callers accepting untrusted input
+  should reject or sanitize leading `-` values before passing them to built-in
+  CLI adapters, or use the `command` adapter (which transports all task fields
+  as JSON over `stdin`).
+
 ### Subprocess Resource Bounds and Cleanup
 
 - **Output caps:** Subprocess `stdout` is bounded to **16 MiB** and `stderr` to
