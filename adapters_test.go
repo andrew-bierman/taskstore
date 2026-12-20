@@ -496,6 +496,7 @@ func TestTKEdgeCases(t *testing.T) {
 	wantCaps := Capabilities{
 		Dependencies: true,
 		ListComments: true,
+		Revision:     true,
 	}
 	if caps != wantCaps {
 		t.Fatalf("Capabilities = %+v, want %+v", caps, wantCaps)

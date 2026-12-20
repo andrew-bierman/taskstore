@@ -71,9 +71,10 @@ type helperIssue struct {
 }
 
 type helperState struct {
-	NextID int                     `json:"next_id"`
-	Issues map[string]*helperIssue `json:"issues"`
-	Calls  []string                `json:"calls"`
+	NextID   int                     `json:"next_id"`
+	Revision int                     `json:"revision"`
+	Issues   map[string]*helperIssue `json:"issues"`
+	Calls    []string                `json:"calls"`
 }
 
 func loadHelperState(path string) (*helperState, error) {
@@ -202,6 +203,13 @@ func runCommandHelper(args []string) int {
 			"atomic_claim":     true,
 			"cross_host_claim": false,
 		})
+	case "revision-raw":
+		raw := `""`
+		if len(args) > 1 {
+			raw = args[1]
+		}
+		fmt.Fprintf(os.Stdout, `{"version":%d,"result":%s}`+"\n", commandProtocolVersion, raw)
+		return 0
 	case "state":
 		if len(args) < 2 {
 			fmt.Fprintln(os.Stderr, "missing state file")
@@ -271,7 +279,14 @@ func runStatefulHelper(statePath string) int {
 			"mutable_labels":   true,
 			"dependencies":     false,
 			"list_comments":    false,
+			"revision":         true,
 		})
+
+	case "revision":
+		if code := save(); code != 0 {
+			return code
+		}
+		return writeHelperResult(fmt.Sprintf("rev-%d", st.Revision))
 
 	case "create_task":
 		var p struct {
@@ -282,6 +297,7 @@ func runStatefulHelper(statePath string) int {
 			return writeHelperError("invalid_params", err.Error())
 		}
 		st.NextID++
+		st.Revision++
 		id := fmt.Sprintf("ts-%d", st.NextID)
 		issue := &helperIssue{
 			ID:        id,
@@ -353,6 +369,7 @@ func runStatefulHelper(statePath string) int {
 		}
 		iss.Title = p.Title
 		iss.UpdatedAt = now
+		st.Revision++
 		if code := save(); code != 0 {
 			return code
 		}
@@ -375,6 +392,7 @@ func runStatefulHelper(statePath string) int {
 		iss.State = "deferred"
 		iss.DeferUntil = p.Until
 		iss.UpdatedAt = now
+		st.Revision++
 		if code := save(); code != 0 {
 			return code
 		}
@@ -398,6 +416,7 @@ func runStatefulHelper(statePath string) int {
 		iss.State = "in_progress"
 		iss.Assignee = req.Actor
 		iss.UpdatedAt = now
+		st.Revision++
 		if code := save(); code != 0 {
 			return code
 		}
@@ -421,6 +440,7 @@ func runStatefulHelper(statePath string) int {
 		iss.State = "open"
 		iss.Assignee = ""
 		iss.UpdatedAt = now
+		st.Revision++
 		if code := save(); code != 0 {
 			return code
 		}
@@ -466,6 +486,7 @@ func runStatefulHelper(statePath string) int {
 		iss.State = "closed"
 		iss.CloseReason = p.Reason
 		iss.UpdatedAt = now
+		st.Revision++
 		if code := save(); code != 0 {
 			return code
 		}
@@ -503,6 +524,7 @@ func runStatefulHelper(statePath string) int {
 		}
 		iss.Labels = labels
 		iss.UpdatedAt = now
+		st.Revision++
 		if code := save(); code != 0 {
 			return code
 		}
@@ -522,6 +544,7 @@ func runStatefulHelper(statePath string) int {
 		}
 		iss.Comments = append(iss.Comments, helperComment{Actor: req.Actor, Body: p.Body})
 		iss.UpdatedAt = now
+		st.Revision++
 		if code := save(); code != 0 {
 			return code
 		}
@@ -562,6 +585,7 @@ func runStatefulHelper(statePath string) int {
 		}
 		iss.Metadata[p.Key] = p.Value
 		iss.UpdatedAt = now
+		st.Revision++
 		if code := save(); code != 0 {
 			return code
 		}
@@ -636,6 +660,7 @@ func TestCommandProtocolV1Lifecycle(t *testing.T) {
 		MutableLabels:  true,
 		Dependencies:   false,
 		ListComments:   false,
+		Revision:       true,
 	}
 	if caps != wantCaps {
 		t.Fatalf("unexpected capabilities: got %+v, want %+v", caps, wantCaps)
