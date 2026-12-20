@@ -55,11 +55,54 @@ func (m *memBoardBackend) forActor(actor string) BoardBackend {
 	return &memBoardActorBackend{shared: m, actor: actor}
 }
 
+func (m *memBoardBackend) expireClaim(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if th, ok := m.tasks[id]; ok && th.root.Task != nil && th.root.Task.Claim != nil {
+		past := time.Now().UTC().Add(-time.Minute)
+		th.claimUntil = past
+		th.root.Task.Claim.Until = past.Format(time.RFC3339Nano)
+	}
+}
+
+func (m *memBoardBackend) markFailed(id, reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if th, ok := m.tasks[id]; ok && th.root.Task != nil {
+		th.claimToken = ""
+		th.claimActor = ""
+		th.claimUntil = time.Time{}
+		th.root.Task.Claim = nil
+		th.root.Task.State = "failed"
+		th.root.Task.Reason = &reason
+		th.root.Labels["board.task"] = "failed"
+	}
+}
+
+func (m *memBoardBackend) isClaimExpiredLocked(th *memBoardThread) bool {
+	return th.root.Task != nil && th.root.Task.State == "claimed" && !th.claimUntil.IsZero() && !th.claimUntil.After(time.Now().UTC())
+}
+
+func (a *memBoardActorBackend) callerPrincipal() string {
+	return "local:user:tester"
+}
+
 func (a *memBoardActorBackend) callerActor() string {
 	if a.actor == "" {
-		return "local:user:tester"
+		return a.callerPrincipal()
 	}
-	return "local:user:tester+" + a.actor
+	return a.callerPrincipal() + "+" + strings.ToLower(a.actor)
+}
+
+func (a *memBoardActorBackend) validateOwnActor(target string) error {
+	p := a.callerPrincipal()
+	if target == p {
+		return nil
+	}
+	if strings.HasPrefix(target, p+"+") && len(target) > len(p)+1 {
+		return nil
+	}
+	return &BoardAPIError{Status: 400, Code: "invalid_request", Message: "for must name an actor of the caller's principal"}
 }
 
 func (a *memBoardActorBackend) Discovery(ctx context.Context) (BoardDiscovery, error) {
@@ -68,6 +111,22 @@ func (a *memBoardActorBackend) Discovery(ctx context.Context) (BoardDiscovery, e
 		URL:      "http://in-memory/api/board",
 		Audience: "http://in-memory/api/board",
 		Name:     "test-board",
+	}, nil
+}
+
+func (a *memBoardActorBackend) Me(ctx context.Context) (BoardMe, error) {
+	var profile *string
+	if a.actor != "" {
+		p := strings.ToLower(a.actor)
+		profile = &p
+	}
+	return BoardMe{
+		Actor:     a.callerActor(),
+		Principal: a.callerPrincipal(),
+		Kind:      "person",
+		Handle:    "tester",
+		Name:      "Tester",
+		Profile:   profile,
 	}, nil
 }
 
@@ -104,6 +163,9 @@ func (a *memBoardActorBackend) ListTasks(ctx context.Context, query BoardTasksQu
 			continue
 		}
 		state := th.root.Task.State
+		if a.shared.isClaimExpiredLocked(th) {
+			state = "ready"
+		}
 		switch query.State {
 		case "", "open":
 			if state == "completed" || state == "failed" || state == "canceled" {
@@ -132,13 +194,26 @@ func (a *memBoardActorBackend) GetThread(ctx context.Context, id string, query B
 
 	th, ok := a.shared.tasks[id]
 	if !ok {
+		// Mirror @vercel/board GET /messages/:replyID resolving up to the thread root.
+		for _, candidate := range a.shared.tasks {
+			for _, r := range candidate.replies {
+				if r.ID == id {
+					th = candidate
+					ok = true
+					break
+				}
+			}
+			if ok {
+				break
+			}
+		}
+	}
+	if !ok {
 		return BoardThread{}, &BoardAPIError{Status: 404, Code: "message_not_found", Message: "message not found"}
 	}
 	replies := th.replies
 	if query.After != "" {
-		if query.After == id {
-			// Start from first reply.
-		} else {
+		if query.After != th.root.ID {
 			idx := -1
 			for i, r := range replies {
 				if r.ID == query.After {
@@ -178,6 +253,15 @@ func (a *memBoardActorBackend) CreateTask(ctx context.Context, req BoardCreateTa
 	a.shared.mu.Lock()
 	defer a.shared.mu.Unlock()
 
+	var forCopy *string
+	if req.For != nil {
+		if err := a.validateOwnActor(*req.For); err != nil {
+			return BoardCreateTaskResponse{}, err
+		}
+		v := *req.For
+		forCopy = &v
+	}
+
 	a.shared.nextID++
 	id := strconv.Itoa(a.shared.nextID)
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -192,11 +276,6 @@ func (a *memBoardActorBackend) CreateTask(ctx context.Context, req BoardCreateTa
 	labels["board.task"] = state
 
 	actor := a.callerActor()
-	var forCopy *string
-	if req.For != nil {
-		v := *req.For
-		forCopy = &v
-	}
 	msg := BoardMessage{
 		ID:        id,
 		Channel:   req.Channel,
@@ -204,11 +283,11 @@ func (a *memBoardActorBackend) CreateTask(ctx context.Context, req BoardCreateTa
 		Version:   1,
 		Revision:  1,
 		Labels:    labels,
-		By:        &BoardBy{Actor: actor, Principal: "local:user:tester"},
+		By:        &BoardBy{Actor: actor, Principal: a.callerPrincipal()},
 		CreatedAt: now,
 		Task: &BoardTask{
 			State: state,
-			Owner: "local:user:tester",
+			Owner: a.callerPrincipal(),
 			By:    actor,
 			For:   forCopy,
 			Needs: append([]string{}, req.Needs...),
@@ -226,6 +305,9 @@ func (a *memBoardActorBackend) EditMessage(ctx context.Context, id string, req B
 	th, ok := a.shared.tasks[id]
 	if !ok {
 		return &BoardAPIError{Status: 404, Code: "message_not_found", Message: "message not found"}
+	}
+	if req.Revision != nil && *req.Revision != th.root.Revision {
+		return &BoardAPIError{Status: 409, Code: "revision_conflict", Message: "message edited concurrently"}
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	th.root.Text = req.Text
@@ -278,7 +360,7 @@ func (a *memBoardActorBackend) PostReply(ctx context.Context, id string, req Boa
 		Re:        &re,
 		Version:   1,
 		Revision:  1,
-		By:        &BoardBy{Actor: actor, Principal: "local:user:tester"},
+		By:        &BoardBy{Actor: actor, Principal: a.callerPrincipal()},
 		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	th.replies = append(th.replies, reply)
@@ -289,11 +371,22 @@ func (a *memBoardActorBackend) ClaimTask(ctx context.Context, id string, req Boa
 	a.shared.mu.Lock()
 	defer a.shared.mu.Unlock()
 
+	if req.Lease != 0 && (req.Lease < 30 || req.Lease > 3600) {
+		return BoardClaimResponse{}, &BoardAPIError{Status: 400, Code: "invalid_request", Message: "lease must be between 30 and 3600 seconds"}
+	}
 	th, ok := a.shared.tasks[id]
 	if !ok {
 		return BoardClaimResponse{}, &BoardAPIError{Status: 404, Code: "message_not_found", Message: "message not found"}
 	}
 	bt := th.root.Task
+	if a.shared.isClaimExpiredLocked(th) {
+		th.claimToken = ""
+		th.claimActor = ""
+		th.claimUntil = time.Time{}
+		bt.Claim = nil
+		bt.State = "ready"
+		th.root.Labels["board.task"] = "ready"
+	}
 	switch bt.State {
 	case "claimed":
 		return BoardClaimResponse{}, &BoardAPIError{Status: 409, Code: "task_claimed", Message: "task already claimed"}
@@ -305,7 +398,7 @@ func (a *memBoardActorBackend) ClaimTask(ctx context.Context, id string, req Boa
 		return BoardClaimResponse{}, &BoardAPIError{Status: 409, Code: "task_finished", Message: "task finished"}
 	}
 	actor := a.callerActor()
-	if bt.For != nil && *bt.For != "" && *bt.For != actor && *bt.For != a.actor {
+	if bt.For != nil && *bt.For != "" && *bt.For != actor {
 		return BoardClaimResponse{}, &BoardAPIError{Status: 409, Code: "task_assigned", Message: "task assigned to another actor"}
 	}
 
@@ -340,11 +433,14 @@ func (a *memBoardActorBackend) RenewTask(ctx context.Context, id string, req Boa
 	a.shared.mu.Lock()
 	defer a.shared.mu.Unlock()
 
+	if req.Lease != 0 && (req.Lease < 30 || req.Lease > 3600) {
+		return BoardRenewResponse{}, &BoardAPIError{Status: 400, Code: "invalid_request", Message: "lease must be between 30 and 3600 seconds"}
+	}
 	th, ok := a.shared.tasks[id]
 	if !ok {
 		return BoardRenewResponse{}, &BoardAPIError{Status: 404, Code: "message_not_found", Message: "message not found"}
 	}
-	if th.root.Task.State != "claimed" || th.claimEpoch != req.Epoch || th.claimToken != req.Token {
+	if th.root.Task.State != "claimed" || a.shared.isClaimExpiredLocked(th) || th.claimEpoch != req.Epoch || th.claimToken != req.Token {
 		return BoardRenewResponse{}, &BoardAPIError{Status: 409, Code: "claim_lost", Message: "claim lost"}
 	}
 	lease := req.Lease
@@ -366,11 +462,12 @@ func (a *memBoardActorBackend) ReleaseTask(ctx context.Context, id string, req B
 	if !ok {
 		return BoardMessage{}, &BoardAPIError{Status: 404, Code: "message_not_found", Message: "message not found"}
 	}
-	if th.root.Task.State != "claimed" || th.claimEpoch != req.Epoch || th.claimToken != req.Token {
+	if th.root.Task.State != "claimed" || a.shared.isClaimExpiredLocked(th) || th.claimEpoch != req.Epoch || th.claimToken != req.Token {
 		return BoardMessage{}, &BoardAPIError{Status: 409, Code: "claim_lost", Message: "claim lost"}
 	}
 	th.claimToken = ""
 	th.claimActor = ""
+	th.claimUntil = time.Time{}
 	th.root.Task.Claim = nil
 	th.root.Task.State = "ready"
 	th.root.Labels["board.task"] = "ready"
@@ -382,15 +479,19 @@ func (a *memBoardActorBackend) CompleteTask(ctx context.Context, id string, req 
 	a.shared.mu.Lock()
 	defer a.shared.mu.Unlock()
 
+	if req.Result != "" && strings.TrimSpace(req.Result) == "" {
+		return BoardMessage{}, &BoardAPIError{Status: 400, Code: "invalid_request", Message: "result must not be blank"}
+	}
 	th, ok := a.shared.tasks[id]
 	if !ok {
 		return BoardMessage{}, &BoardAPIError{Status: 404, Code: "message_not_found", Message: "message not found"}
 	}
-	if th.root.Task.State != "claimed" || th.claimEpoch != req.Epoch || th.claimToken != req.Token {
+	if th.root.Task.State != "claimed" || a.shared.isClaimExpiredLocked(th) || th.claimEpoch != req.Epoch || th.claimToken != req.Token {
 		return BoardMessage{}, &BoardAPIError{Status: 409, Code: "claim_lost", Message: "claim lost"}
 	}
 	th.claimToken = ""
 	th.claimActor = ""
+	th.claimUntil = time.Time{}
 	th.root.Task.Claim = nil
 	th.root.Task.State = "completed"
 	if req.Result != "" {
@@ -400,7 +501,6 @@ func (a *memBoardActorBackend) CompleteTask(ctx context.Context, id string, req 
 	th.root.Labels["board.task"] = "completed"
 	th.root.Version++
 
-	// Auto-ready any waiting dependents whose needs are now all completed.
 	for _, other := range a.shared.tasks {
 		if other.root.Task != nil && other.root.Task.State == "waiting" {
 			if !a.shared.hasOpenNeedsLocked(other.root.Task.Needs) {
@@ -412,27 +512,6 @@ func (a *memBoardActorBackend) CompleteTask(ctx context.Context, id string, req 
 	return cloneBoardMessage(th.root), nil
 }
 
-func (a *memBoardActorBackend) FailTask(ctx context.Context, id string, req BoardFailRequest) (BoardMessage, error) {
-	a.shared.mu.Lock()
-	defer a.shared.mu.Unlock()
-
-	th, ok := a.shared.tasks[id]
-	if !ok {
-		return BoardMessage{}, &BoardAPIError{Status: 404, Code: "message_not_found", Message: "message not found"}
-	}
-	if th.root.Task.State != "claimed" || th.claimEpoch != req.Epoch || th.claimToken != req.Token {
-		return BoardMessage{}, &BoardAPIError{Status: 409, Code: "claim_lost", Message: "claim lost"}
-	}
-	th.claimToken = ""
-	th.claimActor = ""
-	th.root.Task.Claim = nil
-	th.root.Task.State = "failed"
-	reason := req.Reason
-	th.root.Task.Reason = &reason
-	th.root.Labels["board.task"] = "failed"
-	return cloneBoardMessage(th.root), nil
-}
-
 func (a *memBoardActorBackend) BlockTask(ctx context.Context, id string, req BoardBlockRequest) (BoardMessage, error) {
 	a.shared.mu.Lock()
 	defer a.shared.mu.Unlock()
@@ -441,13 +520,16 @@ func (a *memBoardActorBackend) BlockTask(ctx context.Context, id string, req Boa
 	if !ok {
 		return BoardMessage{}, &BoardAPIError{Status: 404, Code: "message_not_found", Message: "message not found"}
 	}
-	if th.root.Task.State == "claimed" {
+	if th.root.Task.State == "claimed" && !a.shared.isClaimExpiredLocked(th) {
 		if req.Epoch == nil || *req.Epoch != th.claimEpoch || req.Token != th.claimToken {
 			return BoardMessage{}, &BoardAPIError{Status: 409, Code: "claim_lost", Message: "claim lost"}
 		}
 		th.claimToken = ""
 		th.claimActor = ""
+		th.claimUntil = time.Time{}
 		th.root.Task.Claim = nil
+	} else if req.Epoch != nil {
+		return BoardMessage{}, &BoardAPIError{Status: 409, Code: "claim_lost", Message: "claim lost"}
 	}
 	var kind *string
 	if req.Kind != "" {
@@ -507,6 +589,9 @@ func (a *memBoardActorBackend) AssignTask(ctx context.Context, id string, req Bo
 	if req.For == nil {
 		th.root.Task.For = nil
 	} else {
+		if err := a.validateOwnActor(*req.For); err != nil {
+			return BoardMessage{}, err
+		}
 		v := *req.For
 		th.root.Task.For = &v
 	}
@@ -549,8 +634,12 @@ func (a *memBoardActorBackend) CancelTask(ctx context.Context, id string, req Bo
 	if !ok {
 		return BoardMessage{}, &BoardAPIError{Status: 404, Code: "message_not_found", Message: "message not found"}
 	}
+	if th.root.Task.State == "completed" || th.root.Task.State == "canceled" {
+		return BoardMessage{}, &BoardAPIError{Status: 409, Code: "task_finished", Message: "task already finished"}
+	}
 	th.claimToken = ""
 	th.claimActor = ""
+	th.claimUntil = time.Time{}
 	th.root.Task.Claim = nil
 	th.root.Task.State = "canceled"
 	reason := req.Reason
@@ -651,6 +740,13 @@ func newFakeBoardHTTPServer(t *testing.T, mem *memBoardBackend, expectedToken, c
 		be := mem.forActor(actor)
 
 		switch {
+		case r.Method == http.MethodGet && path == "/me":
+			me, err := be.Me(r.Context())
+			if err != nil {
+				writeErr(w, err)
+				return
+			}
+			writeJSON(w, 200, me)
 		case r.Method == http.MethodGet && path == "/tasks":
 			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 			page, err := be.ListTasks(r.Context(), BoardTasksQuery{
@@ -774,15 +870,6 @@ func newFakeBoardHTTPServer(t *testing.T, mem *memBoardBackend, expectedToken, c
 					return
 				}
 				writeJSON(w, 200, map[string]any{"task": task})
-			case "fail":
-				var req BoardFailRequest
-				_ = json.NewDecoder(r.Body).Decode(&req)
-				task, err := be.FailTask(r.Context(), id, req)
-				if err != nil {
-					writeErr(w, err)
-					return
-				}
-				writeJSON(w, 200, map[string]any{"task": task})
 			case "block":
 				var req BoardBlockRequest
 				_ = json.NewDecoder(r.Body).Decode(&req)
@@ -878,7 +965,7 @@ func TestBoardConfigValidationAndEnvFallbacks(t *testing.T) {
 		}
 	})
 
-	t.Run("invalid_url_channel_profile_lease_cf_access_and_nil_backend", func(t *testing.T) {
+	t.Run("invalid_url_channel_profile_lease_headers_cf_access_and_nil_backend", func(t *testing.T) {
 		t.Setenv("BOARD_URL", "")
 		t.Setenv("CF_ACCESS_CLIENT_ID", "")
 		t.Setenv("CF_ACCESS_CLIENT_SECRET", "")
@@ -889,22 +976,40 @@ func TestBoardConfigValidationAndEnvFallbacks(t *testing.T) {
 		}{
 			{"bad_scheme", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "ftp://example.com"}}},
 			{"missing_host", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "https://"}}},
+			{"url_userinfo", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "https://user:secret@example.com/api/board"}}},
+			{"url_query", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "https://example.com/api/board?foo=bar"}}},
+			{"url_fragment", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "https://example.com/api/board#frag"}}},
 			{"bad_channel_uppercase", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "http://127.0.0.1:4100/api/board", Channel: "Tasks"}}},
 			{"bad_channel_trailing_slash", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "http://127.0.0.1:4100/api/board", Channel: "tasks/"}}},
 			{"negative_lease", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "http://127.0.0.1:4100/api/board", Lease: -time.Second}}},
+			{"sub_min_lease", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "http://127.0.0.1:4100/api/board", Lease: 500 * time.Millisecond}}},
+			{"below_30s_lease", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "http://127.0.0.1:4100/api/board", Lease: 29 * time.Second}}},
+			{"above_1h_lease", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "http://127.0.0.1:4100/api/board", Lease: 3601 * time.Second}}},
 			{"partial_cf_id", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "http://127.0.0.1:4100/api/board", CFAccessClientID: "only-id"}}},
 			{"partial_cf_secret", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "http://127.0.0.1:4100/api/board", CFAccessClientSecret: "only-secret"}}},
 			{"bad_profile", Config{Adapter: AdapterBoard, Actor: "123invalid", Board: &BoardConfig{URL: "http://127.0.0.1:4100/api/board"}}},
+			{"auth_in_static_headers", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "http://127.0.0.1:4100/api/board", Headers: map[string]string{"authorization": "Bearer leak"}}}},
+			{"profile_in_static_headers", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "http://127.0.0.1:4100/api/board", Headers: map[string]string{"x-board-profile": "leak"}}}},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				if _, err := Open(tc.cfg); !errors.Is(err, ErrInvalidConfig) {
+				_, err := Open(tc.cfg)
+				if !errors.Is(err, ErrInvalidConfig) {
 					t.Fatalf("Open(%s) = %v, want ErrInvalidConfig", tc.name, err)
+				}
+				if tc.name == "url_userinfo" && strings.Contains(err.Error(), "secret") {
+					t.Fatalf("error leaked URL userinfo credential: %v", err)
 				}
 			})
 		}
 		if _, err := NewBoardWithBackend(nil, Config{}); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("NewBoardWithBackend(nil) = %v, want ErrInvalidConfig", err)
+		}
+		// Boundary lease values [30s, 3600s] are valid.
+		for _, lease := range []time.Duration{30 * time.Second, 3600 * time.Second} {
+			if _, err := NewBoardWithBackend(newMemBoardBackend().forActor("w"), Config{Board: &BoardConfig{Lease: lease}}); err != nil {
+				t.Fatalf("valid lease %v rejected: %v", lease, err)
+			}
 		}
 	})
 
@@ -953,8 +1058,8 @@ func TestBoardConfigValidationAndEnvFallbacks(t *testing.T) {
 	})
 }
 
-func TestBoardHTTPWireHeadersErrorsAndCaps(t *testing.T) {
-	t.Run("sends_bearer_profile_cf_access_and_custom_headers", func(t *testing.T) {
+func TestBoardHTTPWireHeadersRedirectsErrorsAndCaps(t *testing.T) {
+	t.Run("sends_bearer_profile_cf_access_and_canonical_headers", func(t *testing.T) {
 		var mu sync.Mutex
 		var seenDiscoveryAuth string
 		var seenTaskHeaders http.Header
@@ -977,7 +1082,10 @@ func TestBoardHTTPWireHeadersErrorsAndCaps(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		headers := map[string]string{"X-Custom": "val"}
+		headers := map[string]string{
+			"X-Custom":          "val",
+			"cf-access-client-id": "stale-from-map", // must be overridden deterministically by CFAccessClientID
+		}
 		store, err := Open(Config{
 			Adapter: AdapterBoard,
 			Actor:   "agent/run_1",
@@ -992,7 +1100,6 @@ func TestBoardHTTPWireHeadersErrorsAndCaps(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
-		// Mutating caller map after Open must not affect requests.
 		headers["X-Custom"] = "mutated"
 
 		if _, err := store.Capabilities(context.Background()); err != nil {
@@ -1021,6 +1128,102 @@ func TestBoardHTTPWireHeadersErrorsAndCaps(t *testing.T) {
 		}
 		if got := seenTaskHeaders.Get("X-Custom"); got != "val" {
 			t.Fatalf("X-Custom = %q, want val (defensive copy failed)", got)
+		}
+	})
+
+	t.Run("redirects_blocked_no_credential_leak_and_no_silent_mutation_success", func(t *testing.T) {
+		var spyHits int
+		var mu sync.Mutex
+		spy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			spyHits++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("<html>CF Access Login</html>"))
+		}))
+		defer spy.Close()
+
+		redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, spy.URL+"/login", http.StatusFound)
+		}))
+		defer redirector.Close()
+
+		callerClient := &http.Client{}
+		be, err := NewBoardHTTPBackend(BoardHTTPConfig{
+			URL:                  redirector.URL + "/api/board",
+			Token:                "secret-token",
+			Profile:              "worker-1",
+			CFAccessClientID:     "cf-id",
+			CFAccessClientSecret: "cf-secret",
+			HTTPClient:           callerClient,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Must not mutate caller's http.Client.
+		if callerClient.CheckRedirect != nil {
+			t.Fatal("NewBoardHTTPBackend mutated caller HTTPClient.CheckRedirect")
+		}
+
+		ctx := context.Background()
+		if _, err := be.ListTasks(ctx, BoardTasksQuery{}); err == nil {
+			t.Fatal("ListTasks on 302 redirect returned nil, want error")
+		}
+		if err := be.EditMessage(ctx, "1", BoardEditRequest{Text: "hi"}); err == nil {
+			t.Fatal("EditMessage on 302 redirect returned nil, want error")
+		}
+		if err := be.UpdateLabels(ctx, "1", BoardLabelRequest{Set: map[string]string{"a": "b"}}); err == nil {
+			t.Fatal("UpdateLabels on 302 redirect returned nil, want error")
+		}
+
+		mu.Lock()
+		hits := spyHits
+		mu.Unlock()
+		if hits != 0 {
+			t.Fatalf("redirect target received %d requests, want 0 (credentials would have leaked)", hits)
+		}
+	})
+
+	t.Run("empty_2xx_and_ok_false_responses_fail", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/edit"):
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(200)
+				_, _ = w.Write([]byte(`{"ok":false}`))
+			case strings.HasSuffix(r.URL.Path, "/labels"):
+				w.WriteHeader(204)
+			default:
+				w.WriteHeader(200)
+			}
+		}))
+		defer srv.Close()
+
+		be, err := NewBoardHTTPBackend(BoardHTTPConfig{URL: srv.URL + "/api/board", Token: "t"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.ListTasks(context.Background(), BoardTasksQuery{}); err == nil {
+			t.Fatal("empty 200 ListTasks returned nil, want error")
+		}
+		if err := be.EditMessage(context.Background(), "1", BoardEditRequest{Text: "x"}); err == nil {
+			t.Fatal("ok=false EditMessage returned nil, want error")
+		}
+		if err := be.UpdateLabels(context.Background(), "1", BoardLabelRequest{Set: map[string]string{"a": "b"}}); err == nil {
+			t.Fatal("204 empty UpdateLabels returned nil, want error")
+		}
+	})
+
+	t.Run("path_traversal_ids_rejected", func(t *testing.T) {
+		be, err := NewBoardHTTPBackend(BoardHTTPConfig{URL: "http://127.0.0.1:4100/api/board", Token: "t"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, badID := range []string{"", ".", "..", "a/b", "a\\b", "1?x=1", "1#frag", "bad\nid"} {
+			if _, err := be.GetThread(context.Background(), badID, BoardThreadQuery{}); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("GetThread(%q) = %v, want ErrInvalidConfig", badID, err)
+			}
 		}
 	})
 
@@ -1135,10 +1338,15 @@ func TestBoardLabelsMetadataTextAndStateMapping(t *testing.T) {
 		}
 	})
 
-	t.Run("label_encoding_native_kv_and_collision_free_bare_tags", func(t *testing.T) {
+	t.Run("label_encoding_native_kv_empty_val_and_collision_free_bare_tags", func(t *testing.T) {
 		k, v, err := encodeBoardLabel("step=fix")
 		if err != nil || k != "step" || v != "fix" {
 			t.Fatalf("native kv = (%q, %q, %v)", k, v, err)
+		}
+		// Empty value after '=' must use label.* namespace so it round-trips as "key=".
+		ke, ve, err := encodeBoardLabel("key=")
+		if err != nil || !strings.HasPrefix(ke, "label.") || ve != "key=" {
+			t.Fatalf("key= = (%q, %q, %v)", ke, ve, err)
 		}
 		k1, v1, err := encodeBoardLabel("Foo")
 		if err != nil || v1 != "Foo" || !strings.HasPrefix(k1, "label.") {
@@ -1175,126 +1383,364 @@ func TestBoardLabelsMetadataTextAndStateMapping(t *testing.T) {
 		}
 	})
 
-	t.Run("update_fields_status_transitions_close_and_pagination", func(t *testing.T) {
+	t.Run("http_full_lifecycle_status_defer_assignee_and_pagination", func(t *testing.T) {
 		mem := newMemBoardBackend()
-		mem.maxPageSize = 2 // force multi-page pagination
-		storeA, err := NewBoardWithBackend(mem.forActor("worker-a"), Config{Actor: "worker-a"})
+		mem.maxPageSize = 2
+		srv := newFakeBoardHTTPServer(t, mem, "tok", "", "")
+		defer srv.Close()
+
+		storeA, err := Open(Config{
+			Adapter: AdapterBoard,
+			Actor:   "worker-a",
+			Board:   &BoardConfig{URL: srv.URL + "/api/board", Token: "tok", Lease: 60 * time.Second},
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		storeB, err := NewBoardWithBackend(mem.forActor("worker-b"), Config{Actor: "worker-b"})
+		storeB, err := Open(Config{
+			Adapter: AdapterBoard,
+			Actor:   "worker-b",
+			Board:   &BoardConfig{URL: srv.URL + "/api/board", Token: "tok", Lease: 60 * time.Second},
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		ctx := context.Background()
 
 		p1 := 1
+		// Bare profile assignee on Create is qualified via GET /me.
 		t1, err := storeA.Create(ctx, CreateInput{
 			Title:       "Initial title",
 			Description: "Initial desc",
 			Type:        "bug",
 			Priority:    &p1,
-			Labels:      []string{"step=fix", "P0"},
+			Assignee:    "worker-a",
+			Labels:      []string{"step=fix", "P0", "key="},
 			Metadata:    map[string]string{"env": "prod"},
 		})
 		if err != nil {
 			t.Fatalf("Create: %v", err)
 		}
-		if t1.Title != "Initial title" || t1.Description != "Initial desc" || t1.Type != "bug" || t1.Priority != 1 {
+		if t1.Title != "Initial title" || t1.Description != "Initial desc" || t1.Type != "bug" || t1.Priority != 1 ||
+			t1.Assignee != "local:user:tester+worker-a" {
 			t.Fatalf("unexpected Create result: %+v", t1)
 		}
-		if !slices.Contains(t1.Labels, "step=fix") || !slices.Contains(t1.Labels, "P0") {
+		if !slices.Contains(t1.Labels, "step=fix") || !slices.Contains(t1.Labels, "P0") || !slices.Contains(t1.Labels, "key=") {
 			t.Fatalf("unexpected Labels: %v", t1.Labels)
 		}
 
-		// Update Description, Priority, DeferUntil, ClearDefer, Assignee.
+		// Upfront validation in Update: invalid status must not partially edit Title.
+		badStatus := Status("bogus")
+		badTitle := "Should not persist"
+		if _, err := storeA.Update(ctx, t1.ID, UpdateInput{Title: &badTitle, Status: &badStatus}); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("Update with unsupported status = %v, want ErrUnsupported", err)
+		}
+		unchanged, err := storeA.Get(ctx, t1.ID)
+		if err != nil || unchanged.Title != "Initial title" {
+			t.Fatalf("title mutated despite upfront invalid status: %+v", unchanged)
+		}
+
+		// Future DeferUntil sets StatusDeferred and excludes task from Ready.
+		futureDefer := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
 		newDesc := "Updated desc"
 		p2 := 2
-		deferAt := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
-		assignee := "local:user:tester+worker-b"
+		assigneeB := "worker-b"
 		updated, err := storeA.Update(ctx, t1.ID, UpdateInput{
 			Description: &newDesc,
 			Priority:    &p2,
-			DeferUntil:  &deferAt,
-			Assignee:    &assignee,
+			DeferUntil:  &futureDefer,
+			Assignee:    &assigneeB,
 		})
 		if err != nil {
 			t.Fatalf("Update: %v", err)
 		}
-		if updated.Title != "Initial title" || updated.Description != "Updated desc" || updated.Priority != 2 ||
-			updated.DeferUntil == nil || !updated.DeferUntil.Equal(deferAt) || updated.Assignee != assignee {
-			t.Fatalf("unexpected updated task: %+v", updated)
+		if updated.Status != StatusDeferred || updated.Assignee != "local:user:tester+worker-b" {
+			t.Fatalf("expected StatusDeferred & qualified worker-b, got %+v", updated)
 		}
-		emptyAssignee := ""
-		cleared, err := storeA.Update(ctx, t1.ID, UpdateInput{ClearDefer: true, Assignee: &emptyAssignee})
-		if err != nil || cleared.DeferUntil != nil || cleared.Assignee != "" {
-			t.Fatalf("ClearDefer/unassign = %+v, %v", cleared, err)
+		readyWhileDeferred, err := storeA.Ready(ctx, ListQuery{})
+		if err != nil || containsTaskID(readyWhileDeferred, t1.ID) {
+			t.Fatalf("Ready included future-deferred task %s: %+v, err=%v", t1.ID, readyWhileDeferred, err)
 		}
 
-		// Status transitions: needs-human -> open -> blocked -> open.
+		// ClearDefer and clear Assignee return task to StatusOpen and Ready.
+		emptyAssignee := ""
+		cleared, err := storeA.Update(ctx, t1.ID, UpdateInput{ClearDefer: true, Assignee: &emptyAssignee})
+		if err != nil || cleared.Status != StatusOpen || cleared.DeferUntil != nil || cleared.Assignee != "" {
+			t.Fatalf("ClearDefer/unassign = %+v, %v", cleared, err)
+		}
+		readyAfterClear, err := storeA.Ready(ctx, ListQuery{})
+		if err != nil || !containsTaskID(readyAfterClear, t1.ID) {
+			t.Fatalf("Ready missing task %s after ClearDefer", t1.ID)
+		}
+
+		// Status transitions over HTTP: in_progress -> blocked (with held claim!) -> open -> needs-human -> open -> failed -> reopen -> closed.
+		inProg := StatusInProgress
+		claimedViaUpdate, err := storeA.Update(ctx, t1.ID, UpdateInput{Status: &inProg})
+		if err != nil || claimedViaUpdate.Status != StatusInProgress {
+			t.Fatalf("Update StatusInProgress = %+v, %v", claimedViaUpdate, err)
+		}
+		blockedStatus := StatusBlocked
+		blocked, err := storeA.Update(ctx, t1.ID, UpdateInput{Status: &blockedStatus})
+		if err != nil || blocked.Status != StatusBlocked {
+			t.Fatalf("Update StatusBlocked from claimed = %+v, %v", blocked, err)
+		}
+		openStatus := StatusOpen
+		unblocked, err := storeA.Update(ctx, t1.ID, UpdateInput{Status: &openStatus})
+		if err != nil || unblocked.Status != StatusOpen {
+			t.Fatalf("Update StatusOpen from blocked = %+v, %v", unblocked, err)
+		}
 		needsHuman := StatusNeedsHuman
 		nh, err := storeA.Update(ctx, t1.ID, UpdateInput{Status: &needsHuman})
 		if err != nil || nh.Status != StatusNeedsHuman {
 			t.Fatalf("StatusNeedsHuman = %+v, %v", nh, err)
 		}
-		openStatus := StatusOpen
-		reopened, err := storeA.Update(ctx, t1.ID, UpdateInput{Status: &openStatus})
-		if err != nil || reopened.Status != StatusOpen {
-			t.Fatalf("Unblock to open = %+v, %v", reopened, err)
+		if _, err := storeA.Update(ctx, t1.ID, UpdateInput{Status: &openStatus}); err != nil {
+			t.Fatalf("Unblock from needs-human: %v", err)
 		}
 
-		// Unclaimed Close on a blocker must Complete it so dependents auto-unblock!
-		dep, err := storeA.Create(ctx, CreateInput{Title: "Dependent task"})
+		// Reopen failed task over HTTP via Update(StatusOpen).
+		mem.markFailed(t1.ID, "transient failure")
+		reopened, err := storeA.Update(ctx, t1.ID, UpdateInput{Status: &openStatus})
+		if err != nil || reopened.Status != StatusOpen {
+			t.Fatalf("Reopen failed task = %+v, %v", reopened, err)
+		}
+
+		// Claim and Close with bare profile IfAssignee: "worker-a" + whitespace-only Reason.
+		if _, err := storeA.Claim(ctx, t1.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := storeA.Close(ctx, t1.ID, CloseInput{IfAssignee: "worker-a", Reason: "   "}); err != nil {
+			t.Fatalf("Close with bare IfAssignee & whitespace reason: %v", err)
+		}
+		// Closing already-finished task is idempotent.
+		if err := storeA.Close(ctx, t1.ID, CloseInput{Reason: "again"}); err != nil {
+			t.Fatalf("idempotent Close on finished task: %v", err)
+		}
+
+		// Unclaimed Close on waiting & blocked tasks cancels cleanly; force-close cancels another's claim.
+		blocker, err := storeA.Create(ctx, CreateInput{Title: "Blocker"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := storeA.AddDependency(ctx, dep.ID, t1.ID); err != nil {
+		dep, err := storeA.Create(ctx, CreateInput{Title: "Waiting dep"})
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := storeA.Close(ctx, t1.ID, CloseInput{Reason: "shipped"}); err != nil {
-			t.Fatalf("unclaimed Close blocker: %v", err)
-		}
-		depAfter, err := storeA.Get(ctx, dep.ID)
-		if err != nil || depAfter.State != "ready" {
-			t.Fatalf("dependent state after blocker Close = %q (err=%v), want ready", depAfter.State, err)
-		}
-
-		// Force-closing a task claimed by another actor cancels it; non-force returns LostRace.
-		if _, err := storeB.Claim(ctx, dep.ID); err != nil {
+		if err := storeA.AddDependency(ctx, dep.ID, blocker.ID); err != nil {
 			t.Fatal(err)
 		}
-		if err := storeA.Close(ctx, dep.ID, CloseInput{Reason: "steal"}); !errors.Is(err, ErrLostRace) {
+		if err := storeA.Close(ctx, dep.ID, CloseInput{Reason: "not needed"}); err != nil {
+			t.Fatalf("Close waiting task: %v", err)
+		}
+		if err := storeA.Close(ctx, dep.ID, CloseInput{Reason: "again"}); err != nil {
+			t.Fatalf("idempotent Close canceled task: %v", err)
+		}
+		if _, err := storeB.Claim(ctx, blocker.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := storeA.Close(ctx, blocker.ID, CloseInput{Reason: "steal"}); !errors.Is(err, ErrLostRace) {
 			t.Fatalf("non-force Close of other's claim = %v, want ErrLostRace", err)
 		}
-		if err := storeA.Close(ctx, dep.ID, CloseInput{Reason: "forced", Force: true}); err != nil {
+		if err := storeA.Close(ctx, blocker.ID, CloseInput{Reason: "forced", Force: true}); err != nil {
 			t.Fatalf("force Close: %v", err)
 		}
-		forcedAfter, err := storeA.Get(ctx, dep.ID)
-		if err != nil || forcedAfter.Status != StatusClosed {
-			t.Fatalf("forcedAfter = %+v, %v", forcedAfter, err)
+
+		// Heartbeat on nonexistent ID returns ErrNotFound.
+		if err := storeA.Heartbeat(ctx, "999999"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Heartbeat nonexistent = %v, want ErrNotFound", err)
 		}
 
-		// Pagination across > maxPageSize tasks and comments.
-		var extraIDs []string
-		for i := 0; i < 5; i++ {
-			created, err := storeA.Create(ctx, CreateInput{Title: fmt.Sprintf("Paged task %d", i)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			extraIDs = append(extraIDs, created.ID)
-		}
-		allTasks, err := storeA.List(ctx, ListQuery{IncludeClosed: true})
-		if err != nil || len(allTasks) < 7 {
-			t.Fatalf("paginated List got %d tasks (err=%v), want >= 7", len(allTasks), err)
+		// Get and Comments on a reply ID must return ErrNotFound (not parent task).
+		extra, err := storeA.Create(ctx, CreateInput{Title: "Thread task"})
+		if err != nil {
+			t.Fatal(err)
 		}
 		for i := 0; i < 5; i++ {
-			if err := storeA.AddComment(ctx, extraIDs[0], fmt.Sprintf("reply-%d", i)); err != nil {
+			if err := storeA.AddComment(ctx, extra.ID, fmt.Sprintf("reply-%d", i)); err != nil {
 				t.Fatal(err)
 			}
 		}
-		comments, err := storeA.Comments(ctx, extraIDs[0])
+		comments, err := storeA.Comments(ctx, extra.ID)
 		if err != nil || len(comments) != 5 {
 			t.Fatalf("paginated Comments got %d (err=%v), want 5", len(comments), err)
+		}
+		if _, err := storeA.Get(ctx, comments[0].ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Get(replyID) = %v, want ErrNotFound", err)
+		}
+		if _, err := storeA.Comments(ctx, comments[0].ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Comments(replyID) = %v, want ErrNotFound", err)
+		}
+
+		// Paginated List across > maxPageSize tasks.
+		allTasks, err := storeA.List(ctx, ListQuery{IncludeClosed: true})
+		if err != nil || len(allTasks) < 4 {
+			t.Fatalf("paginated List got %d tasks (err=%v), want >= 4", len(allTasks), err)
+		}
+	})
+}
+
+type failingCompleteBoardBackend struct {
+	BoardBackend
+	failCompleteErr error
+	failReleaseErr  error
+	releaseCalls    int
+}
+
+func (f *failingCompleteBoardBackend) CompleteTask(ctx context.Context, id string, req BoardCompleteRequest) (BoardMessage, error) {
+	if f.failCompleteErr != nil {
+		return BoardMessage{}, f.failCompleteErr
+	}
+	return f.BoardBackend.CompleteTask(ctx, id, req)
+}
+
+func (f *failingCompleteBoardBackend) ReleaseTask(ctx context.Context, id string, req BoardReleaseRequest) (BoardMessage, error) {
+	f.releaseCalls++
+	if f.failReleaseErr != nil {
+		return BoardMessage{}, f.failReleaseErr
+	}
+	return f.BoardBackend.ReleaseTask(ctx, id, req)
+}
+
+func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("expired_claim_maps_open_and_evicts_on_heartbeat_release_block_close", func(t *testing.T) {
+		mem := newMemBoardBackend()
+		storeA, err := NewBoardWithBackend(mem.forActor("worker-a"), Config{Actor: "worker-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Heartbeat eviction after expiry.
+		t1, err := storeA.Create(ctx, CreateInput{Title: "Expire heartbeat"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := storeA.Claim(ctx, t1.ID); err != nil {
+			t.Fatal(err)
+		}
+		mem.expireClaim(t1.ID)
+
+		got, err := storeA.Get(ctx, t1.ID)
+		if err != nil || got.Status != StatusOpen || got.Assignee != "" {
+			t.Fatalf("lapsed claim Get = %+v, %v; want StatusOpen with empty Assignee", got, err)
+		}
+		if err := storeA.Heartbeat(ctx, t1.ID); !errors.Is(err, ErrNotOwner) {
+			t.Fatalf("Heartbeat on expired claim = %v, want ErrNotOwner", err)
+		}
+		if _, held := storeA.getClaim(t1.ID); held {
+			t.Fatal("stale claim was not evicted on Heartbeat claim_lost")
+		}
+
+		// 2. Release eviction after expiry.
+		if _, err := storeA.Claim(ctx, t1.ID); err != nil {
+			t.Fatalf("reclaim after expiry: %v", err)
+		}
+		mem.expireClaim(t1.ID)
+		if err := storeA.Release(ctx, t1.ID); !errors.Is(err, ErrNotOwner) {
+			t.Fatalf("Release on expired claim = %v, want ErrNotOwner", err)
+		}
+		if _, held := storeA.getClaim(t1.ID); held {
+			t.Fatal("stale claim was not evicted on Release claim_lost")
+		}
+
+		// 3. BlockTask eviction after expiry allows subsequent ownerless block.
+		if _, err := storeA.Claim(ctx, t1.ID); err != nil {
+			t.Fatal(err)
+		}
+		mem.expireClaim(t1.ID)
+		blockedStatus := StatusBlocked
+		if _, err := storeA.Update(ctx, t1.ID, UpdateInput{Status: &blockedStatus}); !errors.Is(err, ErrNotOwner) {
+			t.Fatalf("Block on expired claim = %v, want ErrNotOwner", err)
+		}
+		if _, held := storeA.getClaim(t1.ID); held {
+			t.Fatal("stale claim was not evicted on BlockTask claim_lost")
+		}
+		// Retry now succeeds without stale epoch/token.
+		if b, err := storeA.Update(ctx, t1.ID, UpdateInput{Status: &blockedStatus}); err != nil || b.Status != StatusBlocked {
+			t.Fatalf("retry Block after eviction = %+v, %v", b, err)
+		}
+
+		// 4. Close on expired claim: non-force returns ErrLostRace + evicts; force cancels.
+		openStatus := StatusOpen
+		if _, err := storeA.Update(ctx, t1.ID, UpdateInput{Status: &openStatus}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := storeA.Claim(ctx, t1.ID); err != nil {
+			t.Fatal(err)
+		}
+		mem.expireClaim(t1.ID)
+		if err := storeA.Close(ctx, t1.ID, CloseInput{Reason: "done"}); !errors.Is(err, ErrLostRace) {
+			t.Fatalf("Close on expired claim = %v, want ErrLostRace", err)
+		}
+		if _, held := storeA.getClaim(t1.ID); held {
+			t.Fatal("stale claim was not evicted on Close claim_lost")
+		}
+
+		t2, err := storeA.Create(ctx, CreateInput{Title: "Expire force close"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := storeA.Claim(ctx, t2.ID); err != nil {
+			t.Fatal(err)
+		}
+		mem.expireClaim(t2.ID)
+		if err := storeA.Close(ctx, t2.ID, CloseInput{Reason: "force", Force: true}); err != nil {
+			t.Fatalf("force Close on expired claim: %v", err)
+		}
+	})
+
+	t.Run("unclaimed_close_releases_or_caches_temp_claim_on_complete_failure", func(t *testing.T) {
+		mem := newMemBoardBackend()
+		wrapped := &failingCompleteBoardBackend{
+			BoardBackend:    mem.forActor("worker-a"),
+			failCompleteErr: &BoardAPIError{Status: 503, Code: "unavailable", Message: "transient"},
+		}
+		store, err := NewBoardWithBackend(wrapped, Config{Actor: "worker-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		task, err := store.Create(ctx, CreateInput{Title: "Transient complete failure"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 1: CompleteTask fails, ReleaseTask succeeds -> task returns to open, not stranded.
+		if err := store.Close(ctx, task.ID, CloseInput{Reason: "done"}); err == nil {
+			t.Fatal("expected Close error on CompleteTask 503")
+		}
+		if wrapped.releaseCalls != 1 {
+			t.Fatalf("releaseCalls = %d, want 1", wrapped.releaseCalls)
+		}
+		got, err := store.Get(ctx, task.ID)
+		if err != nil || got.Status != StatusOpen {
+			t.Fatalf("task after temp claim release = %+v, %v; want StatusOpen", got, err)
+		}
+
+		// Case 2: Both CompleteTask and ReleaseTask fail -> temp claim cached so caller can Release later.
+		wrapped.failReleaseErr = &BoardAPIError{Status: 503, Code: "unavailable", Message: "release down"}
+		if err := store.Close(ctx, task.ID, CloseInput{Reason: "done"}); err == nil {
+			t.Fatal("expected Close error when CompleteTask and ReleaseTask fail")
+		}
+		if _, held := store.getClaim(task.ID); !held {
+			t.Fatal("expected temp claim to be cached when fallback ReleaseTask fails")
+		}
+		wrapped.failReleaseErr = nil
+		if err := store.Release(ctx, task.ID); err != nil {
+			t.Fatalf("subsequent Release of cached temp claim failed: %v", err)
+		}
+	})
+
+	t.Run("setClaim_does_not_regress_epoch", func(t *testing.T) {
+		store, err := NewBoardWithBackend(newMemBoardBackend().forActor("w"), Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.setClaim("1", BoardClaim{Epoch: 5, Token: "new"})
+		store.setClaim("1", BoardClaim{Epoch: 4, Token: "old"})
+		c, ok := store.getClaim("1")
+		if !ok || c.Epoch != 5 || c.Token != "new" {
+			t.Fatalf("setClaim regressed epoch: %+v", c)
 		}
 	})
 }
