@@ -1,0 +1,51 @@
+# Custom Adapter Example
+
+A minimal, zero-dependency implementation of [taskstore command protocol v1](../../PROTOCOL.md) written with only the Go standard library. It stores tasks in a local JSON file (`.taskstore-custom.json` by default) and implements every protocol v1 method:
+
+`capabilities`, `dispatchable`, `create_task`, `rename_task`, `defer`, `claim`, `release`, `heartbeat`, `close`, `move_task`, `comment`, `get_metadata`, and `put_metadata`.
+
+## Build
+
+```sh
+CGO_ENABLED=0 go build -o ./custom-adapter ./examples/custom-adapter
+```
+
+## Configure `taskstore`
+
+Point `task_store.adapter` at `command` and pass the binary in `command`:
+
+```yaml
+task_store:
+  adapter: command
+  path: /path/to/workspace
+  actor: worker-1
+  command:
+    - ./custom-adapter
+    - -file
+    - .taskstore-custom.json
+```
+
+Or in Go:
+
+```go
+store, err := taskstore.Open(taskstore.Config{
+	Adapter: taskstore.AdapterCommand,
+	Path:    "/path/to/workspace",
+	Actor:   "worker-1",
+	Command: []string{"./custom-adapter", "-file", ".taskstore-custom.json"},
+})
+```
+
+## Test Manually Over `stdin` / `stdout`
+
+```sh
+echo '{"version":1,"method":"capabilities","actor":"worker-1","params":{}}' | ./custom-adapter
+echo '{"version":1,"method":"create_task","actor":"worker-1","params":{"title":"Ship adapter","labels":["ops"]}}' | ./custom-adapter
+echo '{"version":1,"method":"dispatchable","actor":"worker-1","params":{"query":{"Statuses":["open"],"Unlimited":true}}}' | ./custom-adapter
+```
+
+## Adapting to Your Own Backend
+
+1. Replace `loadState` / `saveState` with calls to your tracker API, database, or CLI.
+2. Update the `capabilities` response to reflect what your backend guarantees (for example, set `atomic_claim: true` only when `claim` uses an atomic compare-and-swap or lock so concurrent claimers cannot both win).
+3. Return structured protocol errors (`not_found`, `lost_race`, `not_owner`, `frozen`, `unsupported`) with exit code `0` so `taskstore` maps them to its sentinel errors.
