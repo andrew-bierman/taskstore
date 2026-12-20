@@ -2,6 +2,7 @@ package taskstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -12,10 +13,13 @@ import (
 
 // TK implements TaskStore by shelling out to the wedow/ticket (tk) CLI.
 type TK struct {
-	bin     string
-	dir     string
-	actor   string
-	timeout time.Duration
+	bin            string
+	dir            string
+	actor          string
+	timeout        time.Duration
+	readOnly       bool
+	env            envPolicy
+	maxOutputBytes int
 }
 
 var (
@@ -26,22 +30,59 @@ var (
 // NewTK constructs a TK adapter after locating the tk executable.
 func NewTK(cfg Config) (*TK, error) {
 	resolved := ResolveConfig(cfg)
+	env, err := newEnvPolicy(resolved)
+	if err != nil {
+		return nil, err
+	}
 	bin, err := resolveBinary(resolved.Binary, "tk")
 	if err != nil {
 		return nil, err
 	}
 	return &TK{
-		bin:     bin,
-		dir:     resolved.Path,
-		actor:   resolved.Actor,
-		timeout: resolved.Timeout,
+		bin:            bin,
+		dir:            resolved.Path,
+		actor:          resolved.Actor,
+		timeout:        resolved.Timeout,
+		readOnly:       resolved.ReadOnly,
+		env:            env,
+		maxOutputBytes: resolved.MaxOutputBytes,
 	}, nil
 }
 
+func (t *TK) subprocOpts() subprocessOptions {
+	return subprocessOptions{
+		dir:            t.dir,
+		env:            t.env,
+		maxOutputBytes: t.maxOutputBytes,
+		timeout:        t.timeout,
+	}
+}
+
+func isTKReadOnlyArgs(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "help", "ready", "blocked", "closed", "show":
+		return true
+	default:
+		return false
+	}
+}
+
 func (t *TK) run(ctx context.Context, args ...string) (string, error) {
-	stdout, stderr, _, err := runSubprocess(ctx, t.dir, t.bin, args, nil, t.timeout)
+	if t.readOnly && !isTKReadOnlyArgs(args) {
+		return "", fmt.Errorf("%w: tk %s", ErrReadOnly, strings.Join(args, " "))
+	}
+	stdout, stderr, exitCode, err := runSubprocessWithOptions(ctx, t.subprocOpts(), t.bin, args, nil)
 	if err == nil {
 		return string(stdout), nil
+	}
+	if ctx.Err() != nil {
+		return "", &AdapterError{Category: "tk_cli", Cause: ctx.Err()}
+	}
+	if errors.Is(err, context.DeadlineExceeded) || exitCode < 0 {
+		return "", &AdapterError{Category: "tk_cli", Cause: err}
 	}
 	msg := strings.ToLower(strings.TrimSpace(string(stderr) + " " + string(stdout) + " " + err.Error()))
 	if strings.Contains(msg, "not found") || strings.Contains(msg, "no ticket") {
@@ -154,7 +195,7 @@ func parseTKListingIDs(out string) []string {
 
 // Capabilities reports supported optional operations for tk.
 func (t *TK) Capabilities(ctx context.Context) (Capabilities, error) {
-	if _, _, _, err := runSubprocess(ctx, t.dir, t.bin, []string{"help"}, nil, t.timeout); err != nil {
+	if _, _, _, err := runSubprocessWithOptions(ctx, t.subprocOpts(), t.bin, []string{"help"}, nil); err != nil {
 		return Capabilities{}, &AdapterError{Category: "tk_cli", Cause: err}
 	}
 	return Capabilities{
@@ -172,7 +213,7 @@ func (t *TK) Revision(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", &AdapterError{Category: "tk_cli", Cause: err}
 	}
-	rev, err := computeTKRevision(t.dir)
+	rev, err := computeTKRevisionWithEnv(t.dir, t.env)
 	if err != nil {
 		return "", &AdapterError{Category: "tk_cli", Cause: err}
 	}
@@ -254,6 +295,9 @@ func (t *TK) Get(ctx context.Context, id string) (Task, error) {
 // Create creates a ticket via tk create. It returns ErrUnsupported if
 // input.Metadata is non-empty because tk does not support key-value metadata.
 func (t *TK) Create(ctx context.Context, input CreateInput) (Task, error) {
+	if t.readOnly {
+		return Task{}, fmt.Errorf("%w: Create", ErrReadOnly)
+	}
 	if strings.TrimSpace(input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
 	}
@@ -289,6 +333,9 @@ func (t *TK) Create(ctx context.Context, input CreateInput) (Task, error) {
 
 // Update supports status transitions via tk status; other field edits return ErrUnsupported.
 func (t *TK) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
+	if t.readOnly {
+		return Task{}, fmt.Errorf("%w: Update", ErrReadOnly)
+	}
 	if input.Title != nil || input.Description != nil || input.Priority != nil || input.Assignee != nil || input.DeferUntil != nil || input.ClearDefer {
 		return Task{}, fmt.Errorf("%w: tk CLI only supports status updates", ErrUnsupported)
 	}
@@ -302,6 +349,9 @@ func (t *TK) Update(ctx context.Context, id string, input UpdateInput) (Task, er
 
 // Claim transitions a ticket to in_progress via tk start if it is not already closed or in_progress.
 func (t *TK) Claim(ctx context.Context, id string) (Task, error) {
+	if t.readOnly {
+		return Task{}, fmt.Errorf("%w: Claim", ErrReadOnly)
+	}
 	cur, err := t.Get(ctx, id)
 	if err != nil {
 		return Task{}, err
@@ -317,6 +367,9 @@ func (t *TK) Claim(ctx context.Context, id string) (Task, error) {
 
 // Release transitions an in_progress ticket back to open via tk reopen.
 func (t *TK) Release(ctx context.Context, id string) error {
+	if t.readOnly {
+		return fmt.Errorf("%w: Release", ErrReadOnly)
+	}
 	cur, err := t.Get(ctx, id)
 	if err != nil {
 		return err
@@ -330,6 +383,9 @@ func (t *TK) Release(ctx context.Context, id string) error {
 
 // Heartbeat verifies the ticket is currently in_progress.
 func (t *TK) Heartbeat(ctx context.Context, id string) error {
+	if t.readOnly {
+		return fmt.Errorf("%w: Heartbeat", ErrReadOnly)
+	}
 	cur, err := t.Get(ctx, id)
 	if err != nil {
 		return err
@@ -342,6 +398,9 @@ func (t *TK) Heartbeat(ctx context.Context, id string) error {
 
 // Close closes a ticket via tk close.
 func (t *TK) Close(ctx context.Context, id string, input CloseInput) error {
+	if t.readOnly {
+		return fmt.Errorf("%w: Close", ErrReadOnly)
+	}
 	if input.IfAssignee != "" {
 		cur, err := t.Get(ctx, id)
 		if err != nil {
@@ -362,12 +421,18 @@ func (t *TK) Close(ctx context.Context, id string, input CloseInput) error {
 
 // AddDependency records that id depends on dependsOnID via tk dep.
 func (t *TK) AddDependency(ctx context.Context, id, dependsOnID string) error {
+	if t.readOnly {
+		return fmt.Errorf("%w: AddDependency", ErrReadOnly)
+	}
 	_, err := t.run(ctx, "dep", id, dependsOnID)
 	return err
 }
 
 // RemoveDependency removes a dependency via tk undep.
 func (t *TK) RemoveDependency(ctx context.Context, id, dependsOnID string) error {
+	if t.readOnly {
+		return fmt.Errorf("%w: RemoveDependency", ErrReadOnly)
+	}
 	_, err := t.run(ctx, "undep", id, dependsOnID)
 	return err
 }
@@ -383,16 +448,25 @@ func (t *TK) Dependencies(ctx context.Context, id string) ([]DependencyRef, erro
 
 // AddLabel returns ErrUnsupported because tk does not support post-create tag mutation via CLI.
 func (t *TK) AddLabel(ctx context.Context, id, label string) error {
+	if t.readOnly {
+		return fmt.Errorf("%w: AddLabel", ErrReadOnly)
+	}
 	return fmt.Errorf("%w: tk CLI does not support adding tags post-create", ErrUnsupported)
 }
 
 // RemoveLabel returns ErrUnsupported because tk does not support post-create tag mutation via CLI.
 func (t *TK) RemoveLabel(ctx context.Context, id, label string) error {
+	if t.readOnly {
+		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
+	}
 	return fmt.Errorf("%w: tk CLI does not support removing tags post-create", ErrUnsupported)
 }
 
 // AddComment appends a timestamped note via tk add-note.
 func (t *TK) AddComment(ctx context.Context, id, body string) error {
+	if t.readOnly {
+		return fmt.Errorf("%w: AddComment", ErrReadOnly)
+	}
 	_, err := t.run(ctx, "add-note", id, body)
 	return err
 }
@@ -414,5 +488,8 @@ func (t *TK) GetMetadata(ctx context.Context, id, key string) (string, error) {
 
 // SetMetadata returns ErrUnsupported because tk does not support key-value metadata.
 func (t *TK) SetMetadata(ctx context.Context, id, key, value string) error {
+	if t.readOnly {
+		return fmt.Errorf("%w: SetMetadata", ErrReadOnly)
+	}
 	return fmt.Errorf("%w: tk CLI does not support metadata", ErrUnsupported)
 }

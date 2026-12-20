@@ -16,10 +16,13 @@ const commandProtocolVersion = 1
 
 // Command implements TaskStore over taskstore command protocol v1 (JSON over stdio).
 type Command struct {
-	argv    []string
-	dir     string
-	actor   string
-	timeout time.Duration
+	argv           []string
+	dir            string
+	actor          string
+	timeout        time.Duration
+	readOnly       bool
+	env            envPolicy
+	maxOutputBytes int
 }
 
 var (
@@ -30,6 +33,10 @@ var (
 // NewCommand validates and resolves the configured command executable without invoking it.
 func NewCommand(cfg Config) (*Command, error) {
 	resolved := ResolveConfig(cfg)
+	env, err := newEnvPolicy(resolved)
+	if err != nil {
+		return nil, err
+	}
 	if len(resolved.Command) == 0 || strings.TrimSpace(resolved.Command[0]) == "" {
 		return nil, fmt.Errorf("%w: command adapter requires non-empty command", ErrInvalidConfig)
 	}
@@ -52,11 +59,23 @@ func NewCommand(cfg Config) (*Command, error) {
 	}
 	argv := append([]string{bin}, resolved.Command[1:]...)
 	return &Command{
-		argv:    argv,
-		dir:     resolved.Path,
-		actor:   resolved.Actor,
-		timeout: resolved.Timeout,
+		argv:           argv,
+		dir:            resolved.Path,
+		actor:          resolved.Actor,
+		timeout:        resolved.Timeout,
+		readOnly:       resolved.ReadOnly,
+		env:            env,
+		maxOutputBytes: resolved.MaxOutputBytes,
 	}, nil
+}
+
+func isCommandReadOnlyMethod(method string) bool {
+	switch method {
+	case "capabilities", "dispatchable", "get_metadata", "revision":
+		return true
+	default:
+		return false
+	}
 }
 
 type rpcRequest[P any] struct {
@@ -127,6 +146,9 @@ func (r rpcIssue) toTask() Task {
 
 func rpcCall[R, P any](ctx context.Context, c *Command, method string, params P) (R, error) {
 	var out R
+	if c.readOnly && !isCommandReadOnlyMethod(method) {
+		return out, fmt.Errorf("%w: command %s", ErrReadOnly, method)
+	}
 	payload, err := json.Marshal(rpcRequest[P]{
 		Version: commandProtocolVersion,
 		Method:  method,
@@ -136,7 +158,12 @@ func rpcCall[R, P any](ctx context.Context, c *Command, method string, params P)
 	if err != nil {
 		return out, err
 	}
-	stdout, stderr, _, err := runSubprocess(ctx, c.dir, c.argv[0], c.argv[1:], append(payload, '\n'), c.timeout)
+	stdout, stderr, _, err := runSubprocessWithOptions(ctx, subprocessOptions{
+		dir:            c.dir,
+		env:            c.env,
+		maxOutputBytes: c.maxOutputBytes,
+		timeout:        c.timeout,
+	}, c.argv[0], c.argv[1:], append(payload, '\n'))
 	if err != nil {
 		return out, &AdapterError{
 			Category: "tracker_request",
@@ -317,6 +344,9 @@ func (c *Command) Get(ctx context.Context, id string) (Task, error) {
 // Create creates a task via create_task. Protocol v1 create_task accepts Title,
 // Labels, and Metadata (written via put_metadata after creation).
 func (c *Command) Create(ctx context.Context, input CreateInput) (Task, error) {
+	if c.readOnly {
+		return Task{}, fmt.Errorf("%w: Create", ErrReadOnly)
+	}
 	if strings.TrimSpace(input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
 	}
@@ -344,6 +374,9 @@ func (c *Command) Create(ctx context.Context, input CreateInput) (Task, error) {
 // defer via defer). Setting unsupported fields (including ClearDefer) returns
 // ErrUnsupported, and a no-op Update returns the current task via Get.
 func (c *Command) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
+	if c.readOnly {
+		return Task{}, fmt.Errorf("%w: Update", ErrReadOnly)
+	}
 	if input.Description != nil || input.Status != nil || input.Priority != nil || input.Assignee != nil || input.ClearDefer {
 		return Task{}, fmt.Errorf("%w: command protocol v1 only supports title and defer updates", ErrUnsupported)
 	}
@@ -374,6 +407,9 @@ func (c *Command) Update(ctx context.Context, id string, input UpdateInput) (Tas
 
 // Claim atomically claims a task via claim.
 func (c *Command) Claim(ctx context.Context, id string) (Task, error) {
+	if c.readOnly {
+		return Task{}, fmt.Errorf("%w: Claim", ErrReadOnly)
+	}
 	raw, err := rpcCall[rpcIssue](ctx, c, "claim", map[string]any{"id": id})
 	if err != nil {
 		return Task{}, err
@@ -383,18 +419,27 @@ func (c *Command) Claim(ctx context.Context, id string) (Task, error) {
 
 // Release releases a claimed task via release.
 func (c *Command) Release(ctx context.Context, id string) error {
+	if c.readOnly {
+		return fmt.Errorf("%w: Release", ErrReadOnly)
+	}
 	_, err := rpcCall[map[string]any](ctx, c, "release", map[string]any{"id": id})
 	return err
 }
 
 // Heartbeat renews a claim lease via heartbeat.
 func (c *Command) Heartbeat(ctx context.Context, id string) error {
+	if c.readOnly {
+		return fmt.Errorf("%w: Heartbeat", ErrReadOnly)
+	}
 	_, err := rpcCall[map[string]any](ctx, c, "heartbeat", map[string]any{"id": id})
 	return err
 }
 
 // Close closes a task via close.
 func (c *Command) Close(ctx context.Context, id string, input CloseInput) error {
+	if c.readOnly {
+		return fmt.Errorf("%w: Close", ErrReadOnly)
+	}
 	_, err := rpcCall[map[string]any](ctx, c, "close", map[string]any{
 		"id":          id,
 		"if_assignee": input.IfAssignee,
@@ -405,11 +450,17 @@ func (c *Command) Close(ctx context.Context, id string, input CloseInput) error 
 
 // AddDependency returns ErrUnsupported in protocol v1.
 func (c *Command) AddDependency(ctx context.Context, id, dependsOnID string) error {
+	if c.readOnly {
+		return fmt.Errorf("%w: AddDependency", ErrReadOnly)
+	}
 	return fmt.Errorf("%w: add dependency", ErrUnsupported)
 }
 
 // RemoveDependency returns ErrUnsupported in protocol v1.
 func (c *Command) RemoveDependency(ctx context.Context, id, dependsOnID string) error {
+	if c.readOnly {
+		return fmt.Errorf("%w: RemoveDependency", ErrReadOnly)
+	}
 	return fmt.Errorf("%w: remove dependency", ErrUnsupported)
 }
 
@@ -424,6 +475,9 @@ func (c *Command) Dependencies(ctx context.Context, id string) ([]DependencyRef,
 
 // AddLabel adds a label via move_task.
 func (c *Command) AddLabel(ctx context.Context, id, label string) error {
+	if c.readOnly {
+		return fmt.Errorf("%w: AddLabel", ErrReadOnly)
+	}
 	_, err := rpcCall[map[string]any](ctx, c, "move_task", map[string]any{
 		"id":            id,
 		"label":         label,
@@ -436,6 +490,9 @@ func (c *Command) AddLabel(ctx context.Context, id, label string) error {
 
 // RemoveLabel removes a label via move_task.
 func (c *Command) RemoveLabel(ctx context.Context, id, label string) error {
+	if c.readOnly {
+		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
+	}
 	_, err := rpcCall[map[string]any](ctx, c, "move_task", map[string]any{
 		"id":            id,
 		"label":         "",
@@ -448,6 +505,9 @@ func (c *Command) RemoveLabel(ctx context.Context, id, label string) error {
 
 // AddComment appends a comment via comment.
 func (c *Command) AddComment(ctx context.Context, id, body string) error {
+	if c.readOnly {
+		return fmt.Errorf("%w: AddComment", ErrReadOnly)
+	}
 	_, err := rpcCall[map[string]any](ctx, c, "comment", map[string]any{"id": id, "body": body})
 	return err
 }
@@ -464,6 +524,9 @@ func (c *Command) GetMetadata(ctx context.Context, id, key string) (string, erro
 
 // SetMetadata writes metadata via put_metadata.
 func (c *Command) SetMetadata(ctx context.Context, id, key, value string) error {
+	if c.readOnly {
+		return fmt.Errorf("%w: SetMetadata", ErrReadOnly)
+	}
 	_, err := rpcCall[map[string]any](ctx, c, "put_metadata", map[string]any{"id": id, "key": key, "value": value})
 	return err
 }
