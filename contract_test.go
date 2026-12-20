@@ -1214,12 +1214,28 @@ func runTaskStoreContract(t *testing.T, newStore func(t *testing.T, actor string
 			if !slices.ContainsFunc(listed[idx].Comments, func(c Comment) bool { return strings.Contains(c.Body, note) }) {
 				t.Fatalf("List(IncludeComments)[%s].Comments = %+v, want comment containing %q", task.ID, listed[idx].Comments, note)
 			}
+
+			// Ready with IncludeComments: true must also populate Task.Comments.
+			ready, err := storeA.Ready(ctx, ListQuery{IncludeComments: true})
+			if err != nil {
+				t.Fatalf("Ready(IncludeComments): %v", err)
+			}
+			rIdx := slices.IndexFunc(ready, func(it Task) bool { return it.ID == task.ID })
+			if rIdx == -1 {
+				t.Fatalf("Ready(IncludeComments) missing task %s", task.ID)
+			}
+			if !slices.ContainsFunc(ready[rIdx].Comments, func(c Comment) bool { return strings.Contains(c.Body, note) }) {
+				t.Fatalf("Ready(IncludeComments)[%s].Comments = %+v, want comment containing %q", task.ID, ready[rIdx].Comments, note)
+			}
 		} else {
 			if _, err := storeA.Comments(ctx, task.ID); !errors.Is(err, ErrUnsupported) {
 				t.Fatalf("Comments without cap: got %v, want ErrUnsupported", err)
 			}
 			if _, err := storeA.List(ctx, ListQuery{IncludeComments: true}); !errors.Is(err, ErrUnsupported) {
 				t.Fatalf("List(IncludeComments) without ListComments cap: got %v, want ErrUnsupported", err)
+			}
+			if _, err := storeA.Ready(ctx, ListQuery{IncludeComments: true}); !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("Ready(IncludeComments) without ListComments cap: got %v, want ErrUnsupported", err)
 			}
 		}
 	})

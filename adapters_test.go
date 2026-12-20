@@ -1222,6 +1222,106 @@ func TestBRSQLiteListIncludeCommentsShowNotFoundFallback(t *testing.T) {
 	if len(byID["t-gone"].Comments) != 0 {
 		t.Fatalf("t-gone.Comments = %+v, want empty", byID["t-gone"].Comments)
 	}
+
+	calls := readFakeCLILog(t, logPath)
+	if len(calls) != 5 {
+		t.Fatalf("expected 5 br calls (list, batched show, dep list t-alive, comments list t-alive, dep list t-gone), got %d: %v", len(calls), calls)
+	}
+	if calls[0][0] != "list" {
+		t.Fatalf("call 0 = %v, want list", calls[0])
+	}
+	if len(calls[1]) < 3 || calls[1][0] != "show" || calls[1][1] != "t-alive" || calls[1][2] != "t-gone" {
+		t.Fatalf("call 1 = %v, want batched show t-alive t-gone", calls[1])
+	}
+	if len(calls[2]) < 3 || calls[2][0] != "dep" || calls[2][1] != "list" || calls[2][2] != "t-alive" {
+		t.Fatalf("call 2 = %v, want dep list t-alive", calls[2])
+	}
+	if len(calls[3]) < 3 || calls[3][0] != "comments" || calls[3][1] != "list" || calls[3][2] != "t-alive" {
+		t.Fatalf("call 3 = %v, want comments list t-alive", calls[3])
+	}
+	if len(calls[4]) < 3 || calls[4][0] != "dep" || calls[4][1] != "list" || calls[4][2] != "t-gone" {
+		t.Fatalf("call 4 = %v, want dep list t-gone", calls[4])
+	}
+}
+
+type countingBoardBackend struct {
+	BoardBackend
+	threadCalls []string
+}
+
+func (c *countingBoardBackend) GetThread(ctx context.Context, id string, query BoardThreadQuery) (BoardThread, error) {
+	c.threadCalls = append(c.threadCalls, id)
+	return c.BoardBackend.GetThread(ctx, id, query)
+}
+
+func TestBoardListIncludeCommentsSkipsZeroReplyTasks(t *testing.T) {
+	mem := newMemBoardBackend()
+	counted := &countingBoardBackend{BoardBackend: mem.forActor("worker-a")}
+	store, err := NewBoardWithBackend(counted, Config{
+		Actor: "worker-a",
+		Board: &BoardConfig{Channel: "tasks"},
+	})
+	if err != nil {
+		t.Fatalf("NewBoardWithBackend: %v", err)
+	}
+	ctx := context.Background()
+
+	caps, err := store.Capabilities(ctx)
+	if err != nil {
+		t.Fatalf("Capabilities: %v", err)
+	}
+	if caps.BulkComments {
+		t.Fatalf("expected Board Capabilities.BulkComments=false, got %+v", caps)
+	}
+
+	quietTask, err := store.Create(ctx, CreateInput{Title: "No comments"})
+	if err != nil {
+		t.Fatalf("Create quiet: %v", err)
+	}
+	chattyTask, err := store.Create(ctx, CreateInput{Title: "Has comment"})
+	if err != nil {
+		t.Fatalf("Create chatty: %v", err)
+	}
+	if err := store.AddComment(ctx, chattyTask.ID, "board reply"); err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+
+	counted.threadCalls = nil
+	listed, err := store.List(ctx, ListQuery{IncludeComments: true})
+	if err != nil {
+		t.Fatalf("List(IncludeComments): %v", err)
+	}
+	if len(counted.threadCalls) == 0 || slices.Contains(counted.threadCalls, quietTask.ID) {
+		t.Fatalf("expected GetThread only for chatty task %s, got calls=%v", chattyTask.ID, counted.threadCalls)
+	}
+	for _, id := range counted.threadCalls {
+		if id != chattyTask.ID {
+			t.Fatalf("unexpected GetThread call for %s, want only %s", id, chattyTask.ID)
+		}
+	}
+	byID := make(map[string]Task, len(listed))
+	for _, task := range listed {
+		byID[task.ID] = task
+	}
+	if len(byID[quietTask.ID].Comments) != 0 {
+		t.Fatalf("quiet task unexpected comments: %+v", byID[quietTask.ID].Comments)
+	}
+	if len(byID[chattyTask.ID].Comments) != 1 || byID[chattyTask.ID].Comments[0].Body != "board reply" {
+		t.Fatalf("chatty task comments = %+v, want board reply", byID[chattyTask.ID].Comments)
+	}
+
+	counted.threadCalls = nil
+	ready, err := store.Ready(ctx, ListQuery{IncludeComments: true})
+	if err != nil {
+		t.Fatalf("Ready(IncludeComments): %v", err)
+	}
+	if len(counted.threadCalls) == 0 || slices.Contains(counted.threadCalls, quietTask.ID) {
+		t.Fatalf("Ready(IncludeComments) GetThread calls = %v, want only %s", counted.threadCalls, chattyTask.ID)
+	}
+	rIdx := slices.IndexFunc(ready, func(it Task) bool { return it.ID == chattyTask.ID })
+	if rIdx == -1 || len(ready[rIdx].Comments) != 1 || ready[rIdx].Comments[0].Body != "board reply" {
+		t.Fatalf("Ready(IncludeComments) comments = %+v", ready)
+	}
 }
 
 func TestBDDoltListIncludeCommentsUsesReadonlyExport(t *testing.T) {

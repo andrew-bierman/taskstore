@@ -423,7 +423,7 @@ func TestParseJSONLIssues(t *testing.T) {
 	t.Run("full_fields_non_issue_skip_large_line_and_dep_titles", func(t *testing.T) {
 		hugeDesign := strings.Repeat("d", 130*1024)
 		lines := []string{
-			`{"_type":"config","key":"prefix","value":"bd"}`,
+			`{"_type":"config","id":42,"metadata":"scalar","priority":"high","key":"prefix","value":"bd"}`,
 			``,
 			`{"_type":"issue","id":"bd-1","title":"Closed Blocker","status":"closed","design":"arch","notes":"done note","acceptance_criteria":"- [x] ok"}`,
 			fmt.Sprintf(`{"_type":"issue","id":"bd-2","title":"Child","status":"open","design":%q,"notes":"working","acceptance_criteria":"- [ ] ship","dependencies":[{"issue_id":"bd-2","depends_on_id":"bd-1","type":"blocks"}],"comments":[{"id":"c-1","issue_id":"bd-2","author":"alice","text":"looks good","created_at":"2026-05-01T12:00:00Z"}]}`, hugeDesign),
