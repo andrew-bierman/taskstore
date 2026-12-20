@@ -295,8 +295,12 @@ func (b *BDDolt) Dependencies(ctx context.Context, id string) ([]DependencyRef, 
 	if err != nil {
 		return nil, err
 	}
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
 	var raws []rawBeadsDep
-	if err := json.Unmarshal(bytes.TrimSpace(out), &raws); err != nil {
+	if err := json.Unmarshal(trimmed, &raws); err != nil {
 		return nil, fmt.Errorf("parse bd dep list: %w", err)
 	}
 	refs := make([]DependencyRef, 0, len(raws))
@@ -341,8 +345,12 @@ func (b *BDDolt) Comments(ctx context.Context, id string) ([]Comment, error) {
 	if err != nil {
 		return nil, err
 	}
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
 	var raws []rawBeadsComment
-	if err := json.Unmarshal(bytes.TrimSpace(out), &raws); err != nil {
+	if err := json.Unmarshal(trimmed, &raws); err != nil {
 		return nil, fmt.Errorf("parse bd comments: %w", err)
 	}
 	outComments := make([]Comment, 0, len(raws))

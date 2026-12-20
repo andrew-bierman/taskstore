@@ -63,6 +63,10 @@ func runFakeCLI(mode string, args []string) int {
 			}
 			fmt.Fprintf(os.Stdout, `{"id":%q,"title":%q,"status":"open"}`+"\n", id, title)
 			return 0
+		case "dep", "comments":
+			// Simulate CLI returning empty/whitespace stdout for empty collections.
+			fmt.Fprint(os.Stdout, "   \n")
+			return 0
 		default:
 			fmt.Fprintln(os.Stdout, `[]`)
 			return 0
@@ -81,6 +85,9 @@ func runFakeCLI(mode string, args []string) int {
 		case "closed":
 			fmt.Fprintln(os.Stdout, "tk-closed [closed] Closed ticket")
 			return 0
+		case "add-note":
+			fmt.Fprintln(os.Stderr, "disk full writing note")
+			return 1
 		case "show":
 			id := ""
 			if len(args) > 1 {
@@ -294,6 +301,15 @@ func TestBRSQLiteEdgeCases(t *testing.T) {
 	if !sawUpdate {
 		t.Fatalf("expected populated Update to invoke br update, calls=%v", calls)
 	}
+
+	deps, err := store.Dependencies(ctx, "t-1")
+	if err != nil || deps != nil {
+		t.Fatalf("empty br Dependencies = %+v, %v", deps, err)
+	}
+	comments, err := store.Comments(ctx, "t-1")
+	if err != nil || comments != nil {
+		t.Fatalf("empty br Comments = %+v, %v", comments, err)
+	}
 }
 
 func TestBDDoltEdgeCases(t *testing.T) {
@@ -372,6 +388,15 @@ func TestBDDoltEdgeCases(t *testing.T) {
 	if !sawUpdate {
 		t.Fatalf("expected populated Update to invoke bd update, calls=%v", calls)
 	}
+
+	deps, err := store.Dependencies(ctx, "t-1")
+	if err != nil || deps != nil {
+		t.Fatalf("empty bd Dependencies = %+v, %v", deps, err)
+	}
+	comments, err := store.Comments(ctx, "t-1")
+	if err != nil || comments != nil {
+		t.Fatalf("empty bd Comments = %+v, %v", comments, err)
+	}
 }
 
 func TestTKEdgeCases(t *testing.T) {
@@ -425,5 +450,15 @@ func TestTKEdgeCases(t *testing.T) {
 	}
 	if !sawClosed {
 		t.Fatalf("expected tk closed subcommand to be invoked, calls=%v", calls)
+	}
+
+	// TK.Close must propagate add-note failure and not invoke tk close.
+	if err := store.Close(ctx, "tk-open", CloseInput{Reason: "done"}); err == nil {
+		t.Fatal("expected TK.Close to propagate add-note error")
+	}
+	for _, argv := range readFakeCLILog(t, logPath) {
+		if len(argv) > 0 && argv[0] == "close" {
+			t.Fatalf("TK.Close invoked close after add-note failed: %v", argv)
+		}
 	}
 }

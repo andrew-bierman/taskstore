@@ -617,6 +617,9 @@ func TestCommandProtocolV1Lifecycle(t *testing.T) {
 	if created.ID == "" || created.Title != "Initial title" || created.Status != StatusOpen {
 		t.Fatalf("unexpected created task: %+v", created)
 	}
+	if created.Metadata["env"] != "test" {
+		t.Fatalf("expected created.Metadata[env]=%q, got %+v", "test", created.Metadata)
+	}
 
 	// GetMetadata / SetMetadata
 	val, err := workerA.GetMetadata(ctx, created.ID, "env")

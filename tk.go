@@ -320,7 +320,9 @@ func (t *TK) Close(ctx context.Context, id string, input CloseInput) error {
 		}
 	}
 	if input.Reason != "" {
-		_, _ = t.run(ctx, "add-note", id, "Close reason: "+input.Reason)
+		if _, err := t.run(ctx, "add-note", id, "Close reason: "+input.Reason); err != nil {
+			return err
+		}
 	}
 	_, err := t.run(ctx, "close", id)
 	return err

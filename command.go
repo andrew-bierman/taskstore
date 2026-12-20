@@ -254,7 +254,8 @@ func (c *Command) Get(ctx context.Context, id string) (Task, error) {
 	return Task{}, fmt.Errorf("%w: %s", ErrNotFound, id)
 }
 
-// Create creates a task via create_task.
+// Create creates a task via create_task. Protocol v1 create_task accepts Title,
+// Labels, and Metadata (written via put_metadata after creation).
 func (c *Command) Create(ctx context.Context, input CreateInput) (Task, error) {
 	if strings.TrimSpace(input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
@@ -271,6 +272,10 @@ func (c *Command) Create(ctx context.Context, input CreateInput) (Task, error) {
 		if err := c.SetMetadata(ctx, task.ID, k, v); err != nil {
 			return task, err
 		}
+		if task.Metadata == nil {
+			task.Metadata = make(map[string]string, len(input.Metadata))
+		}
+		task.Metadata[k] = v
 	}
 	return task, nil
 }
