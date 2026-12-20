@@ -1,5 +1,9 @@
 # taskstore
 
+[![CI](https://github.com/andrew-bierman/taskstore/actions/workflows/ci.yml/badge.svg)](https://github.com/andrew-bierman/taskstore/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/andrew-bierman/taskstore.svg)](https://pkg.go.dev/github.com/andrew-bierman/taskstore)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A pluggable Go `TaskStore` library and adapter kit for local task trackers.
 
 `taskstore` gives worker pools, CLIs, and automation tools a single Go interface
@@ -320,6 +324,7 @@ Your adapter can be written in any language.
 
 ## Testing, Security, and License
 
+- Release notes and changelog: [`CHANGELOG.md`](CHANGELOG.md)
 - Running unit, contract, and E2E tests and contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - Vulnerability reporting and subprocess trust model: [`SECURITY.md`](SECURITY.md)
 - License: [MIT](LICENSE)

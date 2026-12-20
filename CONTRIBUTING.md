@@ -44,6 +44,7 @@ across platforms, including the standalone examples:
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./... ./examples/...
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./... ./examples/...
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./... ./examples/...
 go vet ./... ./examples/...
 ```
 
@@ -60,5 +61,5 @@ locks and storage format.
 - Include unit or contract tests for behavior changes, and update `README.md`
   or `PROTOCOL.md` when changing public APIs, capabilities, or protocol
   behavior.
-- Verify `go test -race ./...`, `go vet ./...`, and `CGO_ENABLED=0 go build ./...`
-  pass before opening a pull request.
+- Verify `gofmt -l .` is empty and `go test -race ./...`, `go vet ./...`, and
+  `CGO_ENABLED=0 go build ./...` pass before opening a pull request.
