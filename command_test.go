@@ -21,6 +21,9 @@ func TestMain(m *testing.M) {
 		if len(os.Args) > 1 && os.Args[1] == commandHelperFlag {
 			os.Exit(runCommandHelper(os.Args[2:]))
 		}
+		if len(os.Args) > 1 && os.Args[1] == execHelperFlag {
+			os.Exit(runExecHelper(os.Args[2:]))
+		}
 		if mode := os.Getenv("TASKSTORE_FAKE_CLI_MODE"); mode != "" {
 			os.Exit(runFakeCLI(mode, os.Args[1:]))
 		}
