@@ -24,6 +24,12 @@ func runExecHelper(args []string) int {
 		return 2
 	}
 	switch args[0] {
+	case "dump-env":
+		for _, kv := range os.Environ() {
+			fmt.Fprintln(os.Stdout, kv)
+		}
+		return 0
+
 	case "echo":
 		in, err := io.ReadAll(os.Stdin)
 		if err != nil {

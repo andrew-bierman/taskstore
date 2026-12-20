@@ -178,6 +178,10 @@ task_store:
   path: /path/to/repo
   actor: worker-1
   timeout: 30s
+  # read_only: true                           # block all mutations (ErrReadOnly) + pass --readonly / --no-auto-import
+  # env_allow: [PATH, HOME]                   # restrict inherited env vars (exact names or trailing "*" prefixes)
+  # env_scrub: [BEADS_*, BD_*]                # strip matching env vars from subprocesses and Revision()
+  # max_output_bytes: 16777216                # stdout cap in bytes (default: 16 MiB; ErrOutputLimit on overflow)
   # binary: /usr/local/bin/br
   # command: [./custom-adapter, -file, .taskstore-custom.json]
   # board:
@@ -218,6 +222,8 @@ Adapters normalize backend failures into standard sentinel and typed errors:
 - `ErrFrozen` — backing store is temporarily frozen (for example, during migration).
 - `ErrUnsupported` — operation is not supported by the active adapter.
 - `ErrInvalidConfig` — invalid config, missing binary, or NUL bytes in command.
+- `ErrReadOnly` — mutating operation attempted on a store opened with `Config.ReadOnly: true`.
+- `ErrOutputLimit` — subprocess `stdout` exceeded `Config.MaxOutputBytes` (default `DefaultMaxOutputBytes`, 16 MiB) or `stderr` exceeded 1 MiB.
 - `*AdapterError{Category, Cause}` — CLI exit, transport, or protocol decoding
   failure.
 

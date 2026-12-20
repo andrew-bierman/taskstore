@@ -28,10 +28,13 @@ const (
 // BRSQLite implements TaskStore by shelling out to the beads_rust (br) CLI.
 // It never opens SQLite directly, letting br own .write.lock and all mutations.
 type BRSQLite struct {
-	bin     string
-	dir     string
-	actor   string
-	timeout time.Duration
+	bin            string
+	dir            string
+	actor          string
+	timeout        time.Duration
+	readOnly       bool
+	env            envPolicy
+	maxOutputBytes int
 
 	jsonlMu   sync.Mutex
 	jsonlEnv  string
@@ -70,29 +73,67 @@ type brHydratedFields struct {
 // NewBRSQLite constructs a BRSQLite adapter after locating the br executable.
 func NewBRSQLite(cfg Config) (*BRSQLite, error) {
 	resolved := ResolveConfig(cfg)
-	bin, err := resolveBinary(resolved.Binary, "br")
+	env, err := newEnvPolicy(resolved)
+	if err != nil {
+		return nil, err
+	}
+	bin, err := resolveBinaryWithEnv(resolved.Binary, "br", env)
 	if err != nil {
 		return nil, err
 	}
 	return &BRSQLite{
-		bin:     bin,
-		dir:     resolved.Path,
-		actor:   resolved.Actor,
-		timeout: resolved.Timeout,
+		bin:            bin,
+		dir:            resolved.Path,
+		actor:          resolved.Actor,
+		timeout:        resolved.Timeout,
+		readOnly:       resolved.ReadOnly,
+		env:            env,
+		maxOutputBytes: resolved.MaxOutputBytes,
 	}, nil
 }
 
+func (b *BRSQLite) subprocOpts() subprocessOptions {
+	return subprocessOptions{
+		dir:            b.dir,
+		env:            b.env,
+		maxOutputBytes: b.maxOutputBytes,
+		timeout:        b.timeout,
+	}
+}
+
+func isBRReadOnlyArgs(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "list", "ready", "show", "where":
+		return true
+	case "dep", "comments":
+		return len(args) >= 2 && args[1] == "list"
+	case "sync":
+		return len(args) == 2 && args[1] == "--status"
+	default:
+		return false
+	}
+}
+
 func (b *BRSQLite) run(ctx context.Context, args ...string) ([]byte, error) {
-	fullArgs := make([]string, 0, len(args)+5)
+	if b.readOnly && !isBRReadOnlyArgs(args) {
+		return nil, fmt.Errorf("%w: br %s", ErrReadOnly, strings.Join(args, " "))
+	}
+	fullArgs := make([]string, 0, len(args)+6)
 	fullArgs = append(fullArgs, args...)
 	if b.actor != "" {
 		fullArgs = append(fullArgs, "--actor", b.actor)
+	}
+	if b.readOnly {
+		fullArgs = append(fullArgs, "--no-auto-import")
 	}
 	fullArgs = append(fullArgs, "--lock-timeout", "5000", "--json")
 
 	const maxAttempts = 6
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		stdout, stderr, exitCode, err := runSubprocess(ctx, b.dir, b.bin, fullArgs, nil, b.timeout)
+		stdout, stderr, exitCode, err := runSubprocessWithOptions(ctx, b.subprocOpts(), b.bin, fullArgs, nil)
 		if err == nil {
 			return stdout, nil
 		}
@@ -139,10 +180,10 @@ func mapBRError(msg string, err error) error {
 
 // Capabilities reports supported optional operations for br-sqlite.
 func (b *BRSQLite) Capabilities(ctx context.Context) (Capabilities, error) {
-	if _, _, _, err := runSubprocess(ctx, b.dir, b.bin, []string{"--version"}, nil, b.timeout); err != nil {
+	if _, _, _, err := runSubprocessWithOptions(ctx, b.subprocOpts(), b.bin, []string{"--version"}, nil); err != nil {
 		return Capabilities{}, &AdapterError{Category: "br_cli", Cause: err}
 	}
-	_, hasRevision := resolveBRRevisionPaths(b.dir)
+	_, hasRevision := resolveBRRevisionPathsWithEnv(b.dir, b.env)
 	return Capabilities{
 		RenameTask:    true,
 		AtomicClaim:   true,
@@ -161,7 +202,7 @@ func (b *BRSQLite) Revision(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", &AdapterError{Category: "br_cli", Cause: err}
 	}
-	paths, ok := resolveBRRevisionPaths(b.dir)
+	paths, ok := resolveBRRevisionPathsWithEnv(b.dir, b.env)
 	if !ok {
 		return "", fmt.Errorf("%w: br-sqlite database not found on local disk", ErrUnsupported)
 	}
@@ -309,12 +350,12 @@ func (b *BRSQLite) tryLoadFreshJSONLFields(ctx context.Context, needIDs []string
 	return hydrated, true
 }
 
-func brJSONLEnvKey() string {
-	return os.Getenv("BEADS_DB") + "\x00" + os.Getenv("BEADS_DIR")
+func (b *BRSQLite) jsonlEnvKey() string {
+	return b.env.getenv("BEADS_DB") + "\x00" + b.env.getenv("BEADS_DIR")
 }
 
 func (b *BRSQLite) resolveJSONLPath(ctx context.Context) (string, bool) {
-	envKey := brJSONLEnvKey()
+	envKey := b.jsonlEnvKey()
 	b.jsonlMu.Lock()
 	if b.jsonlPath != "" && b.jsonlEnv == envKey {
 		cached := b.jsonlPath
@@ -537,6 +578,9 @@ func (b *BRSQLite) Get(ctx context.Context, id string) (Task, error) {
 // Create creates a new task via br create --json. It returns ErrUnsupported if
 // input.Metadata is non-empty because br does not expose task metadata via CLI.
 func (b *BRSQLite) Create(ctx context.Context, input CreateInput) (Task, error) {
+	if b.readOnly {
+		return Task{}, fmt.Errorf("%w: Create", ErrReadOnly)
+	}
 	if strings.TrimSpace(input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
 	}
@@ -576,6 +620,9 @@ func (b *BRSQLite) Create(ctx context.Context, input CreateInput) (Task, error) 
 // Update modifies mutable task fields via br update --json. If no mutable field
 // is set in input, it returns the current task via Get without invoking br update.
 func (b *BRSQLite) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
+	if b.readOnly {
+		return Task{}, fmt.Errorf("%w: Update", ErrReadOnly)
+	}
 	args := []string{"update", id}
 	if input.Title != nil {
 		args = append(args, "--title", *input.Title)
@@ -616,6 +663,9 @@ func (b *BRSQLite) Update(ctx context.Context, id string, input UpdateInput) (Ta
 
 // Claim atomically claims a task for the configured actor.
 func (b *BRSQLite) Claim(ctx context.Context, id string) (Task, error) {
+	if b.readOnly {
+		return Task{}, fmt.Errorf("%w: Claim", ErrReadOnly)
+	}
 	cur, err := b.Get(ctx, id)
 	if err != nil {
 		return Task{}, err
@@ -639,6 +689,9 @@ func (b *BRSQLite) Claim(ctx context.Context, id string) (Task, error) {
 
 // Release releases a claimed task back to open if owned by the configured actor.
 func (b *BRSQLite) Release(ctx context.Context, id string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: Release", ErrReadOnly)
+	}
 	cur, err := b.Get(ctx, id)
 	if err != nil {
 		return err
@@ -652,6 +705,9 @@ func (b *BRSQLite) Release(ctx context.Context, id string) error {
 
 // Heartbeat verifies the task is still claimed by the configured actor.
 func (b *BRSQLite) Heartbeat(ctx context.Context, id string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: Heartbeat", ErrReadOnly)
+	}
 	cur, err := b.Get(ctx, id)
 	if err != nil {
 		return err
@@ -667,6 +723,9 @@ func (b *BRSQLite) Heartbeat(ctx context.Context, id string) error {
 
 // Close closes a task via br close --json.
 func (b *BRSQLite) Close(ctx context.Context, id string, input CloseInput) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: Close", ErrReadOnly)
+	}
 	if input.IfAssignee != "" {
 		cur, err := b.Get(ctx, id)
 		if err != nil {
@@ -689,12 +748,18 @@ func (b *BRSQLite) Close(ctx context.Context, id string, input CloseInput) error
 
 // AddDependency records that id depends on dependsOnID.
 func (b *BRSQLite) AddDependency(ctx context.Context, id, dependsOnID string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: AddDependency", ErrReadOnly)
+	}
 	_, err := b.run(ctx, "dep", "add", id, dependsOnID)
 	return err
 }
 
 // RemoveDependency removes a dependency edge between id and dependsOnID.
 func (b *BRSQLite) RemoveDependency(ctx context.Context, id, dependsOnID string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: RemoveDependency", ErrReadOnly)
+	}
 	_, err := b.run(ctx, "dep", "remove", id, dependsOnID)
 	return err
 }
@@ -718,18 +783,27 @@ func (b *BRSQLite) Dependencies(ctx context.Context, id string) ([]DependencyRef
 
 // AddLabel attaches a label to a task.
 func (b *BRSQLite) AddLabel(ctx context.Context, id, label string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: AddLabel", ErrReadOnly)
+	}
 	_, err := b.run(ctx, "label", "add", id, label)
 	return err
 }
 
 // RemoveLabel detaches a label from a task.
 func (b *BRSQLite) RemoveLabel(ctx context.Context, id, label string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
+	}
 	_, err := b.run(ctx, "label", "remove", id, label)
 	return err
 }
 
 // AddComment appends a comment to a task.
 func (b *BRSQLite) AddComment(ctx context.Context, id, body string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: AddComment", ErrReadOnly)
+	}
 	args := []string{"comments", "add", id, body}
 	_, err := b.run(ctx, args...)
 	return err
@@ -763,5 +837,8 @@ func (b *BRSQLite) GetMetadata(ctx context.Context, id, key string) (string, err
 
 // SetMetadata returns ErrUnsupported because br CLI does not expose custom KV metadata.
 func (b *BRSQLite) SetMetadata(ctx context.Context, id, key, value string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: SetMetadata", ErrReadOnly)
+	}
 	return fmt.Errorf("%w: br-sqlite CLI does not expose task metadata", ErrUnsupported)
 }

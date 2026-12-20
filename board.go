@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -66,6 +65,7 @@ type Board struct {
 	backend      BoardBackend
 	channel      string
 	leaseSeconds int
+	readOnly     bool
 
 	mu        sync.Mutex
 	principal string
@@ -82,6 +82,10 @@ var _ TaskStore = (*Board)(nil)
 // CF_ACCESS_CLIENT_ID, and CF_ACCESS_CLIENT_SECRET.
 func NewBoard(cfg Config) (*Board, error) {
 	resolved := ResolveConfig(cfg)
+	env, err := newEnvPolicy(resolved)
+	if err != nil {
+		return nil, err
+	}
 	var bc BoardConfig
 	if resolved.Board != nil {
 		bc = *resolved.Board
@@ -108,11 +112,11 @@ func NewBoard(cfg Config) (*Board, error) {
 	backend := bc.Backend
 	if backend == nil {
 		httpBackend, err := NewBoardHTTPBackend(BoardHTTPConfig{
-			URL:                  firstNonEmpty(bc.URL, os.Getenv("BOARD_URL")),
-			Token:                firstNonEmpty(bc.Token, os.Getenv("BOARD_TOKEN")),
+			URL:                  firstNonEmpty(bc.URL, env.getenv("BOARD_URL")),
+			Token:                firstNonEmpty(bc.Token, env.getenv("BOARD_TOKEN")),
 			Profile:              resolved.Actor,
-			CFAccessClientID:     firstNonEmpty(bc.CFAccessClientID, os.Getenv("CF_ACCESS_CLIENT_ID")),
-			CFAccessClientSecret: firstNonEmpty(bc.CFAccessClientSecret, os.Getenv("CF_ACCESS_CLIENT_SECRET")),
+			CFAccessClientID:     firstNonEmpty(bc.CFAccessClientID, env.getenv("CF_ACCESS_CLIENT_ID")),
+			CFAccessClientSecret: firstNonEmpty(bc.CFAccessClientSecret, env.getenv("CF_ACCESS_CLIENT_SECRET")),
 			Headers:              bc.Headers,
 			Timeout:              resolved.Timeout,
 			HTTPClient:           bc.HTTPClient,
@@ -127,6 +131,7 @@ func NewBoard(cfg Config) (*Board, error) {
 		backend:      backend,
 		channel:      channel,
 		leaseSeconds: leaseSeconds,
+		readOnly:     resolved.ReadOnly,
 		claims:       make(map[string]BoardClaim),
 	}, nil
 }
@@ -418,6 +423,9 @@ func (b *Board) Get(ctx context.Context, id string) (Task, error) {
 
 // Create creates a new task thread in the configured board channel via POST /tasks.
 func (b *Board) Create(ctx context.Context, input CreateInput) (Task, error) {
+	if b.readOnly {
+		return Task{}, fmt.Errorf("%w: Create", ErrReadOnly)
+	}
 	if strings.TrimSpace(input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
 	}
@@ -452,6 +460,9 @@ func (b *Board) Create(ctx context.Context, input CreateInput) (Task, error) {
 // task transition. An empty UpdateInput returns the current task without
 // issuing any mutation.
 func (b *Board) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
+	if b.readOnly {
+		return Task{}, fmt.Errorf("%w: Update", ErrReadOnly)
+	}
 	if input.Title == nil && input.Description == nil && input.Status == nil &&
 		input.Priority == nil && input.Assignee == nil && input.DeferUntil == nil && !input.ClearDefer {
 		return b.Get(ctx, id)
@@ -606,6 +617,9 @@ func (b *Board) transitionStatus(ctx context.Context, id string, target Status) 
 // Claim atomically claims a task via POST /tasks/:id/claim and caches the
 // returned claim epoch and token for subsequent Heartbeat, Release, and Close calls.
 func (b *Board) Claim(ctx context.Context, id string) (Task, error) {
+	if b.readOnly {
+		return Task{}, fmt.Errorf("%w: Claim", ErrReadOnly)
+	}
 	resp, err := b.backend.ClaimTask(ctx, id, BoardClaimRequest{Lease: b.leaseSeconds})
 	if err != nil {
 		if apiErr, ok := isBoardAPIError(err); ok && isBoardLostRaceCode(apiErr.Code) {
@@ -627,6 +641,9 @@ func (b *Board) lostRaceError(ctx context.Context, id string) error {
 
 // Release releases an active claim via POST /tasks/:id/release using the locally held claim token.
 func (b *Board) Release(ctx context.Context, id string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: Release", ErrReadOnly)
+	}
 	claim, ok := b.getClaim(id)
 	if !ok {
 		if _, err := b.Get(ctx, id); err != nil {
@@ -648,6 +665,9 @@ func (b *Board) Release(ctx context.Context, id string) error {
 
 // Heartbeat renews the active claim lease via POST /tasks/:id/renew.
 func (b *Board) Heartbeat(ctx context.Context, id string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: Heartbeat", ErrReadOnly)
+	}
 	claim, ok := b.getClaim(id)
 	if !ok {
 		if _, err := b.Get(ctx, id); err != nil {
@@ -692,6 +712,9 @@ func isBoardTerminalClaimReleaseError(err error) bool {
 // the temporary claim if completion fails); waiting or blocked tasks (and
 // claimed tasks when Force is true) fall back to POST /tasks/:id/cancel.
 func (b *Board) Close(ctx context.Context, id string, input CloseInput) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: Close", ErrReadOnly)
+	}
 	if strings.TrimSpace(input.IfAssignee) != "" {
 		cur, err := b.Get(ctx, id)
 		if err != nil {
@@ -784,6 +807,9 @@ func (b *Board) cancelTask(ctx context.Context, id, reason string) error {
 // Note that @vercel/board replaces the full needs list on write, so concurrent
 // dependency mutations on the same task are last-write-wins.
 func (b *Board) AddDependency(ctx context.Context, id, dependsOnID string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: AddDependency", ErrReadOnly)
+	}
 	if strings.TrimSpace(dependsOnID) == "" {
 		return fmt.Errorf("%w: dependency id is required", ErrInvalidConfig)
 	}
@@ -804,6 +830,9 @@ func (b *Board) AddDependency(ctx context.Context, id, dependsOnID string) error
 
 // RemoveDependency removes dependsOnID from the task's prerequisite set via POST /tasks/:id/needs.
 func (b *Board) RemoveDependency(ctx context.Context, id, dependsOnID string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: RemoveDependency", ErrReadOnly)
+	}
 	cur, err := b.Get(ctx, id)
 	if err != nil {
 		return err
@@ -833,6 +862,9 @@ func (b *Board) Dependencies(ctx context.Context, id string) ([]DependencyRef, e
 // board key) are stored natively so @vercel/board label filters match them
 // directly; bare tags are stored under a deterministic "label." key namespace.
 func (b *Board) AddLabel(ctx context.Context, id, label string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: AddLabel", ErrReadOnly)
+	}
 	k, v, err := encodeBoardLabel(label)
 	if err != nil {
 		return err
@@ -844,6 +876,9 @@ func (b *Board) AddLabel(ctx context.Context, id, label string) error {
 
 // RemoveLabel detaches a label from a task via POST /messages/:id/labels.
 func (b *Board) RemoveLabel(ctx context.Context, id, label string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
+	}
 	k, _, err := encodeBoardLabel(label)
 	if err != nil {
 		return err
@@ -855,6 +890,9 @@ func (b *Board) RemoveLabel(ctx context.Context, id, label string) error {
 
 // AddComment appends a reply to the task thread via POST /messages.
 func (b *Board) AddComment(ctx context.Context, id, body string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: AddComment", ErrReadOnly)
+	}
 	if _, err := b.backend.PostReply(ctx, id, BoardReplyRequest{Text: body}); err != nil {
 		return mapBoardError(id, err)
 	}
@@ -930,6 +968,9 @@ func (b *Board) GetMetadata(ctx context.Context, id, key string) (string, error)
 
 // SetMetadata writes a metadata key-value pair under the "meta." label namespace.
 func (b *Board) SetMetadata(ctx context.Context, id, key, value string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: SetMetadata", ErrReadOnly)
+	}
 	labelKey, err := encodeBoardMetadataKey(key)
 	if err != nil {
 		return err

@@ -39,8 +39,8 @@
 //
 // Adapters normalize backend and protocol errors into sentinel errors testable
 // with [errors.Is]: [ErrNotFound], [ErrLostRace], [ErrNotOwner], [ErrFrozen],
-// [ErrUnsupported], and [ErrInvalidConfig]. Contended claims may return a
-// [*LostRaceError] (matching [ErrLostRace]) carrying the task ID and current
-// owner, while transport or backend CLI failures wrap details in an
-// [*AdapterError] inspectable with [errors.As].
+// [ErrUnsupported], [ErrInvalidConfig], [ErrReadOnly], and [ErrOutputLimit].
+// Contended claims may return a [*LostRaceError] (matching [ErrLostRace])
+// carrying the task ID and current owner, while transport or backend CLI
+// failures wrap details in an [*AdapterError] inspectable with [errors.As].
 package taskstore

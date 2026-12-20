@@ -12,10 +12,13 @@ import (
 
 // BDDolt implements TaskStore by shelling out to the classic bd CLI against Dolt.
 type BDDolt struct {
-	bin     string
-	dir     string
-	actor   string
-	timeout time.Duration
+	bin            string
+	dir            string
+	actor          string
+	timeout        time.Duration
+	readOnly       bool
+	env            envPolicy
+	maxOutputBytes int
 }
 
 var (
@@ -26,26 +29,72 @@ var (
 // NewBDDolt constructs a BDDolt adapter after locating the bd executable.
 func NewBDDolt(cfg Config) (*BDDolt, error) {
 	resolved := ResolveConfig(cfg)
-	bin, err := resolveBinary(resolved.Binary, "bd")
+	env, err := newEnvPolicy(resolved)
+	if err != nil {
+		return nil, err
+	}
+	bin, err := resolveBinaryWithEnv(resolved.Binary, "bd", env)
 	if err != nil {
 		return nil, err
 	}
 	return &BDDolt{
-		bin:     bin,
-		dir:     resolved.Path,
-		actor:   resolved.Actor,
-		timeout: resolved.Timeout,
+		bin:            bin,
+		dir:            resolved.Path,
+		actor:          resolved.Actor,
+		timeout:        resolved.Timeout,
+		readOnly:       resolved.ReadOnly,
+		env:            env,
+		maxOutputBytes: resolved.MaxOutputBytes,
 	}, nil
 }
 
+func (b *BDDolt) subprocOpts() subprocessOptions {
+	return subprocessOptions{
+		dir:            b.dir,
+		env:            b.env,
+		maxOutputBytes: b.maxOutputBytes,
+		timeout:        b.timeout,
+	}
+}
+
+func isBDReadOnlyArgs(args []string) bool {
+	if len(args) > 0 && args[0] == "--readonly" {
+		args = args[1:]
+	}
+	if len(args) > 0 && args[len(args)-1] == "--json" {
+		args = args[:len(args)-1]
+	}
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "list", "ready", "show":
+		return true
+	case "export":
+		return len(args) == 1
+	case "dep":
+		return len(args) >= 2 && args[1] == "list"
+	case "comments":
+		return len(args) == 2 && args[1] != "add" && !strings.HasPrefix(args[1], "-")
+	default:
+		return false
+	}
+}
+
 func (b *BDDolt) runRaw(ctx context.Context, args ...string) ([]byte, error) {
-	fullArgs := make([]string, 0, len(args)+2)
+	if b.readOnly && !isBDReadOnlyArgs(args) {
+		return nil, fmt.Errorf("%w: bd %s", ErrReadOnly, strings.Join(args, " "))
+	}
+	fullArgs := make([]string, 0, len(args)+3)
+	if b.readOnly && (len(args) == 0 || args[0] != "--readonly") {
+		fullArgs = append(fullArgs, "--readonly")
+	}
 	fullArgs = append(fullArgs, args...)
 	if b.actor != "" {
 		fullArgs = append(fullArgs, "--actor", b.actor)
 	}
 
-	stdout, stderr, exitCode, err := runSubprocess(ctx, b.dir, b.bin, fullArgs, nil, b.timeout)
+	stdout, stderr, exitCode, err := runSubprocessWithOptions(ctx, b.subprocOpts(), b.bin, fullArgs, nil)
 	if err == nil {
 		return stdout, nil
 	}
@@ -77,10 +126,10 @@ func (b *BDDolt) run(ctx context.Context, args ...string) ([]byte, error) {
 
 // Capabilities reports supported optional operations for bd-dolt.
 func (b *BDDolt) Capabilities(ctx context.Context) (Capabilities, error) {
-	if _, _, _, err := runSubprocess(ctx, b.dir, b.bin, []string{"--version"}, nil, b.timeout); err != nil {
+	if _, _, _, err := runSubprocessWithOptions(ctx, b.subprocOpts(), b.bin, []string{"--version"}, nil); err != nil {
 		return Capabilities{}, &AdapterError{Category: "bd_cli", Cause: err}
 	}
-	_, _, hasRevision := resolveBDDoltManifests(b.dir)
+	_, _, hasRevision := resolveBDDoltManifestsWithEnv(b.dir, b.env)
 	return Capabilities{
 		RenameTask:     true,
 		AtomicClaim:    true,
@@ -102,7 +151,7 @@ func (b *BDDolt) Revision(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", &AdapterError{Category: "bd_cli", Cause: err}
 	}
-	manifests, reason, ok := resolveBDDoltManifests(b.dir)
+	manifests, reason, ok := resolveBDDoltManifestsWithEnv(b.dir, b.env)
 	if !ok {
 		return "", fmt.Errorf("%w: %s", ErrUnsupported, reason)
 	}
@@ -197,6 +246,9 @@ func (b *BDDolt) Get(ctx context.Context, id string) (Task, error) {
 
 // Create creates a new task via bd create --json.
 func (b *BDDolt) Create(ctx context.Context, input CreateInput) (Task, error) {
+	if b.readOnly {
+		return Task{}, fmt.Errorf("%w: Create", ErrReadOnly)
+	}
 	if strings.TrimSpace(input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
 	}
@@ -240,6 +292,9 @@ func (b *BDDolt) Create(ctx context.Context, input CreateInput) (Task, error) {
 // Update modifies mutable task fields via bd update --json. If no mutable field
 // is set in input, it returns the current task via Get without invoking bd update.
 func (b *BDDolt) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
+	if b.readOnly {
+		return Task{}, fmt.Errorf("%w: Update", ErrReadOnly)
+	}
 	args := []string{"update", id}
 	if input.Title != nil {
 		args = append(args, "--title", *input.Title)
@@ -280,6 +335,9 @@ func (b *BDDolt) Update(ctx context.Context, id string, input UpdateInput) (Task
 
 // Claim atomically claims a task via bd update --claim.
 func (b *BDDolt) Claim(ctx context.Context, id string) (Task, error) {
+	if b.readOnly {
+		return Task{}, fmt.Errorf("%w: Claim", ErrReadOnly)
+	}
 	cur, err := b.Get(ctx, id)
 	if err != nil {
 		return Task{}, err
@@ -303,6 +361,9 @@ func (b *BDDolt) Claim(ctx context.Context, id string) (Task, error) {
 
 // Release releases a claimed task back to open if owned by the configured actor.
 func (b *BDDolt) Release(ctx context.Context, id string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: Release", ErrReadOnly)
+	}
 	cur, err := b.Get(ctx, id)
 	if err != nil {
 		return err
@@ -316,6 +377,9 @@ func (b *BDDolt) Release(ctx context.Context, id string) error {
 
 // Heartbeat verifies the task is still claimed by the configured actor.
 func (b *BDDolt) Heartbeat(ctx context.Context, id string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: Heartbeat", ErrReadOnly)
+	}
 	cur, err := b.Get(ctx, id)
 	if err != nil {
 		return err
@@ -331,6 +395,9 @@ func (b *BDDolt) Heartbeat(ctx context.Context, id string) error {
 
 // Close closes a task via bd close --json.
 func (b *BDDolt) Close(ctx context.Context, id string, input CloseInput) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: Close", ErrReadOnly)
+	}
 	if input.IfAssignee != "" {
 		cur, err := b.Get(ctx, id)
 		if err != nil {
@@ -353,12 +420,18 @@ func (b *BDDolt) Close(ctx context.Context, id string, input CloseInput) error {
 
 // AddDependency records that id depends on dependsOnID.
 func (b *BDDolt) AddDependency(ctx context.Context, id, dependsOnID string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: AddDependency", ErrReadOnly)
+	}
 	_, err := b.run(ctx, "dep", "add", id, dependsOnID)
 	return err
 }
 
 // RemoveDependency removes a dependency edge between id and dependsOnID.
 func (b *BDDolt) RemoveDependency(ctx context.Context, id, dependsOnID string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: RemoveDependency", ErrReadOnly)
+	}
 	_, err := b.run(ctx, "dep", "remove", id, dependsOnID)
 	return err
 }
@@ -397,18 +470,27 @@ func (b *BDDolt) Dependencies(ctx context.Context, id string) ([]DependencyRef, 
 
 // AddLabel attaches a label to a task.
 func (b *BDDolt) AddLabel(ctx context.Context, id, label string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: AddLabel", ErrReadOnly)
+	}
 	_, err := b.run(ctx, "label", "add", id, label)
 	return err
 }
 
 // RemoveLabel detaches a label from a task.
 func (b *BDDolt) RemoveLabel(ctx context.Context, id, label string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
+	}
 	_, err := b.run(ctx, "label", "remove", id, label)
 	return err
 }
 
 // AddComment appends a comment to a task.
 func (b *BDDolt) AddComment(ctx context.Context, id, body string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: AddComment", ErrReadOnly)
+	}
 	_, err := b.run(ctx, "comments", "add", id, body)
 	return err
 }
@@ -449,6 +531,9 @@ func (b *BDDolt) GetMetadata(ctx context.Context, id, key string) (string, error
 // SetMetadata sets a metadata key=value via bd update --set-metadata. Keys that
 // are blank or contain '=' fail with ErrInvalidConfig.
 func (b *BDDolt) SetMetadata(ctx context.Context, id, key, value string) error {
+	if b.readOnly {
+		return fmt.Errorf("%w: SetMetadata", ErrReadOnly)
+	}
 	if strings.TrimSpace(key) == "" || strings.Contains(key, "=") {
 		return fmt.Errorf("%w: metadata key must be non-empty and must not contain '='", ErrInvalidConfig)
 	}
