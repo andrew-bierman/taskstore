@@ -1817,7 +1817,7 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("update_status_open_evicts_expired_claim_even_when_deferred", func(t *testing.T) {
+	t.Run("update_status_open_reports_expired_lease_and_evicts_claim", func(t *testing.T) {
 		mem := newMemBoardBackend()
 		store, err := NewBoardWithBackend(mem.forActor("worker-a"), Config{Actor: "worker-a"})
 		if err != nil {
@@ -1839,8 +1839,12 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		store.setClaim(task.ID, BoardClaim{Epoch: 1, Token: "expired-tok", Until: past})
 
 		openStatus := StatusOpen
-		if _, err := store.Update(ctx, task.ID, UpdateInput{Status: &openStatus}); err != nil {
-			t.Fatalf("Update(StatusOpen) on expired deferred claim failed: %v", err)
+		_, err = store.Update(ctx, task.ID, UpdateInput{Status: &openStatus})
+		if !errors.Is(err, ErrLostRace) {
+			t.Fatalf("Update(StatusOpen) on expired claim = %v, want ErrLostRace", err)
+		}
+		if !strings.Contains(err.Error(), task.ID) || !strings.Contains(err.Error(), "expired lease") {
+			t.Fatalf("error %q must name task %s and the expired lease", err, task.ID)
 		}
 		if _, held := store.getClaim(task.ID); held {
 			t.Fatal("expired local claim was not evicted by Update(StatusOpen)")

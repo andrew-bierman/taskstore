@@ -506,10 +506,6 @@ func (b *Board) updateClaimUntil(id string, epoch int, until string) {
 	_ = b.refreshClaimUntil(context.Background(), id, epoch, until)
 }
 
-func (b *Board) evictExpiredClaim(id string, now time.Time) {
-	_ = b.evictStaleClaim(context.Background(), id, now)
-}
-
 // errBoardNoPrincipal marks a board whose GET /me response carries no
 // principal, meaning the deployment has no principal+profile actor concept.
 var errBoardNoPrincipal = errors.New("board /me response did not include principal")
@@ -871,6 +867,12 @@ func validateBoardTargetStatus(target Status) error {
 	}
 }
 
+// transitionStatus applies a board task transition for target.
+//
+// Reopening a task whose board state is "claimed" while its lease already
+// expired evicts the stale local claim and fails with an error matching
+// [ErrLostRace]: the board still shows the task as claimed, so reporting
+// success would hide the lost lease from the caller.
 func (b *Board) transitionStatus(ctx context.Context, id string, target Status) error {
 	switch target {
 	case StatusInProgress:
@@ -919,9 +921,13 @@ func (b *Board) transitionStatus(ctx context.Context, id string, target Status) 
 			return mapBoardError(id, err)
 		case "claimed":
 			if cur.Status != StatusInProgress {
-				// Lease already expired on the server; evict stale local claim.
-				b.evictExpiredClaim(id, time.Now().UTC())
-				return nil
+				// The server-side lease already expired, so no backend call
+				// can reopen the task. Evict the stale local claim and report
+				// the lost lease instead of silently succeeding.
+				if err := b.evictStaleClaim(ctx, id, time.Now().UTC()); err != nil {
+					return err
+				}
+				return fmt.Errorf("%w: task %s still has an expired lease on the board and was not reopened", ErrLostRace, id)
 			}
 			return b.Release(ctx, id)
 		case "ready", "waiting":
