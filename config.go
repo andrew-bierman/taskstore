@@ -98,6 +98,15 @@ type Config struct {
 	MaxOutputBytes int `yaml:"max_output_bytes,omitempty" json:"max_output_bytes,omitempty"`
 	// Board configures AdapterBoard (HTTP endpoint/credentials or direct BoardBackend injection).
 	Board *BoardConfig `yaml:"board,omitempty" json:"board,omitempty"`
+	// BRLockTimeout sets the SQLite busy/write-lock timeout the br-sqlite
+	// adapter passes to br; every other adapter ignores it. Values <= 0 keep
+	// the default of 5 seconds. The value is sent to br as
+	// `--lock-timeout <milliseconds>`, truncated to whole milliseconds.
+	// Positive values below 1ms cannot be expressed in br's whole-millisecond
+	// granularity and are rejected with [ErrInvalidConfig] by [NewBRSQLite].
+	// Config.CLIArgs cannot override it: `--lock-timeout` is an adapter-owned
+	// flag in both the bare and `--lock-timeout=VALUE` forms.
+	BRLockTimeout time.Duration `yaml:"br_lock_timeout,omitempty" json:"br_lock_timeout,omitempty"`
 }
 
 // FileConfig models a YAML or JSON document containing a top-level task_store block.

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,12 @@ const (
 	brShowDirectThreshold = 3
 	// brShowBatchSize caps issue IDs per br show invocation.
 	brShowBatchSize = 100
+	// brDefaultLockTimeout is the SQLite busy/write-lock timeout br-sqlite
+	// passes to br when Config.BRLockTimeout is unset or <= 0.
+	brDefaultLockTimeout = 5 * time.Second
+	// brMinLockTimeout is br's --lock-timeout granularity: the flag takes whole
+	// milliseconds, so a positive value below 1ms cannot be expressed.
+	brMinLockTimeout = time.Millisecond
 )
 
 // BRSQLite implements TaskStore by shelling out to the beads_rust (br) CLI.
@@ -36,6 +43,7 @@ type BRSQLite struct {
 	env            envPolicy
 	maxOutputBytes int
 	cliArgs        []string
+	lockTimeout    time.Duration
 
 	jsonlMu   sync.Mutex
 	jsonlEnv  string
@@ -77,6 +85,9 @@ func NewBRSQLite(cfg Config) (*BRSQLite, error) {
 	if err := validateCLIArgs(resolved); err != nil {
 		return nil, err
 	}
+	if err := validateBRLockTimeout(resolved.BRLockTimeout); err != nil {
+		return nil, err
+	}
 	env, err := newEnvPolicy(resolved)
 	if err != nil {
 		return nil, err
@@ -94,7 +105,17 @@ func NewBRSQLite(cfg Config) (*BRSQLite, error) {
 		env:            env,
 		maxOutputBytes: resolved.MaxOutputBytes,
 		cliArgs:        resolved.CLIArgs,
+		lockTimeout:    resolved.BRLockTimeout,
 	}, nil
+}
+
+// validateBRLockTimeout rejects Config.BRLockTimeout values that br cannot
+// express. Values <= 0 keep the brDefaultLockTimeout default applied in run.
+func validateBRLockTimeout(d time.Duration) error {
+	if d > 0 && d < brMinLockTimeout {
+		return fmt.Errorf("%w: br_lock_timeout %s is below br's 1ms granularity; set at least 1ms or leave it unset for the %s default", ErrInvalidConfig, d, brDefaultLockTimeout)
+	}
+	return nil
 }
 
 func (b *BRSQLite) subprocOpts() subprocessOptions {
@@ -134,7 +155,11 @@ func (b *BRSQLite) run(ctx context.Context, args ...string) ([]byte, error) {
 	if b.readOnly {
 		fullArgs = append(fullArgs, "--no-auto-import")
 	}
-	fullArgs = append(fullArgs, "--lock-timeout", "5000")
+	lockTimeout := b.lockTimeout
+	if lockTimeout <= 0 {
+		lockTimeout = brDefaultLockTimeout
+	}
+	fullArgs = append(fullArgs, "--lock-timeout", strconv.FormatInt(lockTimeout.Milliseconds(), 10))
 	// Config.CLIArgs is applied here, at final argv assembly, so the read-only
 	// allow-list above keeps inspecting the adapter's own args only, and
 	// immediately before the trailing --json.
