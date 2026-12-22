@@ -22,6 +22,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Token resolution falls back to `BOARD_TOKEN` and then `VERCEL_AUTH_TOKEN`
     (never `VERCEL_TOKEN`).
 
+### Changed
+
+- **`UpdateInput.Status` is validated before any tracker CLI is spawned**
+  (`br-sqlite`, `bd-dolt`, `tk`): `validateStatusInput` rejects a status that is
+  empty or whitespace-only, contains whitespace or a control character, starts
+  with `-` (the tracker CLI would parse it as an argv flag), or is longer than
+  64 bytes. The rejection wraps `ErrInvalidConfig` and is reported before the
+  adapter spawns a subprocess, so a bad status can no longer partially apply
+  the other fields of the same `UpdateInput`. Well-formed statuses outside the
+  six normalized constants still pass through, because `bd` supports
+  user-configured statuses (`bd config set status.custom`) and `br` stores
+  status strings verbatim. This is a deliberate tightening: `br-sqlite`
+  previously handed multi-word statuses such as `"in progress"` straight to
+  `br update -s`, which stored them verbatim.
+- **`bd` failure classification moved to `mapBDError`:** a status `bd` refuses
+  (an `invalid status` rejection) now maps to `ErrUnsupported` with bd's
+  message preserved, so callers can branch on it and still read bd's list of
+  built-in statuses. `lost_race`, `not_found`, and `not_owner` keep precedence.
+
+### Fixed
+
+- **`command` adapter guarded mutations use the task's current state:** guarded
+  `rename_task` / `move_task` calls now read the task with `dispatchable` and
+  send its current `status` and `assignee` as `if_status` / `if_assignee`
+  instead of hardcoding `"open"` / `""`, so `Update` (title), `AddLabel`, and
+  `RemoveLabel` work on claimed, in-progress, and assigned tasks. A state
+  change between that read and the write still returns `ErrLostRace`, and a
+  failed guard read (for example `ErrNotFound`) propagates without sending a
+  mutation. Each guarded mutation costs one extra `dispatchable` call.
+- **`command` adapter `Create` forwards the optional params:** `create_task`
+  now receives `description`, `type`, `priority`, and `assignee` when the
+  matching `CreateInput` field is set; previously they were dropped.
+- **`command` adapter decodes `Type`:** `rpcIssue` reads the `Type` field, so
+  protocol responses populate `Task.Type`.
+
 ## [0.1.0] - 2026-12-20
 
 Initial public release (`v0.1.0`).
@@ -68,8 +103,11 @@ Initial public release (`v0.1.0`).
 - **Documentation, examples, and verification:**
   - Full GoDoc coverage, runnable examples (`example_test.go`,
     `examples/beads-migration`, and pure-stdlib `examples/custom-adapter`),
-    `PROTOCOL.md`, `SECURITY.md`, `CONTRIBUTING.md`, MIT `LICENSE`, and
-    adapter contract + real backend E2E test suites in CI.
+    `PROTOCOL.md`, `SECURITY.md`, `CONTRIBUTING.md`, MIT `LICENSE`, adapter
+    contract tests, and CI end-to-end suites for `br`, `tk`, and the local
+    `board` backend only — CI installs `br` and `tk` (plus the local
+    `@vercel/board` Node server) and runs `go test -race -v -run 'TestE2E(BRSQLite|TK|BoardLocalBackend)' ./...`,
+    so the `bd` E2E tests never run there.
 
 [Unreleased]: https://github.com/andrew-bierman/taskstore/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/andrew-bierman/taskstore/releases/tag/v0.1.0

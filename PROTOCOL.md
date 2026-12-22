@@ -109,7 +109,7 @@ Returned by `capabilities`. All fields are booleans. For backward compatibility 
 | --- | --- |
 | `rename_task` | Adapter supports updating a task's title via `rename_task` (default `false`). |
 | `move_task` | Adapter supports label/lane moves via `move_task` (default `false`). |
-| `delete_task` | Adapter supports task deletion (default `false`). |
+| `delete_task` | Reserved in v1 (default `false`): protocol v1 defines no `delete_task` method, the `TaskStore` interface has no delete operation, and no client call consumes the flag. |
 | `atomic_claim` | `claim` is decided atomically by the backend in one step, preventing two concurrent callers from both winning (default `false`). |
 | `cross_host_claim` | `atomic_claim` holds across claimers on different machines, not just processes sharing one local workspace (default `false`). |
 | `metadata` | Adapter supports `get_metadata` and `put_metadata` (defaults to `true` when omitted; set to `false` explicitly if unsupported). |

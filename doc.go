@@ -11,7 +11,10 @@
 //   - [AdapterBDDolt] ([BDDolt]): shells out to the classic bd CLI backed by Dolt.
 //   - [AdapterTK] ([TK]): shells out to the wedow/ticket (tk) CLI.
 //   - [AdapterCommand] ([Command]): speaks taskstore command protocol v1 (JSON
-//     over stdio) with any external adapter executable.
+//     over stdio) with any external adapter executable. Guarded mutations
+//     (rename_task, move_task) send the task's current status and assignee, and
+//     Create forwards the optional description, type, priority, and assignee
+//     params.
 //   - [AdapterBoard] ([Board]): talks to any @vercel/board (0.87.1) backend
 //     (Vercel Board, Boardwalk / boardwalk-cf, board-beads, or local servers)
 //     over HTTP or via direct [BoardBackend] injection. It also reaches the
@@ -23,10 +26,15 @@
 // This package is pure Go with no CGo dependencies. Rather than opening
 // backend database engines or mutating storage files directly, CLI and command
 // adapters delegate reads and mutations to subprocesses with bounded timeouts
-// and process-group cleanup (performing only lock-free, read-only metadata and
-// header inspection for [Revisioner]), while [Board] communicates over HTTP or
-// an injected [BoardBackend]. Backends remain the sole owners of their storage
-// formats, write locks, and concurrency invariants.
+// and process-group cleanup, while [Board] communicates over HTTP or an
+// injected [BoardBackend]. Built-in CLI adapters still read tracker files
+// directly and read-only, and never write them: [Revisioner] fingerprints the
+// SQLite database header plus its -wal / -shm / -wal-cert sidecars, the Dolt
+// noms/manifest contents and chunk-journal sizes, .beads/metadata.json, and
+// .tickets/*.md stats, and br-sqlite reads and parses the JSONL export reported
+// by br where for bulk dependency and comment hydration. No adapter opens a
+// database engine or takes a backend write lock, so backends remain the sole
+// owners of their storage formats, write locks, and concurrency invariants.
 //
 // # Capability Discovery
 //

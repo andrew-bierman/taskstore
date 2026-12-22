@@ -266,6 +266,16 @@ Adapters normalize backend failures into standard sentinel and typed errors:
 - `*AdapterError{Category, Cause}` — CLI exit, transport, or protocol decoding
   failure.
 
+**Status writes.** `br-sqlite`, `bd-dolt`, and `tk` validate
+`UpdateInput.Status` before spawning a tracker CLI and fail with
+`ErrInvalidConfig` on values that are empty or whitespace-only, contain
+whitespace or a control character, start with `-`, or are longer than 64 bytes
+— without applying any other field of the same update. Well-formed statuses
+outside the six normalized constants still pass through, because `bd` supports
+`bd config set status.custom` and `br` stores status strings verbatim. A
+well-formed status that `bd` refuses surfaces from `bd-dolt` as an error
+matching `ErrUnsupported` that keeps bd's message.
+
 ## Migrating from Beads (`bd` / `br`)
 
 If your Go tool currently shells out directly to `bd` or `br`, you can adopt
@@ -417,6 +427,11 @@ Your adapter can be written in any language.
 
 - Full wire specification: [`PROTOCOL.md`](PROTOCOL.md)
 - Copyable Go starter kit (stdlib only): [`examples/custom-adapter/`](examples/custom-adapter/)
+- Guarded mutations (`rename_task`, `move_task`) are sent with the task's
+  current `status` and `assignee`, so a guarded write fails with `ErrLostRace`
+  only when the task changed between taskstore's read and the write.
+- `create_task` accepts the optional `description`, `type`, `priority`, and
+  `assignee` params (see [`PROTOCOL.md`](PROTOCOL.md)).
 
 ## Testing, Security, and License
 
