@@ -69,3 +69,26 @@ jobs:
         run: go test -race -v -skip '^TestE2E' ./...
       - name: Run E2E tests (br-sqlite, tk, and board)
         run: go test -race -v -run 'TestE2E(BRSQLite|TK|BoardLocalBackend)' ./...
+
+  bd-dolt-e2e:
+    # Separate job: the bd adapter needs a pinned bd build plus Dolt, which the main suite does not install.
+    # Use self-hosted runner while private; automatically switch to ubuntu-latest once public so fork PRs never run on self-hosted.
+    runs-on: ${{ fromJSON(github.event.repository.private && '["self-hosted", "linux", "x64"]' || '"ubuntu-latest"') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - name: Install pinned dolt and bd for E2E
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://github.com/dolthub/dolt/releases/download/v2.7.3/dolt-linux-amd64.tar.gz \
+            | tar -xz -C "$HOME/.local/bin" --strip-components=2 dolt-linux-amd64/bin/dolt
+          curl -fsSL https://github.com/steveyegge/beads/releases/download/v1.3.4/beads_1.3.4_linux_amd64.tar.gz \
+            | tar -xz -C "$HOME/.local/bin" bd
+          chmod +x "$HOME/.local/bin/bd" "$HOME/.local/bin/dolt"
+          "$HOME/.local/bin/bd" --version
+          "$HOME/.local/bin/dolt" version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Run E2E tests (bd-dolt)
+        run: go test -race -count=1 -run 'TestE2EBDDolt' ./...
