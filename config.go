@@ -45,6 +45,32 @@ type Config struct {
 	Binary string `yaml:"binary,omitempty" json:"binary,omitempty"`
 	// Command specifies the executable and arguments for AdapterCommand.
 	Command []string `yaml:"command,omitempty" json:"command,omitempty"`
+	// CLIArgs supplies extra arguments for the CLI adapters (br, bd, tk); it is
+	// ignored by AdapterCommand and AdapterBoard. Each element is passed
+	// verbatim to the tracker CLI as one argv element, placed after the
+	// subcommand and the adapter's own positional arguments and flags: for br
+	// and bd invocations that the adapter terminates with `--json` they go
+	// immediately before that trailing `--json` (bd may still append
+	// `--actor <actor>` after it, exactly as before), and for every other bd
+	// invocation and for tk they are appended at the very end of argv. The
+	// adapters' minimal capability probes (`br --version`, `bd --version`,
+	// `tk help`) are never given them.
+	//
+	// The caller owns the safety of these values: taskstore does not validate
+	// them beyond rejecting elements containing a NUL byte and elements that
+	// would duplicate a flag the adapter appends itself — `--json` (br and bd
+	// JSON invocations always append it), `--actor` (br and bd append it
+	// whenever [Config.Actor] is set; rejected unconditionally for simplicity),
+	// and `--lock-timeout` in both the bare and `--lock-timeout=VALUE` forms
+	// (br always appends `--lock-timeout 5000`). `--readonly` and
+	// `--no-auto-import` are accepted, in both the bare and `=` forms: the
+	// adapters add them only when [Config.ReadOnly] is true, and CLIArgs is
+	// rejected in that mode, so they can never collide with an adapter
+	// argument. A non-empty CLIArgs is rejected with an error matching
+	// [ErrInvalidConfig] when [Config.ReadOnly] is true, because arbitrary
+	// extra flags could otherwise let a read-only invocation mutate the
+	// workspace.
+	CLIArgs []string `yaml:"cli_args,omitempty" json:"cli_args,omitempty"`
 	// Actor identifies the caller or worker for attribution, claims, releases, and heartbeats.
 	Actor string `yaml:"actor,omitempty" json:"actor,omitempty"`
 	// Timeout bounds each subprocess or HTTP invocation; values <= 0 default to DefaultTimeout.
@@ -100,6 +126,9 @@ func ResolveConfig(cfg Config) Config {
 	}
 	if cfg.Command != nil {
 		cfg.Command = slices.Clone(cfg.Command)
+	}
+	if cfg.CLIArgs != nil {
+		cfg.CLIArgs = slices.Clone(cfg.CLIArgs)
 	}
 	if cfg.Env != nil {
 		cfg.Env = slices.Clone(cfg.Env)

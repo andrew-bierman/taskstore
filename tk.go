@@ -20,6 +20,7 @@ type TK struct {
 	readOnly       bool
 	env            envPolicy
 	maxOutputBytes int
+	cliArgs        []string
 }
 
 var (
@@ -30,6 +31,9 @@ var (
 // NewTK constructs a TK adapter after locating the tk executable.
 func NewTK(cfg Config) (*TK, error) {
 	resolved := ResolveConfig(cfg)
+	if err := validateCLIArgs(resolved); err != nil {
+		return nil, err
+	}
 	env, err := newEnvPolicy(resolved)
 	if err != nil {
 		return nil, err
@@ -46,6 +50,7 @@ func NewTK(cfg Config) (*TK, error) {
 		readOnly:       resolved.ReadOnly,
 		env:            env,
 		maxOutputBytes: resolved.MaxOutputBytes,
+		cliArgs:        resolved.CLIArgs,
 	}, nil
 }
 
@@ -74,7 +79,16 @@ func (t *TK) run(ctx context.Context, args ...string) (string, error) {
 	if t.readOnly && !isTKReadOnlyArgs(args) {
 		return "", fmt.Errorf("%w: tk %s", ErrReadOnly, strings.Join(args, " "))
 	}
-	stdout, stderr, exitCode, err := runSubprocessWithOptions(ctx, t.subprocOpts(), t.bin, args, nil)
+	// Config.CLIArgs is applied here, at final argv assembly, so the read-only
+	// allow-list above keeps inspecting the adapter's own args only. tk passes
+	// no adapter-owned flags, so the extra arguments are appended at the end.
+	fullArgs := args
+	if len(t.cliArgs) > 0 {
+		fullArgs = make([]string, 0, len(args)+len(t.cliArgs))
+		fullArgs = append(fullArgs, args...)
+		fullArgs = append(fullArgs, t.cliArgs...)
+	}
+	stdout, stderr, exitCode, err := runSubprocessWithOptions(ctx, t.subprocOpts(), t.bin, fullArgs, nil)
 	if err == nil {
 		return string(stdout), nil
 	}

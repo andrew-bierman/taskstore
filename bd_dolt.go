@@ -19,6 +19,7 @@ type BDDolt struct {
 	readOnly       bool
 	env            envPolicy
 	maxOutputBytes int
+	cliArgs        []string
 }
 
 var (
@@ -29,6 +30,9 @@ var (
 // NewBDDolt constructs a BDDolt adapter after locating the bd executable.
 func NewBDDolt(cfg Config) (*BDDolt, error) {
 	resolved := ResolveConfig(cfg)
+	if err := validateCLIArgs(resolved); err != nil {
+		return nil, err
+	}
 	env, err := newEnvPolicy(resolved)
 	if err != nil {
 		return nil, err
@@ -45,6 +49,7 @@ func NewBDDolt(cfg Config) (*BDDolt, error) {
 		readOnly:       resolved.ReadOnly,
 		env:            env,
 		maxOutputBytes: resolved.MaxOutputBytes,
+		cliArgs:        resolved.CLIArgs,
 	}, nil
 }
 
@@ -82,30 +87,7 @@ func isBDReadOnlyArgs(args []string) bool {
 }
 
 func (b *BDDolt) runRaw(ctx context.Context, args ...string) ([]byte, error) {
-	if b.readOnly && !isBDReadOnlyArgs(args) {
-		return nil, fmt.Errorf("%w: bd %s", ErrReadOnly, strings.Join(args, " "))
-	}
-	fullArgs := make([]string, 0, len(args)+3)
-	if b.readOnly && (len(args) == 0 || args[0] != "--readonly") {
-		fullArgs = append(fullArgs, "--readonly")
-	}
-	fullArgs = append(fullArgs, args...)
-	if b.actor != "" {
-		fullArgs = append(fullArgs, "--actor", b.actor)
-	}
-
-	stdout, stderr, exitCode, err := runSubprocessWithOptions(ctx, b.subprocOpts(), b.bin, fullArgs, nil)
-	if err == nil {
-		return stdout, nil
-	}
-	if ctx.Err() != nil {
-		return nil, &AdapterError{Category: "bd_cli", Cause: ctx.Err()}
-	}
-	if errors.Is(err, context.DeadlineExceeded) || exitCode < 0 {
-		return nil, &AdapterError{Category: "bd_cli", Cause: err}
-	}
-	msg := strings.ToLower(strings.TrimSpace(string(stderr) + " " + string(stdout) + " " + err.Error()))
-	return nil, mapBDError(msg, err, exitCode)
+	return b.invoke(ctx, args, false)
 }
 
 // mapBDError classifies a bd CLI failure into a taskstore sentinel. Order
@@ -130,10 +112,55 @@ func mapBDError(msg string, err error, exitCode int) error {
 }
 
 func (b *BDDolt) run(ctx context.Context, args ...string) ([]byte, error) {
-	withJSON := make([]string, 0, len(args)+1)
-	withJSON = append(withJSON, args...)
-	withJSON = append(withJSON, "--json")
-	return b.runRaw(ctx, withJSON...)
+	return b.invoke(ctx, args, true)
+}
+
+// invoke assembles the final bd argv from the adapter's own args and spawns
+// bd. appendJSON selects the JSON-output path used by run. Config.CLIArgs is
+// applied only at final assembly, after the read-only allow-list has inspected
+// the adapter's own args, so extra arguments can never widen that allow-list.
+// On the JSON path they go immediately before the trailing --json; otherwise
+// they are appended at the very end of argv.
+func (b *BDDolt) invoke(ctx context.Context, args []string, appendJSON bool) ([]byte, error) {
+	// The read-only allow-list sees exactly the args it saw before: the
+	// adapter's own args plus the trailing --json on the run path.
+	checked := args
+	if appendJSON {
+		checked = make([]string, 0, len(args)+1)
+		checked = append(checked, args...)
+		checked = append(checked, "--json")
+	}
+	if b.readOnly && !isBDReadOnlyArgs(checked) {
+		return nil, fmt.Errorf("%w: bd %s", ErrReadOnly, strings.Join(checked, " "))
+	}
+	fullArgs := make([]string, 0, len(args)+len(b.cliArgs)+4)
+	if b.readOnly && (len(args) == 0 || args[0] != "--readonly") {
+		fullArgs = append(fullArgs, "--readonly")
+	}
+	fullArgs = append(fullArgs, args...)
+	if appendJSON {
+		fullArgs = append(fullArgs, b.cliArgs...)
+		fullArgs = append(fullArgs, "--json")
+	}
+	if b.actor != "" {
+		fullArgs = append(fullArgs, "--actor", b.actor)
+	}
+	if !appendJSON {
+		fullArgs = append(fullArgs, b.cliArgs...)
+	}
+
+	stdout, stderr, exitCode, err := runSubprocessWithOptions(ctx, b.subprocOpts(), b.bin, fullArgs, nil)
+	if err == nil {
+		return stdout, nil
+	}
+	if ctx.Err() != nil {
+		return nil, &AdapterError{Category: "bd_cli", Cause: ctx.Err()}
+	}
+	if errors.Is(err, context.DeadlineExceeded) || exitCode < 0 {
+		return nil, &AdapterError{Category: "bd_cli", Cause: err}
+	}
+	msg := strings.ToLower(strings.TrimSpace(string(stderr) + " " + string(stdout) + " " + err.Error()))
+	return nil, mapBDError(msg, err, exitCode)
 }
 
 // Capabilities reports supported optional operations for bd-dolt.

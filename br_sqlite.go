@@ -35,6 +35,7 @@ type BRSQLite struct {
 	readOnly       bool
 	env            envPolicy
 	maxOutputBytes int
+	cliArgs        []string
 
 	jsonlMu   sync.Mutex
 	jsonlEnv  string
@@ -73,6 +74,9 @@ type brHydratedFields struct {
 // NewBRSQLite constructs a BRSQLite adapter after locating the br executable.
 func NewBRSQLite(cfg Config) (*BRSQLite, error) {
 	resolved := ResolveConfig(cfg)
+	if err := validateCLIArgs(resolved); err != nil {
+		return nil, err
+	}
 	env, err := newEnvPolicy(resolved)
 	if err != nil {
 		return nil, err
@@ -89,6 +93,7 @@ func NewBRSQLite(cfg Config) (*BRSQLite, error) {
 		readOnly:       resolved.ReadOnly,
 		env:            env,
 		maxOutputBytes: resolved.MaxOutputBytes,
+		cliArgs:        resolved.CLIArgs,
 	}, nil
 }
 
@@ -121,7 +126,7 @@ func (b *BRSQLite) run(ctx context.Context, args ...string) ([]byte, error) {
 	if b.readOnly && !isBRReadOnlyArgs(args) {
 		return nil, fmt.Errorf("%w: br %s", ErrReadOnly, strings.Join(args, " "))
 	}
-	fullArgs := make([]string, 0, len(args)+6)
+	fullArgs := make([]string, 0, len(args)+len(b.cliArgs)+6)
 	fullArgs = append(fullArgs, args...)
 	if b.actor != "" {
 		fullArgs = append(fullArgs, "--actor", b.actor)
@@ -129,7 +134,12 @@ func (b *BRSQLite) run(ctx context.Context, args ...string) ([]byte, error) {
 	if b.readOnly {
 		fullArgs = append(fullArgs, "--no-auto-import")
 	}
-	fullArgs = append(fullArgs, "--lock-timeout", "5000", "--json")
+	fullArgs = append(fullArgs, "--lock-timeout", "5000")
+	// Config.CLIArgs is applied here, at final argv assembly, so the read-only
+	// allow-list above keeps inspecting the adapter's own args only, and
+	// immediately before the trailing --json.
+	fullArgs = append(fullArgs, b.cliArgs...)
+	fullArgs = append(fullArgs, "--json")
 
 	const maxAttempts = 6
 	for attempt := 0; attempt < maxAttempts; attempt++ {

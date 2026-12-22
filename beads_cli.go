@@ -216,6 +216,60 @@ func validateStatusInput(s Status) error {
 	return nil
 }
 
+// cliArgsOwnedFlags are the flags the br and bd adapters append to every
+// invocation that Config.CLIArgs can reach, so repeating one would leave the
+// CLI with two occurrences whose precedence is not guaranteed. Config.CLIArgs
+// rejects them at construction time instead.
+//
+// Only flags the adapters can actually duplicate are listed. `--readonly` (bd)
+// and `--no-auto-import` (br) are added solely when Config.ReadOnly is true,
+// and a non-empty CLIArgs is already rejected in that mode, so they can never
+// collide with the adapter's own argument and callers may pass them freely.
+var cliArgsOwnedFlags = []string{"--json", "--actor", "--lock-timeout"}
+
+// cliArgsOwnedFlagPrefixes are the `--flag=value` spellings of
+// cliArgsOwnedFlags that must be rejected for the same reason. Only
+// `--lock-timeout` has one: br always appends `--lock-timeout 5000`, and which
+// occurrence a clap-based CLI honours is unverified. A dedicated configurable
+// lock timeout is tracked separately.
+var cliArgsOwnedFlagPrefixes = []string{"--lock-timeout="}
+
+// validateCLIArgs rejects Config.CLIArgs values the CLI adapters cannot pass
+// through safely, before any subprocess is spawned: a non-empty CLIArgs when
+// Config.ReadOnly is true (arbitrary flags could make a read-only invocation
+// mutate the workspace), any element containing a NUL byte (which cannot cross
+// the process boundary), and any element equal to a flag the adapter appends
+// itself — `--json` (br run and bd run always append it), `--actor` (br and bd
+// append it whenever Config.Actor is set; rejected unconditionally for
+// simplicity, because the adapter's own value would then be ambiguous), and
+// `--lock-timeout` including its `--lock-timeout=VALUE` form (br always appends
+// `--lock-timeout 5000`). `--readonly` and `--no-auto-import` are accepted:
+// the adapters add them only in read-only mode, where CLIArgs is rejected
+// anyway, so they cannot be duplicated. Rejections wrap [ErrInvalidConfig].
+// Nil and empty CLIArgs are always valid.
+func validateCLIArgs(cfg Config) error {
+	if len(cfg.CLIArgs) == 0 {
+		return nil
+	}
+	if cfg.ReadOnly {
+		return fmt.Errorf("%w: cli_args is not allowed when read_only is true", ErrInvalidConfig)
+	}
+	for _, arg := range cfg.CLIArgs {
+		if strings.ContainsRune(arg, 0) {
+			return fmt.Errorf("%w: cli_args element must not contain a NUL byte", ErrInvalidConfig)
+		}
+		if slices.Contains(cliArgsOwnedFlags, arg) {
+			return fmt.Errorf("%w: cli_args must not contain %q, which the adapter passes itself", ErrInvalidConfig, arg)
+		}
+		for _, prefix := range cliArgsOwnedFlagPrefixes {
+			if strings.HasPrefix(arg, prefix) {
+				return fmt.Errorf("%w: cli_args must not contain %q, which the adapter passes itself", ErrInvalidConfig, arg)
+			}
+		}
+	}
+	return nil
+}
+
 func normalizeLabels(labels []string) []string {
 	if len(labels) == 0 {
 		return nil
