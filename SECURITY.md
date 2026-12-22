@@ -71,9 +71,14 @@ safely:
 
 ### Storage Isolation
 
-- Built-in CLI adapters never open tracker SQLite or Dolt databases directly;
-  they always go through the tracker's own CLI so lock files, schema migrations,
-  and write serialization remain owned by the tracker.
+- Built-in CLI adapters never open a tracker database engine or take a backend
+  write lock; reads and mutations go through the tracker's own CLI so lock
+  files, schema migrations, and write serialization remain owned by the tracker.
+  They do open tracker files read-only and never write them: `Revisioner` reads
+  the SQLite database header plus its `-wal` / `-shm` / `-wal-cert` sidecars,
+  the Dolt `noms/manifest` contents and chunk-journal sizes, `.beads/metadata.json`,
+  and `.tickets/*.md` stats, and `br-sqlite` reads and parses the JSONL export
+  reported by `br where` for bulk dependency and comment hydration.
 
 ### HTTP Adapter (`board`) Boundaries
 

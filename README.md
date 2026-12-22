@@ -49,11 +49,14 @@ database engine or acquires backend write locks directly.
 Two core invariants keep adapters predictable:
 
 1. **Each backend owns its locks and storage.** Built-in CLI adapters delegate
-   all mutations and queries to the tracker's own CLI (using read-only file
-   metadata/header inspection only for `Revisioner` change detection), while
-   `board` communicates over `@vercel/board`'s HTTP API or an injected
-   `BoardBackend`. Each backend retains full control over write locks, schema
-   migrations, and crash recovery.
+   mutations and queries to the tracker's own CLI, while `board` communicates
+   over `@vercel/board`'s HTTP API or an injected `BoardBackend`. CLI adapters
+   still read tracker files directly and read-only: `Revisioner` fingerprints
+   local metadata and headers, and `br-sqlite` reads and parses the
+   verified-fresh JSONL export to hydrate dependencies and comments in bulk. No
+   adapter opens a database engine or takes a backend write lock, so each
+   backend retains full control over write locks, schema migrations, and crash
+   recovery.
 2. **Runtime capability discovery.** Trackers differ in what they support
    (atomic claims, cross-host coordination, metadata, mutable labels, bulk
    comment hydration via `ListQuery.IncludeComments`, cheap store-level change
@@ -61,7 +64,8 @@ Two core invariants keep adapters predictable:
    feature flags (`RenameTask`, `MoveTask`, `DeleteTask`, `AtomicClaim`,
    `CrossHostClaim`, `Metadata`, `MutableLabels`, `Dependencies`,
    `ListComments`, `BulkComments`, `Revision`) and handle `ErrUnsupported` when
-   an optional operation is unavailable.
+   an optional operation is unavailable. `DeleteTask` is currently inert:
+   protocol v1 defines no delete RPC and `TaskStore` has no delete method.
 
 ## Adapter Matrix
 
@@ -71,11 +75,14 @@ Two core invariants keep adapters predictable:
 | `bd-dolt` | classic Beads (`bd`), Dolt | `bd ... --json` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes\* | Local Dolt\* |
 | `tk` | `wedow/ticket` (`tk`), Markdown+YAML | `tk ...` | No | No | No | No | No | Yes | Yes | Yes\* | Yes |
 | `board` | `@vercel/board` (`0.87.1`): Vercel Board, Boardwalk (`boardwalk-cf`), `board-beads`, `local()` | HTTP (`net/http`) or direct `BoardBackend` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No\* | No |
-| `command` | Any executable (protocol v1) | JSON over stdin/stdout | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Read-only\* | No\* | No\* | Dynamic\* |
+| `command` | Any executable (protocol v1) | JSON over stdin/stdout | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | No\* | No\* | No\* | Dynamic\* |
 
 \* `BulkComments` indicates whether `List(ctx, ListQuery{IncludeComments: true})`
 hydrates `Task.Comments` without issuing one call per task: `br-sqlite` reads
-verified-fresh `.beads/issues.jsonl` (falling back to batched `br show`),
+the JSONL export path reported by `br where` (`jsonl_path`) once more than
+three tasks need hydration and `br sync --status` reports that export present
+and in sync with the database, otherwise falling back to batched `br show`
+(100 IDs per call) and then to per-task `br dep list` / `br comments list`;
 `bd-dolt` runs a single read-only `bd --readonly export`, and `tk` reuses the
 notes already parsed during `List`; `board` still honors `IncludeComments: true`
 by fetching replies per task with `Replies > 0`, while `command` returns
@@ -84,13 +91,39 @@ by fetching replies per task with `Replies > 0`, while `command` returns
 (SQLite header/WAL/SHM sidecars, Dolt `noms/manifest` + chunk-journal sizes, or
 `.tickets/*.md` stats) with zero subprocesses; `bd-dolt` reports
 `Revision: false` (and returns `ErrUnsupported`) when configured against a
-remote or shared Dolt server. The `command` adapter reports `AtomicClaim`,
-`CrossHostClaim`, `RenameTask`, `Metadata`, `MutableLabels`, and `Revision`
-(plus `MoveTask` and `DeleteTask`) dynamically at runtime via the `capabilities`
-RPC method. Protocol v1 exposes `Dependencies` read-only via `BlockedBy`
-(`AddDependency`/`RemoveDependency` return `ErrUnsupported`) and does not define
-comment listing (`Comments` and `ListQuery.IncludeComments` return
-`ErrUnsupported`).
+remote or shared Dolt server.
+
+`Revisioner` is best-effort: it depends on the tracker's on-disk layout and
+environment — `BEADS_DIR`, `BEADS_DB`, `BEADS_DOLT_*`, `TICKETS_DIR`, the
+`.tickets` directory, and the `.beads/metadata.json` keys `backend`, `database`,
+`jsonl_export`, `dolt_mode`, `dolt_database`, `dolt_data_dir`, and
+`dolt_server_host` — so a differently configured repository can report
+`Revision: false` or return `ErrUnsupported`. Discovery walks *upward* from
+`Config.Path` to the filesystem root looking for `.beads` (and `.tickets` for
+`tk`) unless those environment variables override it, so a scratch directory
+nested inside another tracker repository can fingerprint the ancestor
+repository's files; `br-sqlite`'s bulk hydration likewise reads whatever JSONL
+path `br where` reports, which can lie outside `Config.Path`. Point
+`Config.Path` at the repository root and treat revision tokens as a hint.
+
+The `command` adapter reports `rename_task`, `move_task`, `delete_task`,
+`atomic_claim`, `cross_host_claim`, and `revision` verbatim from the adapter's
+`capabilities` RPC (one subprocess per `Capabilities` call); `metadata` defaults
+to `true` when the adapter omits it, and `mutable_labels` defaults to
+`move_task` and is always clamped to `mutable_labels && move_task`. All four
+built-in adapters report `MoveTask` and `DeleteTask` as `false`; only `command`
+can report them, and `DeleteTask` is currently inert (protocol v1 defines no
+delete RPC and `TaskStore` has no delete method). Protocol v1 clamps
+`Capabilities.Dependencies`, `ListComments`, and `BulkComments` to `false`:
+`Dependencies(ctx, id)` still returns blockers read-only from `Task.BlockedBy`,
+while `AddDependency`/`RemoveDependency` and comment listing (`Comments`,
+`ListQuery.IncludeComments`) return `ErrUnsupported`.
+
+`ListQuery.Limit` is applied in process after filtering and is never passed to
+the backend: `br-sqlite` and `bd-dolt` fetch with `list --limit 0`, `tk` lists
+IDs and then runs `tk show` per ID, `board` pages server-side (500 tasks per
+page) before filtering, and `command` sends no limit value on the wire, so a
+small `Limit` does not bound backend work or response size.
 
 ## Quickstart
 
@@ -223,7 +256,9 @@ Adapters normalize backend failures into standard sentinel and typed errors:
 - `ErrLostRace` / `*LostRaceError{ID, Owner}` — concurrent claim or guarded
   mutation lost a race (`*LostRaceError` matches `ErrLostRace` via `errors.Is`).
 - `ErrNotOwner` — caller's `Actor` does not hold the active claim.
-- `ErrFrozen` — backing store is temporarily frozen (for example, during migration).
+- `ErrFrozen` — backing store is temporarily frozen (for example, during
+  migration); no built-in adapter produces it, so it only surfaces when a
+  `command` adapter answers `error.code: "frozen"`.
 - `ErrUnsupported` — operation is not supported by the active adapter.
 - `ErrInvalidConfig` — invalid config, missing binary, or NUL bytes in command.
 - `ErrReadOnly` — mutating operation attempted on a store opened with `Config.ReadOnly: true`.
@@ -246,8 +281,8 @@ If your Go tool currently shells out directly to `bd` or `br`, you can adopt
 | `bd create ... --json` / `br create ... --json` | `Create(ctx, CreateInput{...})` |
 | `bd update <id> ...` / `br update <id> ...` | `Update(ctx, id, UpdateInput{...})` |
 | `bd update <id> --claim` / `br update <id> --claim` | `Claim(ctx, id)` |
-| `bd update <id> --status open --assignee ""` | `Release(ctx, id)` |
-| Ownership / liveness check on `in_progress` claim | `Heartbeat(ctx, id)` |
+| `bd update <id> --status open --assignee "" --force` / `br update <id> --status open --assignee ""` / `tk reopen <id>` / `POST /tasks/:id/release` | `Release(ctx, id)` — each adapter first re-reads the task and checks ownership or status |
+| Ownership / liveness check on `in_progress` claim | `Heartbeat(ctx, id)` — `br`/`bd`/`tk` only re-read the task with `show <id>` and return `ErrNotOwner`; `board` renews the lease via `POST /tasks/:id/renew` |
 | `bd close <id> --reason ...` / `br close <id> --reason ...` | `Close(ctx, id, CloseInput{Reason, IfAssignee, Force})` |
 | `bd dep add\|remove\|list` / `br dep add\|remove\|list` | `AddDependency`, `RemoveDependency`, `Dependencies` |
 | `bd label add\|remove` / `br label add\|remove` | `AddLabel`, `RemoveLabel` |
