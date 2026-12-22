@@ -60,8 +60,6 @@ safely:
 - **Output caps:** Subprocess `stdout` is bounded to `Config.MaxOutputBytes`
   (defaults to **16 MiB**) and `stderr` to **1 MiB** in memory; exceeding
   either limit aborts the call with an error matching `ErrOutputLimit`.
-  `Config.MaxOutputBytes` applies to subprocess `stdout` only; `board` HTTP
-  responses are always capped at 16 MiB.
 - **Per-call timeouts:** Every subprocess runs under a `context.WithTimeout`
   deadline (`Config.Timeout`, defaulting to `30s`) in addition to the caller's
   context.
@@ -90,10 +88,9 @@ safely:
   committed config files.
 - **No CLI argument surface:** `AdapterBoard` communicates over JSON HTTP APIs
   with `url.PathEscape` applied to task IDs, avoiding CLI argument injection.
-- **Bounded responses & timeouts:** HTTP responses are capped at **16 MiB**
-  (`Config.MaxOutputBytes` applies to subprocess `stdout` only and does not
-  change this cap) and every request honors `Config.Timeout` (default `30s`)
-  and the caller's `context.Context`.
+- **Bounded responses & timeouts:** HTTP responses are capped at **16 MiB** and
+  every request honors `Config.Timeout` (default `30s`) and the caller's
+  `context.Context`.
 - **Auth header scoping & redirect blocking:** `Authorization: Bearer` and
   `x-board-profile` are omitted on unauthenticated `GET /` discovery calls (and
   rejected in `BoardConfig.Headers`), while Cloudflare Access and static proxy

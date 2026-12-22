@@ -262,7 +262,7 @@ Adapters normalize backend failures into standard sentinel and typed errors:
 - `ErrUnsupported` — operation is not supported by the active adapter.
 - `ErrInvalidConfig` — invalid config, missing binary, or NUL bytes in command.
 - `ErrReadOnly` — mutating operation attempted on a store opened with `Config.ReadOnly: true`.
-- `ErrOutputLimit` — subprocess `stdout` exceeded `Config.MaxOutputBytes` (default `DefaultMaxOutputBytes`, 16 MiB) or `stderr` exceeded 1 MiB. `Config.MaxOutputBytes` caps subprocess `stdout` only; `board` HTTP responses are always capped at 16 MiB.
+- `ErrOutputLimit` — subprocess `stdout` exceeded `Config.MaxOutputBytes` (default `DefaultMaxOutputBytes`, 16 MiB) or `stderr` exceeded 1 MiB.
 - `*AdapterError{Category, Cause}` — CLI exit, transport, or protocol decoding
   failure.
 
