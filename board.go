@@ -509,6 +509,10 @@ func (b *Board) evictExpiredClaim(id string, now time.Time) {
 	_ = b.evictStaleClaim(context.Background(), id, now)
 }
 
+// errBoardNoPrincipal marks a board whose GET /me response carries no
+// principal, meaning the deployment has no principal+profile actor concept.
+var errBoardNoPrincipal = errors.New("board /me response did not include principal")
+
 func (b *Board) callerPrincipal(ctx context.Context) (string, error) {
 	b.mu.Lock()
 	cached := b.principal
@@ -522,7 +526,7 @@ func (b *Board) callerPrincipal(ctx context.Context) (string, error) {
 	}
 	p := strings.TrimSpace(me.Principal)
 	if p == "" {
-		return "", fmt.Errorf("%w: board /me response did not include principal", ErrInvalidConfig)
+		return "", fmt.Errorf("%w: %w", ErrInvalidConfig, errBoardNoPrincipal)
 	}
 	b.mu.Lock()
 	b.principal = p
@@ -533,6 +537,8 @@ func (b *Board) callerPrincipal(ctx context.Context) (string, error) {
 // qualifyAssignee converts a bare profile name (e.g., "worker-1") into
 // "<principal>+<lowercase-profile>" as required by @vercel/board's task `for`
 // and `assign` APIs, while preserving already-qualified actor IDs containing ":".
+// On a board that reports no principal there is nothing to qualify against, so
+// the validated raw assignee passes through unchanged.
 func (b *Board) qualifyAssignee(ctx context.Context, raw string) (string, error) {
 	assignee := strings.TrimSpace(raw)
 	if assignee == "" {
@@ -546,6 +552,9 @@ func (b *Board) qualifyAssignee(ctx context.Context, raw string) (string, error)
 	}
 	principal, err := b.callerPrincipal(ctx)
 	if err != nil {
+		if errors.Is(err, errBoardNoPrincipal) {
+			return assignee, nil
+		}
 		return "", err
 	}
 	return principal + "+" + strings.ToLower(assignee), nil
@@ -565,6 +574,11 @@ func (b *Board) matchesAssignee(ctx context.Context, current, expected string) (
 	}
 	callerPrincipal, err := b.callerPrincipal(ctx)
 	if err != nil {
+		if errors.Is(err, errBoardNoPrincipal) {
+			// Without a principal the caller's own profile cannot be proven,
+			// so a bare profile never matches.
+			return false, nil
+		}
 		return false, err
 	}
 	return principal == callerPrincipal, nil

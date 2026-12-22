@@ -1874,3 +1874,95 @@ func (c *conflictEditBoardBackend) EditMessage(ctx context.Context, id string, r
 	}
 	return &BoardAPIError{Status: 409, Code: "revision_conflict", Message: "stale revision"}
 }
+
+// noPrincipalBoardBackend answers GET /me without a principal (a deployment
+// with no principal+profile actor concept) and records the assignee values the
+// adapter sends on create and assign.
+type noPrincipalBoardBackend struct {
+	BoardBackend
+
+	mu       sync.Mutex
+	created  []string
+	assigned []string
+}
+
+func (n *noPrincipalBoardBackend) Me(ctx context.Context) (BoardMe, error) {
+	return BoardMe{Actor: "worker-a", Kind: "agent", Handle: "worker-a", Name: "Worker"}, nil
+}
+
+func (n *noPrincipalBoardBackend) CreateTask(ctx context.Context, req BoardCreateTaskRequest) (BoardCreateTaskResponse, error) {
+	if req.For != nil {
+		n.mu.Lock()
+		n.created = append(n.created, *req.For)
+		n.mu.Unlock()
+	}
+	// The in-memory backend only accepts actors under its own principal; drop
+	// For so the recorded value is what the adapter sent.
+	req.For = nil
+	return n.BoardBackend.CreateTask(ctx, req)
+}
+
+func (n *noPrincipalBoardBackend) AssignTask(ctx context.Context, id string, req BoardAssignRequest) (BoardMessage, error) {
+	if req.For != nil {
+		n.mu.Lock()
+		n.assigned = append(n.assigned, *req.For)
+		n.mu.Unlock()
+	}
+	req.For = nil
+	return n.BoardBackend.AssignTask(ctx, id, req)
+}
+
+func TestBoardWithoutPrincipalPassesAssigneesThrough(t *testing.T) {
+	ctx := context.Background()
+	mem := newMemBoardBackend()
+	backend := &noPrincipalBoardBackend{BoardBackend: mem.forActor("worker-a")}
+	store, err := NewBoardWithBackend(backend, Config{Actor: "worker-a"})
+	if err != nil {
+		t.Fatalf("NewBoardWithBackend: %v", err)
+	}
+
+	task, err := store.Create(ctx, CreateInput{Title: "No principal", Assignee: "worker-a"})
+	if err != nil {
+		t.Fatalf("Create with Assignee on a board without a principal = %v, want nil", err)
+	}
+	backend.mu.Lock()
+	created := append([]string(nil), backend.created...)
+	backend.mu.Unlock()
+	if len(created) != 1 || created[0] != "worker-a" {
+		t.Fatalf("Create sent for=%v, want [worker-a] passed through unchanged", created)
+	}
+
+	// A bare profile cannot be proven to belong to the caller without a
+	// principal, so it reports a mismatch instead of failing the call.
+	matched, err := store.matchesAssignee(ctx, "other:user:bob+worker-a", "worker-a")
+	if err != nil || matched {
+		t.Fatalf("matchesAssignee without a principal = (%v, %v), want (false, nil)", matched, err)
+	}
+
+	// Bare assignees are still validated.
+	if _, err := store.Create(ctx, CreateInput{Title: "Bad assignee", Assignee: "!!invalid"}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("Create with invalid bare assignee = %v, want ErrInvalidConfig", err)
+	}
+
+	// Full actor IDs still pass through untouched.
+	if _, err := store.Create(ctx, CreateInput{Title: "Qualified", Assignee: "other:user:bob+worker-a"}); err != nil {
+		t.Fatalf("Create with qualified assignee = %v, want nil", err)
+	}
+	backend.mu.Lock()
+	created = append([]string(nil), backend.created...)
+	backend.mu.Unlock()
+	if len(created) != 2 || created[1] != "other:user:bob+worker-a" {
+		t.Fatalf("Create sent for=%v, want the qualified actor ID passed through", created)
+	}
+
+	assignee := "worker-b"
+	if _, err := store.Update(ctx, task.ID, UpdateInput{Assignee: &assignee}); err != nil {
+		t.Fatalf("Update with Assignee on a board without a principal = %v, want nil", err)
+	}
+	backend.mu.Lock()
+	assigned := append([]string(nil), backend.assigned...)
+	backend.mu.Unlock()
+	if len(assigned) != 1 || assigned[0] != "worker-b" {
+		t.Fatalf("Update sent for=%v, want [worker-b] passed through unchanged", assigned)
+	}
+}
