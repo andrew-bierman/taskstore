@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -25,17 +28,46 @@ const (
 	boardPriorityLabelKey = "taskstore.priority"
 	boardTypeLabelKey     = "taskstore.type"
 	boardDeferLabelKey    = "taskstore.defer_until"
+
+	// defaultBoardName is the hosted Vercel Board name used when hosted mode is
+	// selected without an explicit name. A team may have several boards; the
+	// default one is named "General" (names match case-insensitively).
+	defaultBoardName = "General"
+	// defaultBoardAPI is the hosted Vercel API origin.
+	defaultBoardAPI = "https://api.vercel.com"
+	// hostedBoardPath is the hosted board mount path prefix; the board name or
+	// ID is appended as a single URL-escaped path segment.
+	hostedBoardPath = "/v1/messageboard/boards/"
+	// maxBoardNameLen bounds a hosted board name.
+	maxBoardNameLen = 64
 )
 
 // BoardConfig configures the @vercel/board (Boardwalk / Vercel Board / board-beads) adapter.
 type BoardConfig struct {
 	// URL is the base mount URL of the board HTTP API (for example,
 	// "http://127.0.0.1:4100/api/board" or "https://board.example.com/api/board").
-	// When empty in HTTP mode, NewBoard falls back to the BOARD_URL environment variable.
+	// Query parameters on the base URL (for example the hosted "?teamId=…"
+	// scope) are preserved on every request. When empty in HTTP mode, NewBoard
+	// falls back to the BOARD_URL environment variable and then to the hosted
+	// Vercel Board mount when Name or Team is configured.
 	URL string `yaml:"url,omitempty" json:"url,omitempty"`
 	// Token is the Bearer credential sent in the Authorization header.
-	// When empty in HTTP mode, NewBoard falls back to the BOARD_TOKEN environment variable.
+	// When empty in HTTP mode, NewBoard falls back to the BOARD_TOKEN and then
+	// the VERCEL_AUTH_TOKEN environment variables (never VERCEL_TOKEN).
 	Token string `yaml:"token,omitempty" json:"token,omitempty"`
+	// Name is the hosted Vercel Board name (or board ID) used to build the
+	// hosted mount URL when no explicit URL is configured. It defaults to
+	// "General" in hosted mode. Names match case-insensitively; a value
+	// starting with "brd_" is read by the API as a board ID and is passed
+	// through unchanged. Hosted mode is only selected when Name or Team (or
+	// BOARD_NAME / BOARD_TEAM / VERCEL_ORG_ID) is configured.
+	Name string `yaml:"name,omitempty" json:"name,omitempty"`
+	// Team scopes hosted board requests to a Vercel team: a team ID ("team_…")
+	// is sent as ?teamId=, any other value (a slug) is sent as ?slug=.
+	Team string `yaml:"team,omitempty" json:"team,omitempty"`
+	// API is the hosted API origin used to build the hosted mount URL
+	// (defaults to "https://api.vercel.com").
+	API string `yaml:"api,omitempty" json:"api,omitempty"`
 	// Channel is the default board channel path for creating and listing tasks
 	// (defaults to "tasks"). Segments must match [a-z0-9][a-z0-9_-]* joined by "/".
 	Channel string `yaml:"channel,omitempty" json:"channel,omitempty"`
@@ -79,7 +111,14 @@ var _ TaskStore = (*Board)(nil)
 // If cfg.Board.Backend is non-nil, the adapter uses it directly without
 // constructing an HTTP client. Otherwise it configures a [BoardHTTPBackend]
 // from cfg.Board with environment fallbacks for BOARD_URL, BOARD_TOKEN,
-// CF_ACCESS_CLIENT_ID, and CF_ACCESS_CLIENT_SECRET.
+// VERCEL_AUTH_TOKEN, CF_ACCESS_CLIENT_ID, and CF_ACCESS_CLIENT_SECRET.
+//
+// The base URL resolves in order: Board.URL, then BOARD_URL, then the hosted
+// Vercel Board mount (Board.API + /v1/messageboard/boards/<name> plus a
+// ?teamId= or ?slug= team scope). The hosted mount is only used when the
+// caller opted in by configuring Board.Name or Board.Team (or the BOARD_NAME,
+// BOARD_TEAM, or VERCEL_ORG_ID environment variables); otherwise a missing URL
+// still fails with [ErrInvalidConfig].
 func NewBoard(cfg Config) (*Board, error) {
 	resolved := ResolveConfig(cfg)
 	env, err := newEnvPolicy(resolved)
@@ -108,12 +147,19 @@ func NewBoard(cfg Config) (*Board, error) {
 		}
 		leaseSeconds = int(bc.Lease / time.Second)
 	}
+	if err := validateBoardHostedConfig(bc); err != nil {
+		return nil, err
+	}
 
 	backend := bc.Backend
 	if backend == nil {
+		boardURL, err := resolveBoardURL(bc, env)
+		if err != nil {
+			return nil, err
+		}
 		httpBackend, err := NewBoardHTTPBackend(BoardHTTPConfig{
-			URL:                  firstNonEmpty(bc.URL, env.getenv("BOARD_URL")),
-			Token:                firstNonEmpty(bc.Token, env.getenv("BOARD_TOKEN")),
+			URL:                  boardURL,
+			Token:                firstNonEmpty(bc.Token, env.getenv("BOARD_TOKEN"), env.getenv("VERCEL_AUTH_TOKEN")),
 			Profile:              resolved.Actor,
 			CFAccessClientID:     firstNonEmpty(bc.CFAccessClientID, env.getenv("CF_ACCESS_CLIENT_ID")),
 			CFAccessClientSecret: firstNonEmpty(bc.CFAccessClientSecret, env.getenv("CF_ACCESS_CLIENT_SECRET")),
@@ -134,6 +180,149 @@ func NewBoard(cfg Config) (*Board, error) {
 		readOnly:     resolved.ReadOnly,
 		claims:       make(map[string]BoardClaim),
 	}, nil
+}
+
+// validateBoardHostedConfig validates the explicitly configured hosted board
+// fields, including when an explicit board URL makes them unused.
+func validateBoardHostedConfig(bc BoardConfig) error {
+	if bc.Name != "" {
+		if err := validateBoardName(bc.Name); err != nil {
+			return err
+		}
+	}
+	if bc.Team != "" {
+		if err := validateBoardTeam(bc.Team); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(bc.API) != "" {
+		if _, err := parseBoardAPIOrigin(bc.API); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateBoardName enforces the hosted board name rules: 1-64 characters, no
+// "/" path separators, and never "." or ".." (which the API reads as path
+// steps). Names starting with "brd_" are board IDs and pass through unchanged.
+func validateBoardName(name string) error {
+	if name == "" || utf8.RuneCountInString(name) > maxBoardNameLen {
+		return fmt.Errorf("%w: board name must be 1-%d characters", ErrInvalidConfig, maxBoardNameLen)
+	}
+	if strings.Contains(name, "/") {
+		return fmt.Errorf("%w: board name must not contain %q", ErrInvalidConfig, "/")
+	}
+	if name == "." || name == ".." {
+		return fmt.Errorf("%w: board name must not be %q (the API reads it as a path step)", ErrInvalidConfig, name)
+	}
+	return nil
+}
+
+// validateBoardTeam enforces the hosted team selector rules: non-empty and free
+// of whitespace, control characters, "/", "?", and "#".
+func validateBoardTeam(team string) error {
+	if team == "" {
+		return fmt.Errorf("%w: board team must not be empty", ErrInvalidConfig)
+	}
+	for _, r := range team {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '/' || r == '?' || r == '#' {
+			return fmt.Errorf("%w: board team must not contain whitespace, control characters, '/', '?', or '#'", ErrInvalidConfig)
+		}
+	}
+	return nil
+}
+
+// parseBoardAPIOrigin validates a hosted API origin, defaulting to
+// https://api.vercel.com when api is empty.
+func parseBoardAPIOrigin(api string) (*url.URL, error) {
+	origin := strings.TrimSpace(api)
+	if origin == "" {
+		origin = defaultBoardAPI
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return nil, fmt.Errorf("%w: invalid board api origin (expected http or https URL with host)", ErrInvalidConfig)
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, fmt.Errorf("%w: board api origin must not include userinfo, query parameters, or fragments", ErrInvalidConfig)
+	}
+	return parsed, nil
+}
+
+// resolveBoardURL resolves the board base URL: explicit Board.URL, then
+// BOARD_URL, then the hosted Vercel Board mount when the caller opted in by
+// configuring Name or Team (or BOARD_NAME / BOARD_TEAM / VERCEL_ORG_ID). It
+// returns "" when nothing is configured, leaving [NewBoardHTTPBackend] to
+// report the missing-URL error.
+func resolveBoardURL(bc BoardConfig, env envPolicy) (string, error) {
+	if explicit := strings.TrimSpace(bc.URL); explicit != "" {
+		return explicit, nil
+	}
+	if fromEnv := strings.TrimSpace(env.getenv("BOARD_URL")); fromEnv != "" {
+		return fromEnv, nil
+	}
+
+	name, team := bc.Name, bc.Team
+	optedIn := name != "" || team != ""
+
+	if name == "" {
+		if envName := env.getenv("BOARD_NAME"); envName != "" {
+			if err := validateBoardName(envName); err != nil {
+				return "", err
+			}
+			name = envName
+			optedIn = true
+		}
+	}
+	if team == "" {
+		for _, key := range []string{"BOARD_TEAM", "VERCEL_ORG_ID"} {
+			envTeam := env.getenv(key)
+			if envTeam == "" {
+				continue
+			}
+			if err := validateBoardTeam(envTeam); err != nil {
+				return "", err
+			}
+			team = envTeam
+			optedIn = true
+			break
+		}
+	}
+	if !optedIn {
+		return "", nil
+	}
+	if name == "" {
+		name = defaultBoardName
+	}
+	return hostedBoardURL(bc.API, name, team)
+}
+
+// hostedBoardURL builds the hosted Vercel Board mount URL from the API origin,
+// the URL-escaped board name or ID, and the optional team scope query parameter.
+func hostedBoardURL(api, name, team string) (string, error) {
+	origin, err := parseBoardAPIOrigin(api)
+	if err != nil {
+		return "", err
+	}
+	u := *origin
+	u.Path = strings.TrimRight(origin.Path, "/") + hostedBoardPath + name
+	escaped := strings.TrimRight(origin.EscapedPath(), "/") + hostedBoardPath + url.PathEscape(name)
+	if escaped == u.Path {
+		u.RawPath = ""
+	} else {
+		u.RawPath = escaped
+	}
+	if team != "" {
+		q := url.Values{}
+		if strings.HasPrefix(team, "team_") {
+			q.Set("teamId", team)
+		} else {
+			q.Set("slug", team)
+		}
+		u.RawQuery = q.Encode()
+	}
+	return u.String(), nil
 }
 
 // NewBoardWithBackend constructs a [Board] adapter directly around backend
