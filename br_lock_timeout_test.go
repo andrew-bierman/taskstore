@@ -148,6 +148,59 @@ func TestBRSQLiteLockTimeoutThroughOpen(t *testing.T) {
 	}
 }
 
+func TestBRSQLiteLockTimeoutWithCLIArgs(t *testing.T) {
+	t.Run("cli_args_sit_between_the_timeout_and_json", func(t *testing.T) {
+		got := brLockTimeoutArgv(t, Config{
+			BRLockTimeout: 12 * time.Second,
+			CLIArgs:       []string{"--verbose", "--no-auto-import"},
+		})
+		want := []string{
+			"show", "t-1", "--actor", "worker-a",
+			"--lock-timeout", "12000",
+			"--verbose", "--no-auto-import",
+			"--json",
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("argv = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("default_timeout_still_applies_with_cli_args", func(t *testing.T) {
+		got := brLockTimeoutArgv(t, Config{CLIArgs: []string{"--verbose"}})
+		want := []string{"show", "t-1", "--actor", "worker-a", "--lock-timeout", "5000", "--verbose", "--json"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("argv = %v, want %v", got, want)
+		}
+	})
+
+	for _, bad := range []string{"--lock-timeout", "--lock-timeout=9000", "--json", "--actor"} {
+		t.Run("rejects_owned_flag_"+bad, func(t *testing.T) {
+			clearTrackerEnv(t)
+			dir := t.TempDir()
+			logPath := filepath.Join(dir, "br.log")
+			t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+			t.Setenv("TASKSTORE_FAKE_CLI_MODE", "br")
+			t.Setenv("TASKSTORE_FAKE_CLI_LOG", logPath)
+
+			_, err := NewBRSQLite(Config{
+				Adapter:       AdapterBRSQLite,
+				Path:          dir,
+				Binary:        os.Args[0],
+				Actor:         "worker-a",
+				Timeout:       10 * time.Second,
+				BRLockTimeout: 12 * time.Second,
+				CLIArgs:       []string{"--verbose", bad},
+			})
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("CLIArgs containing %q with a valid BRLockTimeout: expected ErrInvalidConfig, got %v", bad, err)
+			}
+			if calls := readFakeCLILog(t, logPath); len(calls) != 0 {
+				t.Fatalf("rejected configuration spawned br subprocesses: %v", calls)
+			}
+		})
+	}
+}
+
 func TestBRSQLiteLockTimeoutFromConfigFile(t *testing.T) {
 	t.Run("yaml_duration", func(t *testing.T) {
 		cfgPath := filepath.Join(t.TempDir(), "taskstore.yaml")

@@ -62,7 +62,8 @@ type Config struct {
 	// JSON invocations always append it), `--actor` (br and bd append it
 	// whenever [Config.Actor] is set; rejected unconditionally for simplicity),
 	// and `--lock-timeout` in both the bare and `--lock-timeout=VALUE` forms
-	// (br always appends `--lock-timeout 5000`). `--readonly` and
+	// (br always appends `--lock-timeout` itself: 5 seconds by default,
+	// configurable via [Config.BRLockTimeout]). `--readonly` and
 	// `--no-auto-import` are accepted, in both the bare and `=` forms: the
 	// adapters add them only when [Config.ReadOnly] is true, and CLIArgs is
 	// rejected in that mode, so they can never collide with an adapter
@@ -104,7 +105,7 @@ type Config struct {
 	// `--lock-timeout <milliseconds>`, truncated to whole milliseconds.
 	// Positive values below 1ms cannot be expressed in br's whole-millisecond
 	// granularity and are rejected with [ErrInvalidConfig] by [NewBRSQLite].
-	// Config.CLIArgs cannot override it: `--lock-timeout` is an adapter-owned
+	// [Config.CLIArgs] cannot override it: `--lock-timeout` is an adapter-owned
 	// flag in both the bare and `--lock-timeout=VALUE` forms.
 	BRLockTimeout time.Duration `yaml:"br_lock_timeout,omitempty" json:"br_lock_timeout,omitempty"`
 }

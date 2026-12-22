@@ -229,9 +229,9 @@ var cliArgsOwnedFlags = []string{"--json", "--actor", "--lock-timeout"}
 
 // cliArgsOwnedFlagPrefixes are the `--flag=value` spellings of
 // cliArgsOwnedFlags that must be rejected for the same reason. Only
-// `--lock-timeout` has one: br always appends `--lock-timeout 5000`, and which
-// occurrence a clap-based CLI honours is unverified. A dedicated configurable
-// lock timeout is tracked separately.
+// `--lock-timeout` has one: br always appends `--lock-timeout` itself (5
+// seconds by default, configurable via [Config.BRLockTimeout]), and which
+// occurrence a clap-based CLI honours is unverified.
 var cliArgsOwnedFlagPrefixes = []string{"--lock-timeout="}
 
 // validateCLIArgs rejects Config.CLIArgs values the CLI adapters cannot pass
@@ -243,7 +243,8 @@ var cliArgsOwnedFlagPrefixes = []string{"--lock-timeout="}
 // append it whenever Config.Actor is set; rejected unconditionally for
 // simplicity, because the adapter's own value would then be ambiguous), and
 // `--lock-timeout` including its `--lock-timeout=VALUE` form (br always appends
-// `--lock-timeout 5000`). `--readonly` and `--no-auto-import` are accepted:
+// `--lock-timeout` itself: 5 seconds by default, configurable via
+// [Config.BRLockTimeout]). `--readonly` and `--no-auto-import` are accepted:
 // the adapters add them only in read-only mode, where CLIArgs is rejected
 // anyway, so they cannot be duplicated. Rejections wrap [ErrInvalidConfig].
 // Nil and empty CLIArgs are always valid.
