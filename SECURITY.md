@@ -60,6 +60,8 @@ safely:
 - **Output caps:** Subprocess `stdout` is bounded to `Config.MaxOutputBytes`
   (defaults to **16 MiB**) and `stderr` to **1 MiB** in memory; exceeding
   either limit aborts the call with an error matching `ErrOutputLimit`.
+  `Config.MaxOutputBytes` applies to subprocess `stdout` only; `board` HTTP
+  responses are always capped at 16 MiB.
 - **Per-call timeouts:** Every subprocess runs under a `context.WithTimeout`
   deadline (`Config.Timeout`, defaulting to `30s`) in addition to the caller's
   context.
@@ -71,9 +73,14 @@ safely:
 
 ### Storage Isolation
 
-- Built-in CLI adapters never open tracker SQLite or Dolt databases directly;
-  they always go through the tracker's own CLI so lock files, schema migrations,
-  and write serialization remain owned by the tracker.
+- Built-in CLI adapters never open a tracker database engine or take a backend
+  write lock; reads and mutations go through the tracker's own CLI so lock
+  files, schema migrations, and write serialization remain owned by the tracker.
+  They do open tracker files read-only and never write them: `Revisioner` reads
+  the SQLite database header plus its `-wal` / `-shm` / `-wal-cert` sidecars,
+  the Dolt `noms/manifest` contents and chunk-journal sizes, `.beads/metadata.json`,
+  and `.tickets/*.md` stats, and `br-sqlite` reads and parses the JSONL export
+  reported by `br where` for bulk dependency and comment hydration.
 
 ### HTTP Adapter (`board`) Boundaries
 
@@ -83,9 +90,10 @@ safely:
   committed config files.
 - **No CLI argument surface:** `AdapterBoard` communicates over JSON HTTP APIs
   with `url.PathEscape` applied to task IDs, avoiding CLI argument injection.
-- **Bounded responses & timeouts:** HTTP responses are capped at **16 MiB** and
-  every request honors `Config.Timeout` (default `30s`) and the caller's
-  `context.Context`.
+- **Bounded responses & timeouts:** HTTP responses are capped at **16 MiB**
+  (`Config.MaxOutputBytes` applies to subprocess `stdout` only and does not
+  change this cap) and every request honors `Config.Timeout` (default `30s`)
+  and the caller's `context.Context`.
 - **Auth header scoping & redirect blocking:** `Authorization: Bearer` and
   `x-board-profile` are omitted on unauthenticated `GET /` discovery calls (and
   rejected in `BoardConfig.Headers`), while Cloudflare Access and static proxy
