@@ -324,11 +324,12 @@ func defaultBoardNamespaces() boardNamespaces {
 // withDefaults fills in the default namespaces for a zero value so a Board
 // built without NewBoard still encodes and decodes the documented defaults.
 func (n boardNamespaces) withDefaults() boardNamespaces {
+	defaults := defaultBoardNamespaces()
 	if n.label == "" {
-		n.label = boardLabelPrefix
+		n.label = defaults.label
 	}
 	if n.meta == "" {
-		n.meta = boardMetaPrefix
+		n.meta = defaults.meta
 	}
 	return n
 }
@@ -336,11 +337,12 @@ func (n boardNamespaces) withDefaults() boardNamespaces {
 // resolveBoardNamespaces validates the configured label namespaces and returns
 // the namespaces every encode and decode site must use.
 func resolveBoardNamespaces(bc BoardConfig) (boardNamespaces, error) {
-	label, err := resolveBoardPrefix("label", bc.LabelPrefix, boardLabelPrefix)
+	defaults := defaultBoardNamespaces()
+	label, err := resolveBoardPrefix("label", bc.LabelPrefix, defaults.label)
 	if err != nil {
 		return boardNamespaces{}, err
 	}
-	meta, err := resolveBoardPrefix("metadata", bc.MetadataPrefix, boardMetaPrefix)
+	meta, err := resolveBoardPrefix("metadata", bc.MetadataPrefix, defaults.meta)
 	if err != nil {
 		return boardNamespaces{}, err
 	}
@@ -1419,16 +1421,6 @@ func (b *Board) SetMetadata(ctx context.Context, id, key, value string) error {
 	}))
 }
 
-// boardMessageToTask decodes msg using the default namespaces.
-func boardMessageToTask(msg BoardMessage) Task {
-	return defaultBoardNamespaces().messageToTask(msg)
-}
-
-// boardMessageToTaskAt decodes msg at now using the default namespaces.
-func boardMessageToTaskAt(msg BoardMessage, now time.Time) Task {
-	return defaultBoardNamespaces().messageToTaskAt(msg, now)
-}
-
 func (n boardNamespaces) messageToTask(msg BoardMessage) Task {
 	return n.messageToTaskAt(msg, time.Now().UTC())
 }
@@ -1593,11 +1585,6 @@ func splitBoardTaskText(text string) (string, string) {
 	return normalized, ""
 }
 
-// encodeCreateBoardLabels encodes input using the default namespaces.
-func encodeCreateBoardLabels(input CreateInput) (map[string]string, error) {
-	return defaultBoardNamespaces().encodeCreateLabels(input)
-}
-
 func (n boardNamespaces) encodeCreateLabels(input CreateInput) (map[string]string, error) {
 	labels := make(map[string]string)
 	for _, lbl := range input.Labels {
@@ -1634,11 +1621,6 @@ func (n boardNamespaces) encodeCreateLabels(input CreateInput) (map[string]strin
 		return nil, nil
 	}
 	return labels, nil
-}
-
-// encodeBoardLabel encodes raw using the default label namespace.
-func encodeBoardLabel(raw string) (string, string, error) {
-	return defaultBoardNamespaces().encodeLabel(raw)
 }
 
 func (n boardNamespaces) encodeLabel(raw string) (string, string, error) {
@@ -1709,11 +1691,6 @@ func sanitizeBoardLabelSlug(s string) (string, bool) {
 	return out, changed
 }
 
-// encodeBoardMetadataKey encodes key using the default metadata namespace.
-func encodeBoardMetadataKey(key string) (string, error) {
-	return defaultBoardNamespaces().encodeMetadataKey(key)
-}
-
 func (n boardNamespaces) encodeMetadataKey(key string) (string, error) {
 	if strings.TrimSpace(key) == "" || key != strings.TrimSpace(key) {
 		return "", fmt.Errorf("%w: invalid metadata key %q", ErrInvalidConfig, key)
@@ -1729,12 +1706,6 @@ func (n boardNamespaces) encodeMetadataKey(key string) (string, error) {
 		return "", fmt.Errorf("%w: metadata key %q collides with a reserved board label namespace", ErrInvalidConfig, key)
 	}
 	return full, nil
-}
-
-// isReservedBoardAdapterKey reports whether key is reserved using the default
-// namespaces.
-func isReservedBoardAdapterKey(key string) bool {
-	return defaultBoardNamespaces().isReserved(key)
 }
 
 // isReserved reports whether key belongs to a namespace the adapter owns: the
