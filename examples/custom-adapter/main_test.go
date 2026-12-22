@@ -306,6 +306,86 @@ func TestHandleErrorCodes(t *testing.T) {
 	}
 }
 
+func TestCreateTaskPersistsOptionalFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+
+	res, rpcErr := callHandle(t, path, "create_task", "worker-1", map[string]any{
+		"title":       "Full ticket",
+		"description": "Needs a second look",
+		"type":        "bug",
+		"priority":    2,
+		"assignee":    "worker-1",
+		"labels":      []string{"triage"},
+	})
+	if rpcErr != nil {
+		t.Fatalf("create_task error: %+v", rpcErr)
+	}
+	created, ok := res.(issue)
+	if !ok {
+		t.Fatalf("expected issue, got %T", res)
+	}
+	if created.Description != "Needs a second look" || created.Type != "bug" || created.Priority != 2 || created.Assignee != "worker-1" {
+		t.Fatalf("create_task dropped optional fields: %+v", created)
+	}
+
+	// The optional fields must round-trip through the JSON state file and the
+	// dispatchable output.
+	res, rpcErr = callHandle(t, path, "dispatchable", "worker-1", map[string]any{
+		"query": query{IDs: []string{created.ID}, Unlimited: true},
+	})
+	if rpcErr != nil {
+		t.Fatalf("dispatchable error: %+v", rpcErr)
+	}
+	list, ok := res.([]issue)
+	if !ok || len(list) != 1 {
+		t.Fatalf("unexpected dispatchable result: %+v", res)
+	}
+	if list[0].Description != "Needs a second look" || list[0].Type != "bug" || list[0].Priority != 2 || list[0].Assignee != "worker-1" {
+		t.Fatalf("dispatchable lost optional fields: %+v", list[0])
+	}
+
+	// Omitting the optional params must keep working and leave them empty.
+	res, rpcErr = callHandle(t, path, "create_task", "worker-1", map[string]any{"title": "Plain ticket"})
+	if rpcErr != nil {
+		t.Fatalf("plain create_task error: %+v", rpcErr)
+	}
+	plain := res.(issue)
+	if plain.Description != "" || plain.Type != "" || plain.Priority != 0 || plain.Assignee != "" {
+		t.Fatalf("plain create_task = %+v, want empty optional fields", plain)
+	}
+
+	// Guards derived from the task's current state must accept a claimed task
+	// and reject a stale expectation.
+	if _, err := callHandle(t, path, "claim", "worker-1", map[string]any{"id": created.ID}); err != nil {
+		t.Fatalf("claim: %+v", err)
+	}
+	if _, err := callHandle(t, path, "rename_task", "worker-1", map[string]any{
+		"id":          created.ID,
+		"title":       "Renamed while claimed",
+		"if_status":   "in_progress",
+		"if_assignee": "worker-1",
+	}); err != nil {
+		t.Fatalf("rename_task with current-state guards: %+v", err)
+	}
+	if _, err := callHandle(t, path, "move_task", "worker-1", map[string]any{
+		"id":            created.ID,
+		"label":         "urgent",
+		"remove_labels": []string{},
+		"if_status":     "in_progress",
+		"if_assignee":   "worker-1",
+	}); err != nil {
+		t.Fatalf("move_task with current-state guards: %+v", err)
+	}
+	if _, err := callHandle(t, path, "rename_task", "worker-2", map[string]any{
+		"id":          created.ID,
+		"title":       "Stale rename",
+		"if_status":   "open",
+		"if_assignee": "",
+	}); err == nil || err.Code != "lost_race" {
+		t.Fatalf("rename_task with stale guards: got %+v, want lost_race", err)
+	}
+}
+
 func TestMatchesQueryAndCheckGuards(t *testing.T) {
 	openTask := issue{
 		ID:       "task-1",
@@ -349,6 +429,13 @@ func TestMatchesQueryAndCheckGuards(t *testing.T) {
 	}
 	if err := checkGuards(&assignedOpen, "open", "alice"); err != nil {
 		t.Fatalf("expected matching assignee guard to pass: %+v", err)
+	}
+	claimed := issue{ID: "task-4", Status: "in_progress", Assignee: "alice"}
+	if err := checkGuards(&claimed, "in_progress", "alice"); err != nil {
+		t.Fatalf("expected guards derived from a claimed task's current state to pass: %+v", err)
+	}
+	if err := checkGuards(&claimed, "open", ""); err == nil || err.Code != "lost_race" {
+		t.Fatalf("expected stale open/unassigned guard to fail, got %+v", err)
 	}
 }
 
@@ -608,5 +695,49 @@ func TestEndToEndWithTaskStoreCommandAdapter(t *testing.T) {
 	}
 	if _, err := storeA.Comments(ctx, created.ID); !errors.Is(err, taskstore.ErrUnsupported) {
 		t.Fatalf("Comments err = %v, want ErrUnsupported", err)
+	}
+
+	// Create forwards the optional protocol v1 params and round-trips them.
+	priority := 2
+	full, err := storeA.Create(ctx, taskstore.CreateInput{
+		Title:       "Triage ticket",
+		Description: "Needs a second look",
+		Type:        "bug",
+		Priority:    &priority,
+		Assignee:    "worker-b",
+	})
+	if err != nil {
+		t.Fatalf("Create with optional fields: %v", err)
+	}
+	if full.Description != "Needs a second look" || full.Type != "bug" || full.Priority != 2 || full.Assignee != "worker-b" {
+		t.Fatalf("Create dropped optional fields: %+v", full)
+	}
+	fullGot, err := storeA.Get(ctx, full.ID)
+	if err != nil {
+		t.Fatalf("Get full task: %v", err)
+	}
+	if fullGot.Description != "Needs a second look" || fullGot.Type != "bug" || fullGot.Priority != 2 || fullGot.Assignee != "worker-b" {
+		t.Fatalf("Get lost optional fields: %+v", fullGot)
+	}
+
+	// Guarded mutations follow the task's current state, so a claimed task can
+	// be renamed and relabelled.
+	triage, err := storeA.Create(ctx, taskstore.CreateInput{Title: "Claimed ticket", Labels: []string{"triage"}})
+	if err != nil {
+		t.Fatalf("Create triage: %v", err)
+	}
+	if _, err := storeA.Claim(ctx, triage.ID); err != nil {
+		t.Fatalf("Claim triage: %v", err)
+	}
+	claimedTitle := "Renamed while claimed"
+	renamed, err := storeA.Update(ctx, triage.ID, taskstore.UpdateInput{Title: &claimedTitle})
+	if err != nil || renamed.Title != claimedTitle {
+		t.Fatalf("Update(Title) on claimed task = (%+v, %v)", renamed, err)
+	}
+	if err := storeA.AddLabel(ctx, triage.ID, "urgent"); err != nil {
+		t.Fatalf("AddLabel on claimed task: %v", err)
+	}
+	if err := storeA.RemoveLabel(ctx, triage.ID, "triage"); err != nil {
+		t.Fatalf("RemoveLabel on claimed task: %v", err)
 	}
 }

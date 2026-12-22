@@ -57,6 +57,7 @@ type helperIssue struct {
 	Description string            `json:"Description"`
 	Status      string            `json:"Status"`
 	State       string            `json:"State"`
+	Type        string            `json:"Type"`
 	Priority    int               `json:"Priority"`
 	Assignee    string            `json:"Assignee"`
 	Labels      []string          `json:"Labels"`
@@ -75,6 +76,71 @@ type helperState struct {
 	Revision int                     `json:"revision"`
 	Issues   map[string]*helperIssue `json:"issues"`
 	Calls    []string                `json:"calls"`
+}
+
+type helperRequest struct {
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+}
+
+const helperRequestLogSuffix = ".requests"
+
+// appendHelperRequestLog records every request the stateful helper receives,
+// including requests that fail before any state is saved.
+func appendHelperRequestLog(statePath string, req helperRequest) {
+	line, err := json.Marshal(req)
+	if err != nil {
+		return
+	}
+	f, err := os.OpenFile(statePath+helperRequestLogSuffix, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(line, '\n'))
+}
+
+func readHelperRequestLog(t *testing.T, statePath string) []helperRequest {
+	t.Helper()
+	data, err := os.ReadFile(statePath + helperRequestLogSuffix)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("read helper request log: %v", err)
+	}
+	var out []helperRequest
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var req helperRequest
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			t.Fatalf("decode helper request log line %q: %v", line, err)
+		}
+		out = append(out, req)
+	}
+	return out
+}
+
+func helperRequestMethods(reqs []helperRequest) []string {
+	methods := make([]string, 0, len(reqs))
+	for _, req := range reqs {
+		methods = append(methods, req.Method)
+	}
+	return methods
+}
+
+func lastHelperRequestParams(t *testing.T, statePath, method string) json.RawMessage {
+	t.Helper()
+	reqs := readHelperRequestLog(t, statePath)
+	for i := len(reqs) - 1; i >= 0; i-- {
+		if reqs[i].Method == method {
+			return reqs[i].Params
+		}
+	}
+	t.Fatalf("no %s request recorded for %s", method, statePath)
+	return nil
 }
 
 func loadHelperState(path string) (*helperState, error) {
@@ -216,14 +282,24 @@ func runCommandHelper(args []string) int {
 			fmt.Fprintln(os.Stderr, "missing state file")
 			return 2
 		}
-		return runStatefulHelper(args[1])
+		return runStatefulHelper(args[1], false)
+	case "state-race":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "missing state file")
+			return 2
+		}
+		return runStatefulHelper(args[1], true)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown helper mode %q\n", mode)
 		return 2
 	}
 }
 
-func runStatefulHelper(statePath string) int {
+// runStatefulHelper serves one protocol v1 request against a JSON state file.
+// When interfere is true, guarded writes (rename_task, move_task) observe a
+// concurrent state change that landed after taskstore's guard read, so the
+// guards derived from that read no longer match.
+func runStatefulHelper(statePath string, interfere bool) int {
 	rawReq, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -241,6 +317,7 @@ func runStatefulHelper(statePath string) int {
 	if req.Version != commandProtocolVersion {
 		return writeHelperError("unsupported_version", fmt.Sprintf("got %d", req.Version))
 	}
+	appendHelperRequestLog(statePath, helperRequest{Method: req.Method, Params: req.Params})
 
 	unlock, err := lockTestStateFile(statePath)
 	if err != nil {
@@ -291,8 +368,12 @@ func runStatefulHelper(statePath string) int {
 
 	case "create_task":
 		var p struct {
-			Title  string   `json:"title"`
-			Labels []string `json:"labels"`
+			Title       string   `json:"title"`
+			Description string   `json:"description"`
+			Type        string   `json:"type"`
+			Priority    *int     `json:"priority"`
+			Assignee    string   `json:"assignee"`
+			Labels      []string `json:"labels"`
 		}
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return writeHelperError("invalid_params", err.Error())
@@ -301,15 +382,21 @@ func runStatefulHelper(statePath string) int {
 		st.Revision++
 		id := fmt.Sprintf("ts-%d", st.NextID)
 		issue := &helperIssue{
-			ID:        id,
-			Title:     p.Title,
-			Status:    "open",
-			State:     "open",
-			Labels:    p.Labels,
-			Metadata:  map[string]string{},
-			Revision:  "1",
-			CreatedAt: now,
-			UpdatedAt: now,
+			ID:          id,
+			Title:       p.Title,
+			Description: p.Description,
+			Type:        p.Type,
+			Status:      "open",
+			State:       "open",
+			Assignee:    p.Assignee,
+			Labels:      p.Labels,
+			Metadata:    map[string]string{},
+			Revision:    "1",
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		if p.Priority != nil {
+			issue.Priority = *p.Priority
 		}
 		st.Issues[id] = issue
 		if code := save(); code != 0 {
@@ -361,6 +448,11 @@ func runStatefulHelper(statePath string) int {
 		iss, ok := st.Issues[p.ID]
 		if !ok {
 			return writeHelperError("not_found", p.ID)
+		}
+		if interfere {
+			iss.Status = "in_progress"
+			iss.State = "in_progress"
+			iss.Assignee = "racer"
 		}
 		if p.IfStatus != "" && iss.Status != p.IfStatus {
 			return writeHelperError("lost_race", fmt.Sprintf("status is %s", iss.Status))
@@ -507,6 +599,11 @@ func runStatefulHelper(statePath string) int {
 		iss, ok := st.Issues[p.ID]
 		if !ok {
 			return writeHelperError("not_found", p.ID)
+		}
+		if interfere {
+			iss.Status = "in_progress"
+			iss.State = "in_progress"
+			iss.Assignee = "racer"
 		}
 		if p.IfStatus != "" && iss.Status != p.IfStatus {
 			return writeHelperError("lost_race", fmt.Sprintf("status is %s", iss.Status))
@@ -740,6 +837,22 @@ func TestCommandProtocolV1Lifecycle(t *testing.T) {
 	updated, err := workerA.Update(ctx, created.ID, UpdateInput{Title: &newTitle})
 	if err != nil || updated.Title != newTitle {
 		t.Fatalf("Update title = %+v, %v", updated, err)
+	}
+
+	// Guarded mutations carry the task's current state on the wire. This task
+	// is open and unassigned, so the guards must read open / "".
+	for _, method := range []string{"rename_task", "move_task"} {
+		params := lastHelperRequestParams(t, statePath, method)
+		var guards struct {
+			IfStatus   string `json:"if_status"`
+			IfAssignee string `json:"if_assignee"`
+		}
+		if err := json.Unmarshal(params, &guards); err != nil {
+			t.Fatalf("decode %s params: %v", method, err)
+		}
+		if guards.IfStatus != "open" || guards.IfAssignee != "" {
+			t.Fatalf("%s guards = (%q, %q), want (\"open\", \"\")", method, guards.IfStatus, guards.IfAssignee)
+		}
 	}
 
 	// No-op update must not call rename_task or defer, only Get (dispatchable).
@@ -987,6 +1100,228 @@ func TestCommandErrorMappingAndProtocolFailures(t *testing.T) {
 			t.Fatalf("expected tracker_request AdapterError, got %v", err)
 		}
 	})
+}
+
+func TestCommandGuardsFollowCurrentTaskState(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	worker := newTestCommandStore(t, "worker-a", "state", statePath)
+	ctx := context.Background()
+
+	created, err := worker.Create(ctx, CreateInput{Title: "Claimed ticket", Labels: []string{"triage"}})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	claimed, err := worker.Claim(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	if claimed.Status != StatusInProgress || claimed.Assignee != "worker-a" {
+		t.Fatalf("Claim = %+v, want in_progress owned by worker-a", claimed)
+	}
+
+	// Renaming and relabelling a claimed task must succeed: the guards are
+	// derived from the task's current state, not a hardcoded open/unassigned
+	// dispatch-pool invariant.
+	newTitle := "Renamed while claimed"
+	updated, err := worker.Update(ctx, created.ID, UpdateInput{Title: &newTitle})
+	if err != nil {
+		t.Fatalf("Update(Title) on claimed task: %v", err)
+	}
+	if updated.Title != newTitle || updated.Status != StatusInProgress || updated.Assignee != "worker-a" {
+		t.Fatalf("Update(Title) = %+v, want title %q still in_progress owned by worker-a", updated, newTitle)
+	}
+	if err := worker.AddLabel(ctx, created.ID, "urgent"); err != nil {
+		t.Fatalf("AddLabel on claimed task: %v", err)
+	}
+	if err := worker.RemoveLabel(ctx, created.ID, "triage"); err != nil {
+		t.Fatalf("RemoveLabel on claimed task: %v", err)
+	}
+	got, err := worker.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("Get after label mutations: %v", err)
+	}
+	if !slices.Contains(got.Labels, "urgent") || slices.Contains(got.Labels, "triage") {
+		t.Fatalf("labels = %v, want urgent added and triage removed", got.Labels)
+	}
+
+	for _, method := range []string{"rename_task", "move_task"} {
+		params := lastHelperRequestParams(t, statePath, method)
+		var guards struct {
+			IfStatus   string `json:"if_status"`
+			IfAssignee string `json:"if_assignee"`
+		}
+		if err := json.Unmarshal(params, &guards); err != nil {
+			t.Fatalf("decode %s params: %v", method, err)
+		}
+		if guards.IfStatus != "in_progress" || guards.IfAssignee != "worker-a" {
+			t.Fatalf("%s guards = (%q, %q), want (\"in_progress\", \"worker-a\")", method, guards.IfStatus, guards.IfAssignee)
+		}
+	}
+}
+
+func TestCommandGuardedMutationLosesRaceOnStateChange(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	worker := newTestCommandStore(t, "worker-a", "state-race", statePath)
+	ctx := context.Background()
+
+	created, err := worker.Create(ctx, CreateInput{Title: "Contested ticket", Labels: []string{"triage"}})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	newTitle := "Renamed after the race"
+	if _, err := worker.Update(ctx, created.ID, UpdateInput{Title: &newTitle}); !errors.Is(err, ErrLostRace) {
+		t.Fatalf("Update(Title) err = %v, want ErrLostRace", err)
+	}
+	if err := worker.AddLabel(ctx, created.ID, "urgent"); !errors.Is(err, ErrLostRace) {
+		t.Fatalf("AddLabel err = %v, want ErrLostRace", err)
+	}
+	if err := worker.RemoveLabel(ctx, created.ID, "triage"); !errors.Is(err, ErrLostRace) {
+		t.Fatalf("RemoveLabel err = %v, want ErrLostRace", err)
+	}
+
+	got, err := worker.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Title != "Contested ticket" || slices.Contains(got.Labels, "urgent") || !slices.Contains(got.Labels, "triage") {
+		t.Fatalf("guarded mutations were applied despite lost_race: %+v", got)
+	}
+
+	// Each guarded write must be preceded by the guard read, otherwise the
+	// lost_race above would only reflect hardcoded guards.
+	methods := helperRequestMethods(readHelperRequestLog(t, statePath))
+	for _, method := range []string{"rename_task", "move_task"} {
+		idx := slices.Index(methods, method)
+		if idx < 1 || methods[idx-1] != "dispatchable" {
+			t.Fatalf("request log %v: %s was not preceded by a guard read", methods, method)
+		}
+	}
+}
+
+func TestCommandGuardReadErrorSkipsMutation(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	worker := newTestCommandStore(t, "worker-a", "state", statePath)
+	ctx := context.Background()
+
+	if _, err := worker.Create(ctx, CreateInput{Title: "Existing ticket"}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	title := "Renamed"
+	if _, err := worker.Update(ctx, "ts-missing", UpdateInput{Title: &title}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Update(missing) err = %v, want ErrNotFound", err)
+	}
+	if err := worker.AddLabel(ctx, "ts-missing", "urgent"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("AddLabel(missing) err = %v, want ErrNotFound", err)
+	}
+	if err := worker.RemoveLabel(ctx, "ts-missing", "urgent"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("RemoveLabel(missing) err = %v, want ErrNotFound", err)
+	}
+
+	for _, req := range readHelperRequestLog(t, statePath) {
+		if req.Method == "rename_task" || req.Method == "move_task" {
+			t.Fatalf("guard read failure still sent %s: %s", req.Method, req.Params)
+		}
+	}
+}
+
+func TestCommandUpdateReadsOnlyWhenGuarding(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	worker := newTestCommandStore(t, "worker-a", "state", statePath)
+	ctx := context.Background()
+
+	created, err := worker.Create(ctx, CreateInput{Title: "Defer ticket"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// A defer-only Update performs no guarded mutation, so it must not add a
+	// guard read: the only dispatchable call is the trailing Get.
+	before := len(readHelperRequestLog(t, statePath))
+	until := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	deferred, err := worker.Update(ctx, created.ID, UpdateInput{DeferUntil: &until})
+	if err != nil || deferred.Status != StatusDeferred {
+		t.Fatalf("Update(DeferUntil) = %+v, %v", deferred, err)
+	}
+	if got, want := helperRequestMethods(readHelperRequestLog(t, statePath)[before:]), []string{"defer", "dispatchable"}; !slices.Equal(got, want) {
+		t.Fatalf("defer-only Update calls = %v, want %v", got, want)
+	}
+
+	// A title Update reads once for the guards, writes, then reads the result.
+	before = len(readHelperRequestLog(t, statePath))
+	newTitle := "Renamed ticket"
+	if _, err := worker.Update(ctx, created.ID, UpdateInput{Title: &newTitle}); err != nil {
+		t.Fatalf("Update(Title): %v", err)
+	}
+	if got, want := helperRequestMethods(readHelperRequestLog(t, statePath)[before:]), []string{"dispatchable", "rename_task", "dispatchable"}; !slices.Equal(got, want) {
+		t.Fatalf("title Update calls = %v, want %v", got, want)
+	}
+}
+
+func TestCommandCreateForwardsOptionalFields(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	worker := newTestCommandStore(t, "worker-a", "state", statePath)
+	ctx := context.Background()
+
+	priority := 2
+	created, err := worker.Create(ctx, CreateInput{
+		Title:       "Triage ticket",
+		Description: "Needs a second look",
+		Type:        "bug",
+		Priority:    &priority,
+		Assignee:    "worker-b",
+		Labels:      []string{"triage"},
+		Metadata:    map[string]string{"env": "test"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if created.Description != "Needs a second look" || created.Type != "bug" || created.Priority != 2 || created.Assignee != "worker-b" {
+		t.Fatalf("Create dropped optional fields: %+v", created)
+	}
+	if created.Metadata["env"] != "test" {
+		t.Fatalf("Create metadata = %+v, want env=test", created.Metadata)
+	}
+
+	got, err := worker.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Description != "Needs a second look" || got.Type != "bug" || got.Priority != 2 || got.Assignee != "worker-b" {
+		t.Fatalf("Get lost optional fields: %+v", got)
+	}
+
+	params := lastHelperRequestParams(t, statePath, "create_task")
+	var wire map[string]any
+	if err := json.Unmarshal(params, &wire); err != nil {
+		t.Fatalf("decode create_task params: %v", err)
+	}
+	if wire["description"] != "Needs a second look" || wire["type"] != "bug" || wire["assignee"] != "worker-b" {
+		t.Fatalf("create_task params = %s, want description/type/assignee", params)
+	}
+	if wire["priority"] != float64(2) {
+		t.Fatalf("create_task priority = %v, want 2", wire["priority"])
+	}
+
+	// Omitting the optional fields must keep working and must not send them.
+	plain, err := worker.Create(ctx, CreateInput{Title: "Plain ticket"})
+	if err != nil {
+		t.Fatalf("Create plain: %v", err)
+	}
+	if plain.Description != "" || plain.Type != "" || plain.Priority != 0 || plain.Assignee != "" {
+		t.Fatalf("plain Create = %+v, want empty optional fields", plain)
+	}
+	plainParams := lastHelperRequestParams(t, statePath, "create_task")
+	var plainWire map[string]any
+	if err := json.Unmarshal(plainParams, &plainWire); err != nil {
+		t.Fatalf("decode plain create_task params: %v", err)
+	}
+	for _, key := range []string{"description", "type", "priority", "assignee"} {
+		if _, ok := plainWire[key]; ok {
+			t.Fatalf("plain create_task params unexpectedly sent %q: %s", key, plainParams)
+		}
+	}
 }
 
 func TestE2ECommandExternal(t *testing.T) {

@@ -65,6 +65,7 @@ type issue struct {
 	Description string            `json:"Description,omitempty"`
 	Status      string            `json:"Status"`
 	State       string            `json:"State,omitempty"`
+	Type        string            `json:"Type,omitempty"`
 	Priority    int               `json:"Priority"`
 	Assignee    string            `json:"Assignee,omitempty"`
 	Labels      []string          `json:"Labels,omitempty"`
@@ -164,8 +165,12 @@ func handle(path string, req request) (any, *rpcError) {
 
 	case "create_task":
 		var p struct {
-			Title  string   `json:"title"`
-			Labels []string `json:"labels"`
+			Title       string   `json:"title"`
+			Description string   `json:"description"`
+			Type        string   `json:"type"`
+			Priority    *int     `json:"priority"`
+			Assignee    string   `json:"assignee"`
+			Labels      []string `json:"labels"`
 		}
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, err
@@ -176,15 +181,21 @@ func handle(path string, req request) (any, *rpcError) {
 		}
 		state.NextID++
 		created := issue{
-			ID:        fmt.Sprintf("task-%d", state.NextID),
-			Title:     title,
-			Status:    "open",
-			State:     "open",
-			Labels:    dedupeStrings(p.Labels),
-			Metadata:  map[string]string{},
-			Revision:  "1",
-			CreatedAt: now,
-			UpdatedAt: now,
+			ID:          fmt.Sprintf("task-%d", state.NextID),
+			Title:       title,
+			Description: p.Description,
+			Type:        p.Type,
+			Status:      "open",
+			State:       "open",
+			Assignee:    p.Assignee,
+			Labels:      dedupeStrings(p.Labels),
+			Metadata:    map[string]string{},
+			Revision:    "1",
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		if p.Priority != nil {
+			created.Priority = *p.Priority
 		}
 		state.Tasks = append(state.Tasks, created)
 		if err := saveState(path, state); err != nil {
@@ -463,6 +474,9 @@ func findTask(state *storeState, id string) (*issue, *rpcError) {
 	return nil, &rpcError{Code: "not_found", Message: fmt.Sprintf("task %s not found", id)}
 }
 
+// checkGuards verifies that the caller's expected state still matches the
+// task's current state. taskstore derives the guards from a prior read, so a
+// mismatch means the task changed between that read and this write.
 func checkGuards(t *issue, ifStatus, ifAssignee string) *rpcError {
 	if ifStatus != "" && t.Status != ifStatus {
 		return &rpcError{Code: "lost_race", Message: fmt.Sprintf("status %q != %q", t.Status, ifStatus)}

@@ -155,6 +155,7 @@ Returned by `create_task`, `claim`, and as elements of `dispatchable`.
 | `AcceptanceCriteria` | `string` | Optional acceptance criteria or checklist. |
 | `Status` | `string` | Normalized by `taskstore`: `open`/`ready` → `open`, `in_progress`/`in-progress` → `in_progress`, `blocked` → `blocked`, `deferred` → `deferred`, `closed` → `closed`, `needs-human`/`needs_human` → `needs-human`. |
 | `State` | `string` | Optional raw tracker state preserved alongside normalized `Status`. |
+| `Type` | `string` | Optional work item category (for example, "task", "bug", or "feature"). |
 | `Priority` | `int` | Integer priority (lower numbers are typically higher priority). |
 | `Assignee` | `string` | Current owner/assignee, or `""` if unassigned. |
 | `Labels` | `[]string` | Trimmed and deduplicated by `taskstore`. |
@@ -201,7 +202,7 @@ Passed inside `params.query` to `dispatchable`. Empty fields are omitted on the 
 | `Ready` | `dispatchable` (defaults `Statuses` to `["open"]` when empty) |
 | `Get` | `dispatchable` (`IDs: [id]`, `IncludeClosed: true`, `Unlimited: true`) |
 | `Create` | `create_task`, then `put_metadata` per `CreateInput.Metadata` entry |
-| `Update` | `rename_task` (if `Title != nil`), `defer` (if `DeferUntil != nil`), then `Get` |
+| `Update` | `dispatchable` (guard read, only when `Title != nil`), `rename_task` (if `Title != nil`), `defer` (if `DeferUntil != nil`), then `Get` |
 | `Claim` | `claim` |
 | `Release` | `release` |
 | `Heartbeat` | `heartbeat` |
@@ -209,8 +210,8 @@ Passed inside `params.query` to `dispatchable`. Empty fields are omitted on the 
 | `AddDependency` | Not in v1 (returns `ErrUnsupported` client-side) |
 | `RemoveDependency` | Not in v1 (returns `ErrUnsupported` client-side) |
 | `Dependencies` | `dispatchable` via `Get` (returns `Task.BlockedBy`) |
-| `AddLabel` | `move_task` |
-| `RemoveLabel` | `move_task` |
+| `AddLabel` | `dispatchable` (guard read), `move_task` |
+| `RemoveLabel` | `dispatchable` (guard read), `move_task` |
 | `AddComment` | `comment` |
 | `Comments` | Not in v1 (returns `ErrUnsupported` client-side) |
 | `GetMetadata` | `get_metadata` |
@@ -302,7 +303,7 @@ Lists tasks matching `params.query`. Used by `List`, `Ready`, `Get`, and `Depend
 
 ### `create_task`
 
-Creates a new open task. `labels` may be `null` or an array of strings.
+Creates a new open task. `labels` may be `null` or an array of strings. `description`, `type`, `priority`, and `assignee` are optional: `taskstore` sends each one only when the matching `CreateInput` field is set (non-empty string, or non-nil `Priority`). A param that is absent means the caller set nothing, so the adapter should leave the field at its default (empty string, or backend-chosen priority). Adapters that ignore unknown params keep working unchanged.
 
 **Request:**
 ```json
@@ -312,7 +313,11 @@ Creates a new open task. `labels` may be `null` or an array of strings.
   "actor": "worker-1",
   "params": {
     "title": "Ship v0.2 docs",
-    "labels": ["docs"]
+    "labels": ["docs"],
+    "description": "Write protocol reference and examples",
+    "type": "task",
+    "priority": 1,
+    "assignee": "worker-1"
   }
 }
 ```
@@ -330,13 +335,13 @@ Creates a new open task. `labels` may be `null` or an array of strings.
 }
 ```
 
-If `CreateInput.Metadata` is non-empty, `taskstore` follows `create_task` with one `put_metadata` call per entry. Protocol v1 `Create` only forwards `title`, `labels`, and `metadata`; other `CreateInput` fields (`Description`, `Type`, `Priority`, `Assignee`) are not sent in v1.
+If `CreateInput.Metadata` is non-empty, `taskstore` follows `create_task` with one `put_metadata` call per entry. Protocol v1 `Create` forwards `title`, `labels`, `description`, `type`, `priority`, `assignee`, and `metadata`; other `CreateInput` fields do not exist. Adapters that persist the optional params should echo them on the created `Issue` so `Create` and `Get` return the stored values.
 
 ---
 
 ### `rename_task`
 
-Updates a task's title, guarded by `if_status` and `if_assignee`. In protocol v1, `Command.Update` always sends `"if_status": "open"` and `"if_assignee": ""`, so `rename_task` only mutates open, unassigned tasks.
+Updates a task's title, guarded by `if_status` and `if_assignee`. The guards are the caller's expected **current** state, not a fixed invariant: before a guarded write, `taskstore` reads the task with `dispatchable` and sends its current `status` (normalized by `taskstore`) and `assignee`. A guarded write therefore fails with `lost_race` only when the task's state changed between that read and the write. If the guard read fails (for example `not_found`), `taskstore` returns that error and sends no `rename_task` request.
 
 **Request:**
 ```json
@@ -347,11 +352,13 @@ Updates a task's title, guarded by `if_status` and `if_assignee`. In protocol v1
   "params": {
     "id": "task-1",
     "title": "Ship v0.2 documentation",
-    "if_status": "open",
-    "if_assignee": ""
+    "if_status": "in_progress",
+    "if_assignee": "worker-1"
   }
 }
 ```
+
+An open, unassigned task sends `"if_status": "open"` and `"if_assignee": ""`.
 
 **Response:**
 ```json
@@ -497,7 +504,7 @@ Closes a task. If `if_assignee` is non-empty, the adapter should reject the clos
 
 ### `move_task`
 
-Adds and/or removes labels on a task, guarded by `if_status` and `if_assignee`. Used by both `AddLabel` and `RemoveLabel`. In protocol v1, `Command` always sends `"if_status": "open"` and `"if_assignee": ""`, so `move_task` only mutates open, unassigned tasks.
+Adds and/or removes labels on a task, guarded by `if_status` and `if_assignee`. Used by both `AddLabel` and `RemoveLabel`. As with `rename_task`, the guards are the caller's expected **current** state: `taskstore` reads the task with `dispatchable` first and sends its current `status` and `assignee`, so a guarded write fails with `lost_race` only when the task changed between that read and the write. A failed guard read returns that error and sends no `move_task` request.
 
 **Request (`AddLabel`):**
 ```json
@@ -509,8 +516,8 @@ Adds and/or removes labels on a task, guarded by `if_status` and `if_assignee`. 
     "id": "task-1",
     "label": "urgent",
     "remove_labels": [],
-    "if_status": "open",
-    "if_assignee": ""
+    "if_status": "in_progress",
+    "if_assignee": "worker-1"
   }
 }
 ```
