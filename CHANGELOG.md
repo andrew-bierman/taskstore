@@ -46,6 +46,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `go test -race -count=1 -run 'TestE2EBDDolt' ./...`, so the `bd` end-to-end
   tests, which previously ran only on developer machines, run on every pull
   request and push to `main`.
+- **`Config.BRLockTimeout` (`br_lock_timeout` in YAML/JSON) sets the SQLite
+  busy/write-lock timeout the `br-sqlite` adapter passes to `br`** as
+  `--lock-timeout <milliseconds>`, truncated to whole milliseconds; every other
+  adapter ignores it. Values `<= 0` keep the previous 5 second default, so an
+  unset field leaves argv unchanged, and a positive value below 1ms cannot be
+  expressed in `br`'s whole-millisecond granularity and is rejected with
+  `ErrInvalidConfig` by `NewBRSQLite` before any subprocess is spawned.
+  `Config.CLIArgs` cannot override it: `--lock-timeout`, in both the bare and
+  `--lock-timeout=VALUE` forms, is an adapter-owned flag.
+- **`BoardConfig.LabelPrefix` (`board.label_prefix`) and
+  `BoardConfig.MetadataPrefix` (`board.metadata_prefix`) override the board
+  label-key namespaces,** which default to `label.` for bare task tags and
+  `meta.` for task metadata; the three `taskstore.*` keys stay reserved.
+  `NewBoard` (and therefore `NewBoardWithBackend`) validates both with
+  `ErrInvalidConfig` before any backend or HTTP client is built: a prefix must
+  not be whitespace-only (an empty string still means "default"), must contain
+  no whitespace, control character, or `=`, must not start with `taskstore.`,
+  must satisfy the `@vercel/board` label-key rules, must be at most 52
+  characters so prefix+slug still fits the 64-character label-key limit, and the
+  two resolved prefixes must differ. Labels in namespaces the adapter does not
+  own are left untouched and surface as plain board labels.
 
 ### Changed
 
@@ -68,6 +89,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Update` with `Status: open` on a task the board still shows as `claimed`
   with an expired lease evicts the stale local claim and returns an error
   matching `ErrLostRace` instead of silently reporting success.
+- **The `.beads` lookup that `Revisioner` fingerprinting reads is anchored to
+  the repository and bounded by `Config.MaxParentWalk` (`max_parent_walk` in
+  YAML/JSON):** with the default `0`, the repository root is the nearest
+  directory from `Path` upward holding a `.git` entry (a directory, or a file,
+  so a linked git worktree counts), every directory from `Path` up to and
+  including that root is searched and nothing above it, and when no `.git` entry
+  exists anywhere up to the filesystem root only `Path` itself is searched. A
+  positive value searches `Path` plus at most that many parents, still stopping
+  after a directory holding `.git`; a negative value restores the previous
+  unbounded walk to the filesystem root. A `.beads/redirect` target resolving
+  outside the searched directories is rejected, with containment compared
+  lexically rather than by resolving symlinks, and `BEADS_DIR` / `BEADS_DB`
+  still name a store explicitly and are never bounded. The default changes what
+  an existing caller resolves: an ancestor `.beads` above the repository root —
+  or any ancestor at all when no repository boundary exists — is no longer
+  fingerprinted, so `Revision()` reports `ErrUnsupported` there. Set
+  `max_parent_walk: -1` to restore the previous behaviour. The bound is wired
+  through `NewBRSQLite` and `NewBDDolt`.
 
 ### Fixed
 
