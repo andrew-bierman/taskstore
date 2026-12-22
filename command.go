@@ -369,9 +369,24 @@ func (c *Command) Create(ctx context.Context, input CreateInput) (Task, error) {
 	return task, nil
 }
 
+// currentGuards reads the task's current status and assignee so guarded
+// mutations send the state the caller observed instead of a hardcoded
+// invariant. The read is a dispatchable call; a failed read (for example
+// ErrNotFound) propagates unchanged and no mutation is attempted.
+func (c *Command) currentGuards(ctx context.Context, id string) (string, string, error) {
+	cur, err := c.Get(ctx, id)
+	if err != nil {
+		return "", "", err
+	}
+	return string(cur.Status), cur.Assignee, nil
+}
+
 // Update applies supported protocol v1 mutations (title via rename_task and
 // defer via defer). Setting unsupported fields (including ClearDefer) returns
 // ErrUnsupported, and a no-op Update returns the current task via Get.
+// rename_task is guarded with the task's current status and assignee, so it
+// fails with ErrLostRace only when the task changed between the guard read and
+// the write.
 func (c *Command) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
 	if c.readOnly {
 		return Task{}, fmt.Errorf("%w: Update", ErrReadOnly)
@@ -383,11 +398,15 @@ func (c *Command) Update(ctx context.Context, id string, input UpdateInput) (Tas
 		return c.Get(ctx, id)
 	}
 	if input.Title != nil {
+		ifStatus, ifAssignee, err := c.currentGuards(ctx, id)
+		if err != nil {
+			return Task{}, err
+		}
 		if _, err := rpcCall[map[string]any](ctx, c, "rename_task", map[string]any{
 			"id":          id,
 			"title":       *input.Title,
-			"if_status":   "open",
-			"if_assignee": "",
+			"if_status":   ifStatus,
+			"if_assignee": ifAssignee,
 		}); err != nil {
 			return Task{}, err
 		}
@@ -472,32 +491,42 @@ func (c *Command) Dependencies(ctx context.Context, id string) ([]DependencyRef,
 	return t.BlockedBy, nil
 }
 
-// AddLabel adds a label via move_task.
+// AddLabel adds a label via move_task, guarded by the task's current status
+// and assignee.
 func (c *Command) AddLabel(ctx context.Context, id, label string) error {
 	if c.readOnly {
 		return fmt.Errorf("%w: AddLabel", ErrReadOnly)
 	}
-	_, err := rpcCall[map[string]any](ctx, c, "move_task", map[string]any{
+	ifStatus, ifAssignee, err := c.currentGuards(ctx, id)
+	if err != nil {
+		return err
+	}
+	_, err = rpcCall[map[string]any](ctx, c, "move_task", map[string]any{
 		"id":            id,
 		"label":         label,
 		"remove_labels": []string{},
-		"if_status":     "open",
-		"if_assignee":   "",
+		"if_status":     ifStatus,
+		"if_assignee":   ifAssignee,
 	})
 	return err
 }
 
-// RemoveLabel removes a label via move_task.
+// RemoveLabel removes a label via move_task, guarded by the task's current
+// status and assignee.
 func (c *Command) RemoveLabel(ctx context.Context, id, label string) error {
 	if c.readOnly {
 		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
 	}
-	_, err := rpcCall[map[string]any](ctx, c, "move_task", map[string]any{
+	ifStatus, ifAssignee, err := c.currentGuards(ctx, id)
+	if err != nil {
+		return err
+	}
+	_, err = rpcCall[map[string]any](ctx, c, "move_task", map[string]any{
 		"id":            id,
 		"label":         "",
 		"remove_labels": []string{label},
-		"if_status":     "open",
-		"if_assignee":   "",
+		"if_status":     ifStatus,
+		"if_assignee":   ifAssignee,
 	})
 	return err
 }
