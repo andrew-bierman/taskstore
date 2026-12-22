@@ -62,7 +62,8 @@ type Config struct {
 	// JSON invocations always append it), `--actor` (br and bd append it
 	// whenever [Config.Actor] is set; rejected unconditionally for simplicity),
 	// and `--lock-timeout` in both the bare and `--lock-timeout=VALUE` forms
-	// (br always appends `--lock-timeout 5000`). `--readonly` and
+	// (br always appends `--lock-timeout` itself: 5 seconds by default,
+	// configurable via [Config.BRLockTimeout]). `--readonly` and
 	// `--no-auto-import` are accepted, in both the bare and `=` forms: the
 	// adapters add them only when [Config.ReadOnly] is true, and CLIArgs is
 	// rejected in that mode, so they can never collide with an adapter
@@ -98,6 +99,15 @@ type Config struct {
 	MaxOutputBytes int `yaml:"max_output_bytes,omitempty" json:"max_output_bytes,omitempty"`
 	// Board configures AdapterBoard (HTTP endpoint/credentials or direct BoardBackend injection).
 	Board *BoardConfig `yaml:"board,omitempty" json:"board,omitempty"`
+	// BRLockTimeout sets the SQLite busy/write-lock timeout the br-sqlite
+	// adapter passes to br; every other adapter ignores it. Values <= 0 keep
+	// the default of 5 seconds. The value is sent to br as
+	// `--lock-timeout <milliseconds>`, truncated to whole milliseconds.
+	// Positive values below 1ms cannot be expressed in br's whole-millisecond
+	// granularity and are rejected with [ErrInvalidConfig] by [NewBRSQLite].
+	// [Config.CLIArgs] cannot override it: `--lock-timeout` is an adapter-owned
+	// flag in both the bare and `--lock-timeout=VALUE` forms.
+	BRLockTimeout time.Duration `yaml:"br_lock_timeout,omitempty" json:"br_lock_timeout,omitempty"`
 }
 
 // FileConfig models a YAML or JSON document containing a top-level task_store block.
