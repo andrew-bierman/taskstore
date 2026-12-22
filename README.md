@@ -220,6 +220,7 @@ task_store:
   # env_scrub: [BEADS_*, BD_*]                # strip matching env vars from subprocesses and Revision()
   # max_output_bytes: 16777216                # stdout cap in bytes (default: 16 MiB; ErrOutputLimit on overflow)
   # binary: /usr/local/bin/br
+  # cli_args: [--no-auto-import]              # extra args passed verbatim to br / bd / tk (rejected when read_only: true)
   # command: [./custom-adapter, -file, .taskstore-custom.json]
   # board:
   #   url: https://board.example.com/api/board # omit to read BOARD_URL from env
@@ -248,6 +249,21 @@ if err != nil {
 store, err := taskstore.Open(cfg)
 ```
 
+`cli_args` (`Config.CLIArgs`) passes extra arguments to the `br`, `bd`, and `tk`
+CLIs verbatim, one argv element each: immediately before the adapter's trailing
+`--json` on the `br` and `bd` JSON invocations, and at the very end of argv for
+`bd --readonly export` and every `tk` invocation; empty and nil values change
+nothing. The capability probes (`br --version`, `bd --version`, `tk help`) never
+receive them, and the caller owns their safety — `--readonly` and
+`--no-auto-import` are accepted, because the adapters add them only in read-only
+mode, where `cli_args` is rejected anyway — but adapter construction fails with
+an error matching `ErrInvalidConfig` on:
+
+- any element containing a NUL byte;
+- `--json`, `--actor`, or `--lock-timeout` (including `--lock-timeout=VALUE`),
+  which the adapters append themselves;
+- any non-empty value when `read_only: true`.
+
 ### Error Handling
 
 Adapters normalize backend failures into standard sentinel and typed errors:
@@ -262,7 +278,7 @@ Adapters normalize backend failures into standard sentinel and typed errors:
 - `ErrUnsupported` — operation is not supported by the active adapter.
 - `ErrInvalidConfig` — invalid config, missing binary, or NUL bytes in command.
 - `ErrReadOnly` — mutating operation attempted on a store opened with `Config.ReadOnly: true`.
-- `ErrOutputLimit` — subprocess `stdout` exceeded `Config.MaxOutputBytes` (default `DefaultMaxOutputBytes`, 16 MiB) or `stderr` exceeded 1 MiB.
+- `ErrOutputLimit` — subprocess `stdout` exceeded `Config.MaxOutputBytes` (default `DefaultMaxOutputBytes`, 16 MiB), subprocess `stderr` exceeded 1 MiB, or a board HTTP response exceeded its cap.
 - `*AdapterError{Category, Cause}` — CLI exit, transport, or protocol decoding
   failure.
 
