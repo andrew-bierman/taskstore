@@ -88,6 +88,66 @@ type BoardConfig struct {
 	HTTPClient *http.Client `yaml:"-" json:"-"`
 	// Backend injects a direct BoardBackend implementation instead of creating an HTTP client.
 	Backend BoardBackend `yaml:"-" json:"-"`
+	// ClaimStore optionally persists the {epoch, token} claim credentials
+	// outside this process so Heartbeat, Release, and Close work across
+	// processes and Board instances sharing the same board. When nil (the
+	// default), claims are kept in this process's memory only.
+	ClaimStore BoardClaimStore `yaml:"-" json:"-"`
+}
+
+// BoardClaimStore persists the {epoch, token} fencing credentials a claim
+// returns so a lease can be renewed, released, or completed from any process or
+// [Board] instance that shares the store.
+//
+// Implementations must be safe for concurrent use, including across processes.
+// The highest Epoch wins: a SetClaim carrying a lower epoch than the stored
+// claim must not replace it, and DeleteClaim must only remove a claim whose
+// epoch still matches. Every method receives the caller's context and may
+// return an error, which the adapter propagates to the caller.
+type BoardClaimStore interface {
+	// GetClaim returns the claim stored for taskID and whether one is stored.
+	GetClaim(ctx context.Context, taskID string) (BoardClaim, bool, error)
+	// SetClaim stores claim for taskID without ever replacing a stored claim
+	// that carries a higher epoch.
+	SetClaim(ctx context.Context, taskID string, claim BoardClaim) error
+	// DeleteClaim removes the claim stored for taskID when its epoch matches.
+	DeleteClaim(ctx context.Context, taskID string, epoch int) error
+}
+
+// memoryBoardClaimStore is the default in-process [BoardClaimStore] used when
+// BoardConfig.ClaimStore is nil.
+type memoryBoardClaimStore struct {
+	mu     sync.Mutex
+	claims map[string]BoardClaim
+}
+
+func (m *memoryBoardClaimStore) GetClaim(_ context.Context, taskID string) (BoardClaim, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.claims[taskID]
+	return c, ok, nil
+}
+
+func (m *memoryBoardClaimStore) SetClaim(_ context.Context, taskID string, claim BoardClaim) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cur, ok := m.claims[taskID]; ok && claim.Epoch < cur.Epoch {
+		return nil
+	}
+	if m.claims == nil {
+		m.claims = make(map[string]BoardClaim)
+	}
+	m.claims[taskID] = claim
+	return nil
+}
+
+func (m *memoryBoardClaimStore) DeleteClaim(_ context.Context, taskID string, epoch int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cur, ok := m.claims[taskID]; ok && cur.Epoch == epoch {
+		delete(m.claims, taskID)
+	}
+	return nil
 }
 
 // Board implements [TaskStore] against a @vercel/board (0.87.1) backend,
@@ -98,10 +158,10 @@ type Board struct {
 	channel      string
 	leaseSeconds int
 	readOnly     bool
+	claimStore   BoardClaimStore
 
 	mu        sync.Mutex
 	principal string
-	claims    map[string]BoardClaim
 }
 
 var _ TaskStore = (*Board)(nil)
@@ -173,12 +233,17 @@ func NewBoard(cfg Config) (*Board, error) {
 		backend = httpBackend
 	}
 
+	claimStore := bc.ClaimStore
+	if claimStore == nil {
+		claimStore = &memoryBoardClaimStore{claims: make(map[string]BoardClaim)}
+	}
+
 	return &Board{
 		backend:      backend,
 		channel:      channel,
 		leaseSeconds: leaseSeconds,
 		readOnly:     resolved.ReadOnly,
-		claims:       make(map[string]BoardClaim),
+		claimStore:   claimStore,
 	}, nil
 }
 
@@ -350,54 +415,98 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+// loadClaim reads the claim stored for id through the configured claim store.
+func (b *Board) loadClaim(ctx context.Context, id string) (BoardClaim, bool, error) {
+	claim, ok, err := b.claimStore.GetClaim(ctx, id)
+	if err != nil {
+		return BoardClaim{}, false, fmt.Errorf("read board claim for task %s: %w", id, err)
+	}
+	return claim, ok, nil
+}
+
+// storeClaim writes claim for id through the configured claim store, never
+// replacing a stored claim that carries a higher epoch.
+func (b *Board) storeClaim(ctx context.Context, id string, claim BoardClaim) error {
+	cur, ok, err := b.loadClaim(ctx, id)
+	if err != nil {
+		return err
+	}
+	if ok && claim.Epoch < cur.Epoch {
+		return nil
+	}
+	if err := b.claimStore.SetClaim(ctx, id, claim); err != nil {
+		return fmt.Errorf("store board claim for task %s: %w", id, err)
+	}
+	return nil
+}
+
+// removeClaim deletes the claim stored for id when its epoch still matches.
+func (b *Board) removeClaim(ctx context.Context, id string, epoch int) error {
+	if err := b.claimStore.DeleteClaim(ctx, id, epoch); err != nil {
+		return fmt.Errorf("delete board claim for task %s: %w", id, err)
+	}
+	return nil
+}
+
+// refreshClaimUntil records a renewed lease expiration, leaving the stored
+// claim untouched when it is missing, carries another epoch, or already
+// expires later than until.
+func (b *Board) refreshClaimUntil(ctx context.Context, id string, epoch int, until string) error {
+	cur, ok, err := b.loadClaim(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !ok || cur.Epoch != epoch {
+		return nil
+	}
+	if curT, newT := parseFlexibleTime(cur.Until), parseFlexibleTime(until); curT != nil && newT != nil && newT.Before(*curT) {
+		return nil
+	}
+	cur.Until = until
+	if err := b.claimStore.SetClaim(ctx, id, cur); err != nil {
+		return fmt.Errorf("store board claim for task %s: %w", id, err)
+	}
+	return nil
+}
+
+// evictStaleClaim deletes the claim stored for id when its lease already
+// expired at now.
+func (b *Board) evictStaleClaim(ctx context.Context, id string, now time.Time) error {
+	cur, ok, err := b.loadClaim(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	if until := parseFlexibleTime(cur.Until); until != nil && !until.After(now) {
+		return b.removeClaim(ctx, id, cur.Epoch)
+	}
+	return nil
+}
+
+// getClaim returns the claim stored for id and whether one is stored. Adapter
+// operations use the context-aware helpers above; these wrappers exist for
+// callers that have no context and ignore claim store failures.
 func (b *Board) getClaim(id string) (BoardClaim, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	c, ok := b.claims[id]
-	return c, ok
+	claim, ok, _ := b.loadClaim(context.Background(), id)
+	return claim, ok
 }
 
 func (b *Board) setClaim(id string, c BoardClaim) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if cur, ok := b.claims[id]; ok && c.Epoch < cur.Epoch {
-		return
-	}
-	b.claims[id] = c
+	_ = b.storeClaim(context.Background(), id, c)
 }
 
 func (b *Board) deleteClaim(id string, epoch int) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if cur, ok := b.claims[id]; ok && cur.Epoch == epoch {
-		delete(b.claims, id)
-	}
+	_ = b.removeClaim(context.Background(), id, epoch)
 }
 
 func (b *Board) updateClaimUntil(id string, epoch int, until string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	cur, ok := b.claims[id]
-	if !ok || cur.Epoch != epoch {
-		return
-	}
-	if curT, newT := parseFlexibleTime(cur.Until), parseFlexibleTime(until); curT != nil && newT != nil && newT.Before(*curT) {
-		return
-	}
-	cur.Until = until
-	b.claims[id] = cur
+	_ = b.refreshClaimUntil(context.Background(), id, epoch, until)
 }
 
 func (b *Board) evictExpiredClaim(id string, now time.Time) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	cur, ok := b.claims[id]
-	if !ok {
-		return
-	}
-	if until := parseFlexibleTime(cur.Until); until != nil && !until.After(now) {
-		delete(b.claims, id)
-	}
+	_ = b.evictStaleClaim(context.Background(), id, now)
 }
 
 func (b *Board) callerPrincipal(ctx context.Context) (string, error) {
@@ -461,13 +570,15 @@ func (b *Board) matchesAssignee(ctx context.Context, current, expected string) (
 	return principal == callerPrincipal, nil
 }
 
-func (b *Board) handleClaimError(id string, epoch int, err error) (bool, error) {
+func (b *Board) handleClaimError(ctx context.Context, id string, epoch int, err error) (bool, error) {
 	apiErr, ok := isBoardAPIError(err)
 	if !ok {
 		return false, mapBoardError(id, err)
 	}
 	if apiErr.Code == "claim_lost" || apiErr.Code == "task_not_owned" {
-		b.deleteClaim(id, epoch)
+		if delErr := b.removeClaim(ctx, id, epoch); delErr != nil {
+			return true, fmt.Errorf("%w: %s (%v)", ErrNotOwner, apiErr.Error(), delErr)
+		}
 		return true, fmt.Errorf("%w: %s", ErrNotOwner, apiErr.Error())
 	}
 	return false, mapBoardError(id, err)
@@ -757,7 +868,10 @@ func (b *Board) transitionStatus(ctx context.Context, id string, target Status) 
 		if target == StatusNeedsHuman {
 			req.Kind = "needs_input"
 		}
-		claim, hasClaim := b.getClaim(id)
+		claim, hasClaim, err := b.loadClaim(ctx, id)
+		if err != nil {
+			return err
+		}
 		if hasClaim {
 			epoch := claim.Epoch
 			req.Epoch = &epoch
@@ -765,13 +879,15 @@ func (b *Board) transitionStatus(ctx context.Context, id string, target Status) 
 		}
 		if _, err := b.backend.BlockTask(ctx, id, req); err != nil {
 			if hasClaim {
-				_, mapped := b.handleClaimError(id, claim.Epoch, err)
+				_, mapped := b.handleClaimError(ctx, id, claim.Epoch, err)
 				return mapped
 			}
 			return mapBoardError(id, err)
 		}
 		if hasClaim {
-			b.deleteClaim(id, claim.Epoch)
+			if err := b.removeClaim(ctx, id, claim.Epoch); err != nil {
+				return err
+			}
 		}
 		return nil
 	case StatusOpen:
@@ -816,7 +932,9 @@ func (b *Board) Claim(ctx context.Context, id string) (Task, error) {
 		}
 		return Task{}, mapBoardError(id, err)
 	}
-	b.setClaim(id, resp.Claim)
+	if err := b.storeClaim(ctx, id, resp.Claim); err != nil {
+		return Task{}, err
+	}
 	return boardMessageToTask(resp.Task), nil
 }
 
@@ -828,28 +946,31 @@ func (b *Board) lostRaceError(ctx context.Context, id string) error {
 	return &LostRaceError{ID: id, Owner: owner}
 }
 
-// Release releases an active claim via POST /tasks/:id/release using the locally held claim token.
+// Release releases an active claim via POST /tasks/:id/release using the claim
+// token held in the configured claim store.
 func (b *Board) Release(ctx context.Context, id string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: Release", ErrReadOnly)
 	}
-	claim, ok := b.getClaim(id)
+	claim, ok, err := b.loadClaim(ctx, id)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		if _, err := b.Get(ctx, id); err != nil {
 			return err
 		}
 		return fmt.Errorf("%w: no active claim for task %s", ErrNotOwner, id)
 	}
-	_, err := b.backend.ReleaseTask(ctx, id, BoardReleaseRequest{
+	_, err = b.backend.ReleaseTask(ctx, id, BoardReleaseRequest{
 		Epoch: claim.Epoch,
 		Token: claim.Token,
 	})
 	if err != nil {
-		_, mapped := b.handleClaimError(id, claim.Epoch, err)
+		_, mapped := b.handleClaimError(ctx, id, claim.Epoch, err)
 		return mapped
 	}
-	b.deleteClaim(id, claim.Epoch)
-	return nil
+	return b.removeClaim(ctx, id, claim.Epoch)
 }
 
 // Heartbeat renews the active claim lease via POST /tasks/:id/renew.
@@ -857,7 +978,10 @@ func (b *Board) Heartbeat(ctx context.Context, id string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: Heartbeat", ErrReadOnly)
 	}
-	claim, ok := b.getClaim(id)
+	claim, ok, err := b.loadClaim(ctx, id)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		if _, err := b.Get(ctx, id); err != nil {
 			return err
@@ -870,11 +994,10 @@ func (b *Board) Heartbeat(ctx context.Context, id string) error {
 		Lease: b.leaseSeconds,
 	})
 	if err != nil {
-		_, mapped := b.handleClaimError(id, claim.Epoch, err)
+		_, mapped := b.handleClaimError(ctx, id, claim.Epoch, err)
 		return mapped
 	}
-	b.updateClaimUntil(id, claim.Epoch, resp.Until)
-	return nil
+	return b.refreshClaimUntil(ctx, id, claim.Epoch, resp.Until)
 }
 
 func isBoardTerminalClaimReleaseError(err error) bool {
@@ -920,17 +1043,20 @@ func (b *Board) Close(ctx context.Context, id string, input CloseInput) error {
 
 	reason := strings.TrimSpace(input.Reason)
 
-	if claim, ok := b.getClaim(id); ok {
+	claim, hasClaim, err := b.loadClaim(ctx, id)
+	if err != nil {
+		return err
+	}
+	if hasClaim {
 		_, err := b.backend.CompleteTask(ctx, id, BoardCompleteRequest{
 			Epoch:  claim.Epoch,
 			Token:  claim.Token,
 			Result: reason,
 		})
 		if err == nil {
-			b.deleteClaim(id, claim.Epoch)
-			return nil
+			return b.removeClaim(ctx, id, claim.Epoch)
 		}
-		if lost, mapped := b.handleClaimError(id, claim.Epoch, err); lost {
+		if lost, mapped := b.handleClaimError(ctx, id, claim.Epoch, err); lost {
 			if !input.Force {
 				return b.lostRaceError(ctx, id)
 			}
@@ -958,7 +1084,9 @@ func (b *Board) Close(ctx context.Context, id string, input CloseInput) error {
 			})
 			relCancel()
 			if relErr != nil && !isBoardTerminalClaimReleaseError(relErr) {
-				b.setClaim(id, claimResp.Claim)
+				if storeErr := b.storeClaim(ctx, id, claimResp.Claim); storeErr != nil {
+					return storeErr
+				}
 			}
 		}
 		return mapBoardError(id, completeErr)
