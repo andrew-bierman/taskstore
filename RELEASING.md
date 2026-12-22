@@ -58,29 +58,13 @@ first version it sees, so ship the fix as the next patch version instead.
 
 ## First public release (v0.1.0)
 
-The repository starts private. Before tagging `v0.1.0`, finish the
-owner-only steps tracked in issue #9:
+The repository is public. Both [CI](.github/workflows/ci.yml) and the
+[Release workflow](.github/workflows/release.yml) select `ubuntu-latest`
+whenever the repository is public, so they already run on GitHub-hosted
+runners; no workflow or repository setting needs to change.
 
-1. Check the account's GitHub Actions billing. Public repositories run on
-   GitHub-hosted runners for free, and both workflows switch from the
-   self-hosted runner to `ubuntu-latest` automatically once the repository is
-   public.
-2. Add the tracking issues to GitHub Project #5. This needs a token with the
-   `project` scope (`gh auth refresh -s project`):
+`CHANGELOG.md` already contains the `## [0.1.0] - 2026-12-20` section that the
+Release workflow publishes. What is left is to tag it:
 
-   ```sh
-   for n in 5 6 7 8 9; do
-     gh project item-add 5 --owner andrew-bierman \
-       --url "https://github.com/andrew-bierman/taskstore/issues/$n"
-   done
-   ```
-
-3. Make the repository public:
-
-   ```sh
-   gh repo edit andrew-bierman/taskstore --visibility public \
-     --accept-visibility-change-consequences
-   ```
-
-4. Confirm the next CI run on `main` uses `ubuntu-latest` and passes.
-5. Cut `v0.1.0` with the steps above.
+1. Confirm the latest CI run on `main` is green.
+2. Cut `v0.1.0` with the steps above.
