@@ -2,6 +2,7 @@ package taskstore
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -117,6 +118,52 @@ func TestNormalizeStatus(t *testing.T) {
 		if got := normalizeStatus(tc.in); got != tc.want {
 			t.Errorf("normalizeStatus(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestValidateStatusInput(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  Status
+		wantErr bool
+	}{
+		// Every normalized Status constant is accepted.
+		{"open", StatusOpen, false},
+		{"in_progress", StatusInProgress, false},
+		{"blocked", StatusBlocked, false},
+		{"deferred", StatusDeferred, false},
+		{"closed", StatusClosed, false},
+		{"needs_human", StatusNeedsHuman, false},
+		// Well-formed custom statuses stay accepted (bd status.custom, br verbatim).
+		{"custom_status", Status("review"), false},
+		{"custom_status_with_digits", Status("needs_human_2"), false},
+		{"exactly_max_length", Status(strings.Repeat("a", maxStatusInputLen)), false},
+
+		{"empty", Status(""), true},
+		{"spaces_only", Status("   "), true},
+		{"tab_only", Status("\t"), true},
+		{"inner_space", Status("in progress"), true},
+		{"leading_space", Status(" open"), true},
+		{"trailing_newline", Status("open\n"), true},
+		{"control_character", Status("open\x00"), true},
+		{"leading_dash_flag", Status("--force"), true},
+		{"single_dash", Status("-"), true},
+		{"over_max_length", Status(strings.Repeat("a", maxStatusInputLen+1)), true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateStatusInput(tc.status)
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalidConfig) {
+					t.Fatalf("validateStatusInput(%q) = %v, want ErrInvalidConfig", tc.status, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validateStatusInput(%q) = %v, want nil", tc.status, err)
+			}
+		})
 	}
 }
 

@@ -105,16 +105,28 @@ func (b *BDDolt) runRaw(ctx context.Context, args ...string) ([]byte, error) {
 		return nil, &AdapterError{Category: "bd_cli", Cause: err}
 	}
 	msg := strings.ToLower(strings.TrimSpace(string(stderr) + " " + string(stdout) + " " + err.Error()))
-	if exitCode == 13 || strings.Contains(msg, "already claimed") || strings.Contains(msg, "precondition") {
-		return nil, fmt.Errorf("%w: %s", ErrLostRace, msg)
+	return nil, mapBDError(msg, err, exitCode)
+}
+
+// mapBDError classifies a bd CLI failure into a taskstore sentinel. Order
+// matters: lost_race, not_found, and not_owner keep precedence over the
+// status-rejection branch so existing callers are unaffected. A status bd
+// refuses (for example a normalized status outside its built-in set) maps to
+// [ErrUnsupported] with the CLI message preserved, so callers can branch on it
+// and still read bd's list of built-in statuses.
+func mapBDError(msg string, err error, exitCode int) error {
+	switch {
+	case exitCode == 13 || strings.Contains(msg, "already claimed") || strings.Contains(msg, "precondition"):
+		return fmt.Errorf("%w: %s", ErrLostRace, msg)
+	case strings.Contains(msg, "not found") || strings.Contains(msg, "no issue"):
+		return fmt.Errorf("%w: %s", ErrNotFound, msg)
+	case strings.Contains(msg, "cannot close") && strings.Contains(msg, "assignee"):
+		return fmt.Errorf("%w: %s", ErrNotOwner, msg)
+	case strings.Contains(msg, "invalid status"):
+		return fmt.Errorf("%w: %s", ErrUnsupported, msg)
+	default:
+		return &AdapterError{Category: "bd_cli", Cause: fmt.Errorf("%w: %s", err, strings.TrimSpace(msg))}
 	}
-	if strings.Contains(msg, "not found") || strings.Contains(msg, "no issue") {
-		return nil, fmt.Errorf("%w: %s", ErrNotFound, msg)
-	}
-	if strings.Contains(msg, "cannot close") && strings.Contains(msg, "assignee") {
-		return nil, fmt.Errorf("%w: %s", ErrNotOwner, msg)
-	}
-	return nil, &AdapterError{Category: "bd_cli", Cause: fmt.Errorf("%w: %s", err, strings.TrimSpace(msg))}
 }
 
 func (b *BDDolt) run(ctx context.Context, args ...string) ([]byte, error) {
@@ -294,6 +306,11 @@ func (b *BDDolt) Create(ctx context.Context, input CreateInput) (Task, error) {
 func (b *BDDolt) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
 	if b.readOnly {
 		return Task{}, fmt.Errorf("%w: Update", ErrReadOnly)
+	}
+	if input.Status != nil {
+		if err := validateStatusInput(*input.Status); err != nil {
+			return Task{}, err
+		}
 	}
 	args := []string{"update", id}
 	if input.Title != nil {

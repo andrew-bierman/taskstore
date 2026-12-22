@@ -1385,3 +1385,229 @@ func TestBDDoltListIncludeCommentsUsesReadonlyExport(t *testing.T) {
 		t.Fatalf("bd --readonly export should not pass --json: %v", calls[0])
 	}
 }
+
+func TestUpdateRejectsInvalidStatusBeforeSpawningCLI(t *testing.T) {
+	ctx := context.Background()
+	invalid := []Status{
+		"",
+		"   ",
+		"in progress",
+		"open\n",
+		"-s",
+		Status(strings.Repeat("x", maxStatusInputLen+1)),
+	}
+
+	adapters := []struct {
+		name string
+		mode string
+		open func(t *testing.T, dir string) (TaskStore, error)
+	}{
+		{
+			name: "br-sqlite",
+			mode: "br",
+			open: func(t *testing.T, dir string) (TaskStore, error) {
+				return NewBRSQLite(Config{Adapter: AdapterBRSQLite, Path: dir, Binary: os.Args[0], Actor: "worker-a", Timeout: 10 * time.Second})
+			},
+		},
+		{
+			name: "bd-dolt",
+			mode: "bd",
+			open: func(t *testing.T, dir string) (TaskStore, error) {
+				return NewBDDolt(Config{Adapter: AdapterBDDolt, Path: dir, Binary: os.Args[0], Actor: "worker-bd", Timeout: 10 * time.Second})
+			},
+		},
+		{
+			name: "tk",
+			mode: "tk",
+			open: func(t *testing.T, dir string) (TaskStore, error) {
+				return NewTK(Config{Adapter: AdapterTK, Path: dir, Binary: os.Args[0], Actor: "worker-tk", Timeout: 10 * time.Second})
+			},
+		},
+	}
+
+	for _, adapter := range adapters {
+		t.Run(adapter.name, func(t *testing.T) {
+			clearTrackerEnv(t)
+			dir := t.TempDir()
+			logPath := filepath.Join(dir, adapter.mode+".log")
+			t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+			t.Setenv("TASKSTORE_FAKE_CLI_MODE", adapter.mode)
+			t.Setenv("TASKSTORE_FAKE_CLI_LOG", logPath)
+
+			store, err := adapter.open(t, dir)
+			if err != nil {
+				t.Fatalf("open store: %v", err)
+			}
+
+			for _, status := range invalid {
+				bad := status
+				title := "Should not persist"
+				if _, err := store.Update(ctx, "t-1", UpdateInput{Title: &title, Status: &bad}); !errors.Is(err, ErrInvalidConfig) {
+					t.Fatalf("Update(Status=%q) = %v, want ErrInvalidConfig", bad, err)
+				}
+			}
+
+			if calls := readFakeCLILog(t, logPath); len(calls) != 0 {
+				t.Fatalf("invalid status spawned %s subprocesses: %v", adapter.mode, calls)
+			}
+		})
+	}
+}
+
+func TestUpdateInvalidStatusDoesNotPartiallyApply(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name    string
+		adapter AdapterKind
+		mode    string
+	}{
+		{"br-sqlite", AdapterBRSQLite, "br"},
+		{"bd-dolt", AdapterBDDolt, "bd"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearTrackerEnv(t)
+			dir := t.TempDir()
+			t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+			t.Setenv("TASKSTORE_CONTRACT_CLI_MODE", tc.mode)
+			t.Setenv("TASKSTORE_CONTRACT_STATE", filepath.Join(dir, tc.mode+"-state.json"))
+
+			store, err := Open(Config{
+				Adapter: tc.adapter,
+				Path:    dir,
+				Binary:  os.Args[0],
+				Actor:   "actor-a",
+				Timeout: 10 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("Open %s: %v", tc.name, err)
+			}
+
+			created, err := store.Create(ctx, CreateInput{Title: "Initial title"})
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+
+			newTitle := "Should not persist"
+			badStatus := Status("in progress")
+			if _, err := store.Update(ctx, created.ID, UpdateInput{Title: &newTitle, Status: &badStatus}); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("Update with invalid status = %v, want ErrInvalidConfig", err)
+			}
+
+			unchanged, err := store.Get(ctx, created.ID)
+			if err != nil {
+				t.Fatalf("Get after rejected Update: %v", err)
+			}
+			if unchanged.Title != "Initial title" {
+				t.Fatalf("title mutated despite upfront invalid status: %+v", unchanged)
+			}
+			if unchanged.Status != StatusOpen {
+				t.Fatalf("status mutated despite upfront invalid status: %+v", unchanged)
+			}
+		})
+	}
+}
+
+func TestMapBDErrorStatusRejection(t *testing.T) {
+	base := errors.New("exit status 1")
+	bdMsg := `error: invalid status "needs-human" (built-in: open, in_progress, blocked, deferred, closed, pinned, hooked; or configure custom statuses via 'bd config set status.custom')`
+
+	err := mapBDError(strings.ToLower(bdMsg), base, 1)
+	if !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("mapBDError(invalid status) = %v, want ErrUnsupported", err)
+	}
+	if !strings.Contains(err.Error(), "built-in: open, in_progress, blocked, deferred, closed, pinned, hooked") {
+		t.Fatalf("ErrUnsupported dropped the bd built-in status list: %v", err)
+	}
+
+	// Existing classifications must still win over the status branch.
+	precedence := []struct {
+		name     string
+		msg      string
+		exitCode int
+		wantIs   error
+	}{
+		{"lost_race_by_exit_code", bdMsg, 13, ErrLostRace},
+		{"lost_race_by_already_claimed", "invalid status: issue already claimed by worker-b", 1, ErrLostRace},
+		{"lost_race_by_precondition", "invalid status: claim precondition failed", 1, ErrLostRace},
+		{"not_found", "invalid status: issue bd-999 not found", 1, ErrNotFound},
+		{"no_issue", "invalid status: no issue with that id", 1, ErrNotFound},
+		{"not_owner", "cannot close issue: invalid status for assignee worker-other", 1, ErrNotOwner},
+	}
+	for _, tc := range precedence {
+		t.Run(tc.name, func(t *testing.T) {
+			got := mapBDError(strings.ToLower(tc.msg), base, tc.exitCode)
+			if !errors.Is(got, tc.wantIs) {
+				t.Fatalf("mapBDError(%q, exit %d) = %v, want %v", tc.msg, tc.exitCode, got, tc.wantIs)
+			}
+			if errors.Is(got, ErrUnsupported) {
+				t.Fatalf("mapBDError(%q, exit %d) shadowed %v with ErrUnsupported: %v", tc.msg, tc.exitCode, tc.wantIs, got)
+			}
+		})
+	}
+
+	// Unrelated failures stay generic bd_cli adapter errors.
+	other := mapBDError("dolt remote unreachable", base, 2)
+	var aerr *AdapterError
+	if !errors.As(other, &aerr) || aerr.Category != "bd_cli" {
+		t.Fatalf("mapBDError(unrelated) = %v, want bd_cli AdapterError", other)
+	}
+	if errors.Is(other, ErrUnsupported) {
+		t.Fatalf("unrelated failure unexpectedly matched ErrUnsupported: %v", other)
+	}
+}
+
+func TestBDDoltRejectedStatusMapsToErrUnsupported(t *testing.T) {
+	clearTrackerEnv(t)
+	bdMsg := `Error: invalid status "needs-human" (built-in: open, in_progress, blocked, deferred, closed, pinned, hooked; or configure custom statuses via 'bd config set status.custom')`
+
+	newStore := func(t *testing.T, dir string) *BDDolt {
+		t.Helper()
+		store, err := NewBDDolt(Config{Adapter: AdapterBDDolt, Path: dir, Binary: os.Args[0], Actor: "worker-bd", Timeout: 10 * time.Second})
+		if err != nil {
+			t.Fatalf("NewBDDolt: %v", err)
+		}
+		return store
+	}
+
+	t.Run("update_preserves_cli_message", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_MODE", "bd")
+		t.Setenv("TASKSTORE_FAKE_CLI_EXIT_CODE", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_ERR_MSG", bdMsg)
+
+		store := newStore(t, dir)
+		needsHuman := StatusNeedsHuman
+		_, err := store.Update(context.Background(), "bd-1", UpdateInput{Status: &needsHuman})
+		if !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("Update(Status=needs-human) = %v, want ErrUnsupported", err)
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "built-in: open, in_progress") {
+			t.Fatalf("error dropped the bd built-in status list: %v", err)
+		}
+	})
+
+	t.Run("context_cancellation_wins", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_MODE", "bd")
+		t.Setenv("TASKSTORE_FAKE_CLI_EXIT_CODE", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_ERR_MSG", bdMsg)
+
+		store := newStore(t, dir)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		needsHuman := StatusNeedsHuman
+		_, err := store.Update(ctx, "bd-1", UpdateInput{Status: &needsHuman})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled Update = %v, want context.Canceled", err)
+		}
+		if errors.Is(err, ErrUnsupported) {
+			t.Fatalf("cancellation was misclassified as ErrUnsupported: %v", err)
+		}
+	})
+}
