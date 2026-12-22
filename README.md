@@ -311,6 +311,67 @@ safely across concurrent workers. Labels formatted as `key=value` are stored as
 native `@vercel/board` labels (`step=fix`), bare tags are stored under `label.*`,
 and metadata keys are stored under `meta.*`.
 
+### Hosted Vercel Board
+
+The same adapter also reaches the board that lives in Vercel's API. Its mount
+base URL is `https://api.vercel.com/v1/messageboard/boards/<board>`, where
+`<board>` is the board's name or ID (URL-escaped). A team may have several
+boards; the default board is named `General` and names match
+case-insensitively. A name starting with `brd_` is read by the API as a board ID
+and is passed through unchanged; `.` and `..` are rejected because the API reads
+them as path steps.
+
+Team scoping is a query parameter on the board URL that is preserved on **every**
+request: `?teamId=<id>` when the team value starts with `team_`, otherwise
+`?slug=<slug>`. The board protocol routes are identical to a mounted board
+(`GET /`, `GET /me`, `GET /tasks`, `POST /tasks`, `GET /messages/:id`,
+`POST /messages`, `POST /messages/:id/edit`, `POST /messages/:id/labels`, and
+`POST /tasks/:id/claim|renew|release|complete|block|unblock|reopen|assign|needs|cancel`).
+
+```go
+store, err := taskstore.Open(taskstore.Config{
+	Adapter: taskstore.AdapterBoard,
+	Actor:   "worker-1", // sent as x-board-profile
+	Board: &taskstore.BoardConfig{
+		Name:  "General",       // omit for the default board; BOARD_NAME also works
+		Team:  "team_abc123",   // or a slug; BOARD_TEAM / VERCEL_ORG_ID also work
+		Token: os.Getenv("BOARD_TOKEN"),
+	},
+})
+```
+
+```yaml
+task_store:
+  adapter: board
+  actor: worker-1
+  board:
+    name: General
+    team: team_abc123
+    # api: https://api.vercel.com # hosted API origin (default)
+```
+
+Resolution and environment:
+
+- The base URL resolves in order: `Board.URL`, then `BOARD_URL`, then the hosted
+  mount built from `Board.API` (default `https://api.vercel.com`). The hosted
+  mount is only used when the caller opted in by configuring `Board.Name` or
+  `Board.Team` (or `BOARD_NAME`, `BOARD_TEAM`, or `VERCEL_ORG_ID`); with none of
+  those set and no URL, `Open` still fails with `ErrInvalidConfig`.
+- Every environment lookup goes through the normal env policy, so `Config.Env`,
+  `Config.EnvAllow`, and `Config.EnvScrub` still apply (for example
+  `EnvScrub: ["BOARD_*"]` disables the `BOARD_*` fallbacks).
+- The token resolves as `Board.Token`, then `BOARD_TOKEN`, then
+  `VERCEL_AUTH_TOKEN`. `VERCEL_TOKEN` is never read or sent.
+- `Authorization: Bearer <token>` is sent on every route except `GET /`
+  discovery, and the token's audience must equal the board URL that discovery
+  advertises.
+
+Hosted caveats (the adapter does not retry on its own):
+
+- Vercel rate-limits per caller and answers `429` with `Retry-After`.
+- Some reads answer `501 not_supported`.
+- A hosted board may omit channel message/thread counts.
+
 ## Custom Adapters
 
 To connect a tracker that is not built in (Linear, GitHub Issues, Jira, a custom

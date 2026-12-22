@@ -552,7 +552,10 @@ func TestEnvPolicyValidationAndSubprocessIsolation(t *testing.T) {
 			t.Fatalf("TK.Revision with EnvScrub did not ignore poisoned TICKETS_DIR: both=%q", revScrubbed)
 		}
 
-		// Board with scrubbed BOARD_* must not pick up ambient BOARD_URL/BOARD_TOKEN.
+		// Board with scrubbed BOARD_* must not pick up ambient BOARD_URL/BOARD_TOKEN
+		// (and, with no VERCEL_ORG_ID in the environment, must not fall back to the
+		// hosted Vercel Board mount).
+		t.Setenv("VERCEL_ORG_ID", "")
 		if _, err := NewBoard(Config{
 			Adapter:  AdapterBoard,
 			EnvScrub: []string{"BOARD_*"},
