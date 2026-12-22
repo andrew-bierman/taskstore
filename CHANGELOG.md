@@ -44,7 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`bd-dolt-e2e` CI job:** a separate workflow job installs pinned Dolt v2.7.3
   and `bd` v1.3.4 release artifacts and runs
   `go test -race -count=1 -run 'TestE2EBDDolt' ./...`, so the `bd` end-to-end
-  tests run on every pull request and push to `main`.
+  tests, which previously ran only on developer machines, run on every pull
+  request and push to `main`.
 
 ### Changed
 
@@ -142,12 +143,10 @@ Initial public release (`v0.1.0`).
   - Full GoDoc coverage, runnable examples (`example_test.go`,
     `examples/beads-migration`, and pure-stdlib `examples/custom-adapter`),
     `PROTOCOL.md`, `SECURITY.md`, `CONTRIBUTING.md`, MIT `LICENSE`, adapter
-    contract tests, and CI end-to-end suites for `br`, `tk`, the local `board`
-    backend, and `bd` — the `test` job installs `br` and `tk` (plus the local
+    contract tests, and CI end-to-end suites for `br`, `tk`, and the local
+    `board` backend only — CI installs `br` and `tk` (plus the local
     `@vercel/board` Node server) and runs `go test -race -v -run 'TestE2E(BRSQLite|TK|BoardLocalBackend)' ./...`,
-    and a separate `bd-dolt-e2e` job installs pinned `bd` v1.3.4 and Dolt
-    v2.7.3 and runs `go test -race -count=1 -run 'TestE2EBDDolt' ./...`, so the
-    `bd` E2E tests run there too.
+    so the `bd` E2E tests never run there.
 
 [Unreleased]: https://github.com/andrew-bierman/taskstore/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/andrew-bierman/taskstore/releases/tag/v0.1.0
