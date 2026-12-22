@@ -213,6 +213,35 @@ func TestBoardClaimStoreErrorsPropagate(t *testing.T) {
 			t.Fatalf("Release with failing claim store = %v, want %v", err, errClaimStoreDown)
 		}
 	})
+
+	t.Run("delete_failure_on_lost_claim_stays_in_the_error_chain", func(t *testing.T) {
+		mem := newMemBoardBackend()
+		claims := newFakeBoardClaimStore()
+		board := newClaimStoreBoard(t, mem, claims, "worker-a")
+
+		task, err := board.Create(ctx, CreateInput{Title: "Undeletable lost claim"})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if _, err := board.Claim(ctx, task.ID); err != nil {
+			t.Fatalf("Claim: %v", err)
+		}
+		mem.expireClaim(task.ID)
+		claims.mu.Lock()
+		claims.delErr = errClaimStoreDown
+		claims.mu.Unlock()
+
+		// The board reports the lease as lost, so the adapter drops the stored
+		// claim; when that delete fails the returned error must still carry
+		// both ErrNotOwner and the claim store failure.
+		err = board.Heartbeat(ctx, task.ID)
+		if !errors.Is(err, ErrNotOwner) {
+			t.Fatalf("Heartbeat on a lost claim = %v, want ErrNotOwner", err)
+		}
+		if !errors.Is(err, errClaimStoreDown) {
+			t.Fatalf("Heartbeat on a lost claim = %v, want %v in the error chain", err, errClaimStoreDown)
+		}
+	})
 }
 
 func TestBoardClaimStoreKeepsHighestEpoch(t *testing.T) {

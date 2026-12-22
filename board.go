@@ -568,7 +568,7 @@ func (b *Board) handleClaimError(ctx context.Context, id string, epoch int, err 
 	}
 	if apiErr.Code == "claim_lost" || apiErr.Code == "task_not_owned" {
 		if delErr := b.removeClaim(ctx, id, epoch); delErr != nil {
-			return true, fmt.Errorf("%w: %s (%v)", ErrNotOwner, apiErr.Error(), delErr)
+			return true, fmt.Errorf("%w: %s (%w)", ErrNotOwner, apiErr.Error(), delErr)
 		}
 		return true, fmt.Errorf("%w: %s", ErrNotOwner, apiErr.Error())
 	}
