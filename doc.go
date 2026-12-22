@@ -35,6 +35,8 @@
 // by br where for bulk dependency and comment hydration. No adapter opens a
 // database engine or takes a backend write lock, so backends remain the sole
 // owners of their storage formats, write locks, and concurrency invariants.
+// Config.CLIArgs passes extra arguments to the br, bd, and tk CLIs, and is
+// rejected in read-only mode.
 //
 // # Capability Discovery
 //
