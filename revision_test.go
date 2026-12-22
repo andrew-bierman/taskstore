@@ -193,6 +193,12 @@ func TestBRSQLiteRevisionZeroSubprocessAndEdgeCases(t *testing.T) {
 
 	t.Run("discovery_subdir_redirect_and_env", func(t *testing.T) {
 		root := t.TempDir()
+		// The default .beads search stops at the first directory holding a
+		// .git entry, so the fixture models one repository rooted at root:
+		// nested discovery and the worktree redirect both stay inside it.
+		if err := os.MkdirAll(filepath.Join(root, ".git"), 0o700); err != nil {
+			t.Fatalf("mkdir root .git: %v", err)
+		}
 		realBeads := filepath.Join(root, "main", ".beads")
 		if err := os.MkdirAll(realBeads, 0o700); err != nil {
 			t.Fatalf("mkdir main .beads: %v", err)

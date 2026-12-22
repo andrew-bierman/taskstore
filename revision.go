@@ -68,37 +68,110 @@ func resolveRelativePath(baseDir, p string) string {
 }
 
 // findBeadsDir locates the active .beads directory for dir without spawning a
-// subprocess. It honors BEADS_DIR, walks upward from dir looking for .beads,
-// and follows a single .beads/redirect file when present.
-func findBeadsDir(dir string) (string, bool) {
-	return findBeadsDirWithEnv(dir, envPolicy{})
+// subprocess. It honors BEADS_DIR, searches upward from dir for .beads within
+// the bounds described by maxParentWalk (see [Config.MaxParentWalk]), and
+// follows a single .beads/redirect file when present.
+func findBeadsDir(dir string, maxParentWalk int) (string, bool) {
+	return findBeadsDirWithEnv(dir, envPolicy{}, maxParentWalk)
 }
 
-func findBeadsDirWithEnv(dir string, env envPolicy) (string, bool) {
+func findBeadsDirWithEnv(dir string, env envPolicy, maxParentWalk int) (string, bool) {
 	baseDir := resolveWorkDir(dir)
 	if envDir := strings.TrimSpace(env.getenv("BEADS_DIR")); envDir != "" {
 		candidate := resolveRelativePath(baseDir, envDir)
 		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
-			return followBeadsRedirect(candidate), true
+			// BEADS_DIR names the store explicitly, so no walk boundary applies.
+			return followBeadsRedirect(candidate, ""), true
 		}
 		return "", false
 	}
 
-	cur := baseDir
-	for {
+	searchDirs := beadsSearchDirs(baseDir, maxParentWalk)
+	// A bounded search may not follow a redirect out of the deepest directory
+	// it was allowed to reach; an unbounded search (< 0) imposes no boundary.
+	boundary := ""
+	if maxParentWalk >= 0 && len(searchDirs) > 0 {
+		boundary = searchDirs[len(searchDirs)-1]
+	}
+	for _, cur := range searchDirs {
 		candidate := filepath.Join(cur, ".beads")
 		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
-			return followBeadsRedirect(candidate), true
+			return followBeadsRedirect(candidate, boundary), true
+		}
+	}
+	return "", false
+}
+
+// beadsSearchDirs returns the directories searched for .beads, ordered from
+// baseDir upward. Its last element is the boundary a redirect may not escape.
+//
+//   - maxParentWalk == 0 (the default): repository-anchored. Search every
+//     directory from baseDir up to and including the nearest one holding a
+//     .git entry, never above it. When no .git entry exists anywhere up to the
+//     filesystem root, search baseDir alone.
+//   - maxParentWalk > 0: search baseDir plus at most that many parents, still
+//     stopping after a directory that holds a .git entry.
+//   - maxParentWalk < 0: unbounded walk to the filesystem root.
+func beadsSearchDirs(baseDir string, maxParentWalk int) []string {
+	dirs := []string{baseDir}
+	cur := baseDir
+	if maxParentWalk < 0 {
+		for {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return dirs
+			}
+			cur = parent
+			dirs = append(dirs, cur)
+		}
+	}
+	for {
+		if hasGitEntry(cur) {
+			return dirs
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return "", false
+			if maxParentWalk == 0 {
+				// No repository boundary up to the filesystem root: without an
+				// anchor, an ancestor .beads store is not this caller's store.
+				return []string{baseDir}
+			}
+			return dirs
+		}
+		if maxParentWalk > 0 && len(dirs) > maxParentWalk {
+			return dirs
 		}
 		cur = parent
+		dirs = append(dirs, cur)
 	}
 }
 
-func followBeadsRedirect(beadsDir string) string {
+// hasGitEntry reports whether dir holds a .git entry. Both a .git directory
+// (a normal clone) and a .git file (a linked git worktree) mark a repository
+// boundary.
+func hasGitEntry(dir string) bool {
+	_, err := os.Lstat(filepath.Join(dir, ".git"))
+	return err == nil
+}
+
+// pathWithinDir reports whether path is boundary itself or lives below it. An
+// empty boundary means unbounded and accepts every path.
+func pathWithinDir(boundary, path string) bool {
+	if boundary == "" {
+		return true
+	}
+	rel, err := filepath.Rel(boundary, path)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// followBeadsRedirect resolves a single .beads/redirect file. A target that
+// resolves outside boundary is rejected and beadsDir is returned unchanged, so
+// a redirect can never move the revision fingerprint out of the directories
+// the bounded search covered. An empty boundary means unbounded.
+func followBeadsRedirect(beadsDir, boundary string) string {
 	data, err := readFileCapped(filepath.Join(beadsDir, "redirect"), maxBeadsRedirectBytes)
 	if err != nil {
 		return beadsDir
@@ -110,16 +183,26 @@ func followBeadsRedirect(beadsDir string) string {
 	// Resolve relative redirect paths against the workspace root holding .beads
 	// (the Beads convention), falling back to beadsDir itself if that exists.
 	resolved := resolveRelativePath(filepath.Dir(beadsDir), target)
-	if info, err := os.Stat(resolved); err == nil && info.IsDir() {
+	if info, err := os.Stat(resolved); err == nil && info.IsDir() && pathWithinDir(boundary, resolved) {
 		return resolved
 	}
 	if !filepath.IsAbs(target) {
 		alt := resolveRelativePath(beadsDir, target)
-		if info, err := os.Stat(alt); err == nil && info.IsDir() {
+		if info, err := os.Stat(alt); err == nil && info.IsDir() && pathWithinDir(boundary, alt) {
 			return alt
 		}
 	}
 	return beadsDir
+}
+
+// beadsWalkBound returns the effective .beads parent-walk bound from an
+// optional argument list; callers that omit it get the repository-anchored
+// default (0).
+func beadsWalkBound(maxParentWalk []int) int {
+	if len(maxParentWalk) == 0 {
+		return 0
+	}
+	return maxParentWalk[0]
 }
 
 func readBeadsMetadata(beadsDir string) beadsMetadataFile {
@@ -184,7 +267,11 @@ func resolveBRRevisionPaths(dir string) (brRevisionPaths, bool) {
 	return resolveBRRevisionPathsWithEnv(dir, envPolicy{})
 }
 
-func resolveBRRevisionPathsWithEnv(dir string, env envPolicy) (brRevisionPaths, bool) {
+// resolveBRRevisionPathsWithEnv resolves the local br SQLite paths for dir.
+// The optional maxParentWalk bounds the .beads lookup (see
+// [Config.MaxParentWalk]); callers that omit it get the repository-anchored
+// default.
+func resolveBRRevisionPathsWithEnv(dir string, env envPolicy, maxParentWalk ...int) (brRevisionPaths, bool) {
 	baseDir := resolveWorkDir(dir)
 	if envDB := strings.TrimSpace(env.getenv("BEADS_DB")); envDB != "" {
 		dbPath := resolveRelativePath(baseDir, envDB)
@@ -205,7 +292,7 @@ func resolveBRRevisionPathsWithEnv(dir string, env envPolicy) (brRevisionPaths, 
 		return brRevisionPaths{}, false
 	}
 
-	beadsDir, ok := findBeadsDirWithEnv(baseDir, env)
+	beadsDir, ok := findBeadsDirWithEnv(baseDir, env, beadsWalkBound(maxParentWalk))
 	if !ok {
 		return brRevisionPaths{}, false
 	}
@@ -272,7 +359,7 @@ func resolveBDDoltManifests(dir string) ([]string, string, bool) {
 	return resolveBDDoltManifestsWithEnv(dir, envPolicy{})
 }
 
-func resolveBDDoltManifestsWithEnv(dir string, env envPolicy) ([]string, string, bool) {
+func resolveBDDoltManifestsWithEnv(dir string, env envPolicy, maxParentWalk ...int) ([]string, string, bool) {
 	if isEnvTruthy(env, "BEADS_DOLT_SHARED_SERVER") {
 		return nil, "bd-dolt shared server mode does not support local revision", false
 	}
@@ -280,7 +367,7 @@ func resolveBDDoltManifestsWithEnv(dir string, env envPolicy) ([]string, string,
 		return nil, "bd-dolt remote Dolt server does not support local revision", false
 	}
 
-	beadsDir, ok := findBeadsDirWithEnv(dir, env)
+	beadsDir, ok := findBeadsDirWithEnv(dir, env, beadsWalkBound(maxParentWalk))
 	if !ok {
 		return nil, "bd-dolt local manifest not found", false
 	}

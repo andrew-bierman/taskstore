@@ -97,6 +97,24 @@ type Config struct {
 	// default to [DefaultMaxOutputBytes] (16 MiB). Exceeding the cap fails the
 	// call with an error matching [ErrOutputLimit].
 	MaxOutputBytes int `yaml:"max_output_bytes,omitempty" json:"max_output_bytes,omitempty"`
+	// MaxParentWalk bounds the upward search for the .beads directory that
+	// [Revisioner] fingerprinting reads:
+	//   - 0 (the default): repository-anchored. The repository root is the
+	//     nearest directory from Path upward holding a .git entry (a directory,
+	//     or a file for git worktrees); every directory from Path up to and
+	//     including that root is searched and nothing above it. When no .git
+	//     entry exists anywhere up to the filesystem root, only Path itself is
+	//     searched, so an unrelated ancestor store is never fingerprinted.
+	//   - > 0: search Path plus at most that many parent directories, still
+	//     stopping after a directory that holds a .git entry.
+	//   - < 0: unbounded walk to the filesystem root (the previous behaviour).
+	//
+	// A .beads/redirect target that resolves outside the searched directories
+	// is rejected.
+	//
+	// BEADS_DIR and BEADS_DB name a store explicitly and are never bounded by
+	// this field.
+	MaxParentWalk int `yaml:"max_parent_walk,omitempty" json:"max_parent_walk,omitempty"`
 	// Board configures AdapterBoard (HTTP endpoint/credentials or direct BoardBackend injection).
 	Board *BoardConfig `yaml:"board,omitempty" json:"board,omitempty"`
 	// BRLockTimeout sets the SQLite busy/write-lock timeout the br-sqlite
