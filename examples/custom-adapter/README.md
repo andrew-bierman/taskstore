@@ -1,8 +1,10 @@
 # Custom Adapter Example
 
-A minimal, zero-dependency implementation of [taskstore command protocol v1](../../PROTOCOL.md) written with only the Go standard library. It stores tasks in a local JSON file (`.taskstore-custom.json` by default), serializes concurrent Unix subprocesses with an exclusive `flock(2)` sidecar lock (`.lock`), and implements every protocol v1 method:
+A minimal, zero-dependency implementation of [taskstore command protocol v1](../../PROTOCOL.md) written with only the Go standard library. It stores tasks in a local JSON file (`.taskstore-custom.json` by default), serializes concurrent subprocesses with an exclusive `flock(2)` sidecar lock (`.lock`) on Unix, and implements 13 of the 14 protocol v1 methods:
 
 `capabilities`, `dispatchable`, `create_task`, `rename_task`, `defer`, `claim`, `release`, `heartbeat`, `close`, `move_task`, `comment`, `get_metadata`, and `put_metadata`.
+
+The optional `revision` method is not implemented, so `Capabilities.Revision` is `false` and `Revision()` returns `ErrUnsupported`. On non-Unix platforms `lockStateFile` is a no-op and `capabilities` reports `atomic_claim: false`; replace it with platform file locking (for example, `LockFileEx`) or delegate concurrency control to your backend.
 
 ## Build
 

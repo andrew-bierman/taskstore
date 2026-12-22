@@ -29,6 +29,11 @@ End-to-end tests invoke real tracker binaries (`br`, `bd`, `tk`) or a local
   `@vercel/board` dependency is missing, its E2E test skips automatically.
 - **In CI (`CI` env var set):** missing required binaries or packages fail the
   test run instead of skipping.
+- **CI coverage:** CI installs only `br` and `tk` (plus the local
+  `@vercel/board` Node server) and runs
+  `go test -race -v -run 'TestE2E(BRSQLite|TK|BoardLocalBackend)' ./...`, so the
+  `bd` E2E tests (`TestE2EBDDoltRoundTrip`, `TestE2EBDDoltReadOnlyAndEnvScrub`)
+  never run there; run them locally with `bd` on `PATH`.
 
 To run all unit and contract tests without tracker binaries installed:
 
