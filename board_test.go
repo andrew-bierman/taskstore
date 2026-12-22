@@ -1634,7 +1634,9 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		if err := storeA.Heartbeat(ctx, t1.ID); !errors.Is(err, ErrNotOwner) {
 			t.Fatalf("Heartbeat on expired claim = %v, want ErrNotOwner", err)
 		}
-		if _, held := storeA.getClaim(t1.ID); held {
+		if _, held, err := storeA.loadClaim(context.Background(), t1.ID); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if held {
 			t.Fatal("stale claim was not evicted on Heartbeat claim_lost")
 		}
 
@@ -1646,7 +1648,9 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		if err := storeA.Release(ctx, t1.ID); !errors.Is(err, ErrNotOwner) {
 			t.Fatalf("Release on expired claim = %v, want ErrNotOwner", err)
 		}
-		if _, held := storeA.getClaim(t1.ID); held {
+		if _, held, err := storeA.loadClaim(context.Background(), t1.ID); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if held {
 			t.Fatal("stale claim was not evicted on Release claim_lost")
 		}
 
@@ -1659,7 +1663,9 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		if _, err := storeA.Update(ctx, t1.ID, UpdateInput{Status: &blockedStatus}); !errors.Is(err, ErrNotOwner) {
 			t.Fatalf("Block on expired claim = %v, want ErrNotOwner", err)
 		}
-		if _, held := storeA.getClaim(t1.ID); held {
+		if _, held, err := storeA.loadClaim(context.Background(), t1.ID); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if held {
 			t.Fatal("stale claim was not evicted on BlockTask claim_lost")
 		}
 		// Retry now succeeds without stale epoch/token.
@@ -1679,7 +1685,9 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		if err := storeA.Close(ctx, t1.ID, CloseInput{Reason: "done"}); !errors.Is(err, ErrLostRace) {
 			t.Fatalf("Close on expired claim = %v, want ErrLostRace", err)
 		}
-		if _, held := storeA.getClaim(t1.ID); held {
+		if _, held, err := storeA.loadClaim(context.Background(), t1.ID); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if held {
 			t.Fatal("stale claim was not evicted on Close claim_lost")
 		}
 
@@ -1728,7 +1736,9 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		if err := store.Close(ctx, task.ID, CloseInput{Reason: "done"}); err == nil {
 			t.Fatal("expected Close error when CompleteTask and ReleaseTask fail")
 		}
-		if _, held := store.getClaim(task.ID); !held {
+		if _, held, err := store.loadClaim(context.Background(), task.ID); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if !held {
 			t.Fatal("expected temp claim to be cached when fallback ReleaseTask fails")
 		}
 		wrapped.failReleaseErr = nil
@@ -1742,9 +1752,16 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		store.setClaim("1", BoardClaim{Epoch: 5, Token: "new"})
-		store.setClaim("1", BoardClaim{Epoch: 4, Token: "old"})
-		c, ok := store.getClaim("1")
+		if err := store.storeClaim(context.Background(), "1", BoardClaim{Epoch: 5, Token: "new"}); err != nil {
+			t.Fatalf("storeClaim: %v", err)
+		}
+		if err := store.storeClaim(context.Background(), "1", BoardClaim{Epoch: 4, Token: "old"}); err != nil {
+			t.Fatalf("storeClaim: %v", err)
+		}
+		c, ok, err := store.loadClaim(context.Background(), "1")
+		if err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		}
 		if !ok || c.Epoch != 5 || c.Token != "new" {
 			t.Fatalf("setClaim regressed epoch: %+v", c)
 		}
@@ -1757,14 +1774,28 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		}
 		later := time.Now().UTC().Add(10 * time.Minute).Format(time.RFC3339Nano)
 		earlier := time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339Nano)
-		store.setClaim("1", BoardClaim{Epoch: 1, Token: "tok", Until: later})
-		store.updateClaimUntil("1", 1, earlier)
-		if c, ok := store.getClaim("1"); !ok || c.Until != later {
+		if err := store.storeClaim(context.Background(), "1", BoardClaim{Epoch: 1, Token: "tok", Until: later}); err != nil {
+			t.Fatalf("storeClaim: %v", err)
+		}
+		if err := store.refreshClaimUntil(context.Background(), "1", 1, earlier); err != nil {
+			t.Fatalf("refreshClaimUntil: %v", err)
+		}
+		c, ok, err := store.loadClaim(context.Background(), "1")
+		if err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		}
+		if !ok || c.Until != later {
 			t.Fatalf("updateClaimUntil regressed Until: %+v", c)
 		}
-		store.deleteClaim("1", 1)
-		store.updateClaimUntil("1", 1, later)
-		if _, ok := store.getClaim("1"); ok {
+		if err := store.removeClaim(context.Background(), "1", 1); err != nil {
+			t.Fatalf("removeClaim: %v", err)
+		}
+		if err := store.refreshClaimUntil(context.Background(), "1", 1, later); err != nil {
+			t.Fatalf("refreshClaimUntil: %v", err)
+		}
+		if _, ok, err := store.loadClaim(context.Background(), "1"); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if ok {
 			t.Fatal("updateClaimUntil resurrected deleted claim")
 		}
 	})
@@ -1812,12 +1843,14 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		if err := store.Close(ctx, task.ID, CloseInput{Reason: "done"}); err == nil {
 			t.Fatal("expected Close error on CompleteTask 504")
 		}
-		if _, held := store.getClaim(task.ID); held {
+		if _, held, err := store.loadClaim(context.Background(), task.ID); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if held {
 			t.Fatal("Close cached dead temporary claim after ReleaseTask returned claim_lost")
 		}
 	})
 
-	t.Run("update_status_open_evicts_expired_claim_even_when_deferred", func(t *testing.T) {
+	t.Run("update_status_open_reports_expired_lease_and_evicts_claim", func(t *testing.T) {
 		mem := newMemBoardBackend()
 		store, err := NewBoardWithBackend(mem.forActor("worker-a"), Config{Actor: "worker-a"})
 		if err != nil {
@@ -1836,13 +1869,21 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		}
 		past := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)
 		mem.expireClaim(task.ID)
-		store.setClaim(task.ID, BoardClaim{Epoch: 1, Token: "expired-tok", Until: past})
+		if err := store.storeClaim(context.Background(), task.ID, BoardClaim{Epoch: 1, Token: "expired-tok", Until: past}); err != nil {
+			t.Fatalf("storeClaim: %v", err)
+		}
 
 		openStatus := StatusOpen
-		if _, err := store.Update(ctx, task.ID, UpdateInput{Status: &openStatus}); err != nil {
-			t.Fatalf("Update(StatusOpen) on expired deferred claim failed: %v", err)
+		_, err = store.Update(ctx, task.ID, UpdateInput{Status: &openStatus})
+		if !errors.Is(err, ErrLostRace) {
+			t.Fatalf("Update(StatusOpen) on expired claim = %v, want ErrLostRace", err)
 		}
-		if _, held := store.getClaim(task.ID); held {
+		if !strings.Contains(err.Error(), task.ID) || !strings.Contains(err.Error(), "expired lease") {
+			t.Fatalf("error %q must name task %s and the expired lease", err, task.ID)
+		}
+		if _, held, err := store.loadClaim(context.Background(), task.ID); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if held {
 			t.Fatal("expired local claim was not evicted by Update(StatusOpen)")
 		}
 	})
@@ -1873,4 +1914,134 @@ func (c *conflictEditBoardBackend) EditMessage(ctx context.Context, id string, r
 		return fmt.Errorf("expected non-nil Revision for CAS edit")
 	}
 	return &BoardAPIError{Status: 409, Code: "revision_conflict", Message: "stale revision"}
+}
+
+// noPrincipalBoardBackend answers GET /me without a principal (a deployment
+// with no principal+profile actor concept) and records the assignee values the
+// adapter sends on create and assign.
+type noPrincipalBoardBackend struct {
+	BoardBackend
+
+	mu       sync.Mutex
+	created  []string
+	assigned []string
+}
+
+func (n *noPrincipalBoardBackend) Me(ctx context.Context) (BoardMe, error) {
+	return BoardMe{Actor: "worker-a", Kind: "agent", Handle: "worker-a", Name: "Worker"}, nil
+}
+
+func (n *noPrincipalBoardBackend) CreateTask(ctx context.Context, req BoardCreateTaskRequest) (BoardCreateTaskResponse, error) {
+	if req.For != nil {
+		n.mu.Lock()
+		n.created = append(n.created, *req.For)
+		n.mu.Unlock()
+	}
+	// The in-memory backend only accepts actors under its own principal; drop
+	// For so the recorded value is what the adapter sent.
+	req.For = nil
+	return n.BoardBackend.CreateTask(ctx, req)
+}
+
+func (n *noPrincipalBoardBackend) AssignTask(ctx context.Context, id string, req BoardAssignRequest) (BoardMessage, error) {
+	if req.For != nil {
+		n.mu.Lock()
+		n.assigned = append(n.assigned, *req.For)
+		n.mu.Unlock()
+	}
+	req.For = nil
+	return n.BoardBackend.AssignTask(ctx, id, req)
+}
+
+func TestBoardWithoutPrincipalPassesAssigneesThrough(t *testing.T) {
+	ctx := context.Background()
+	mem := newMemBoardBackend()
+	backend := &noPrincipalBoardBackend{BoardBackend: mem.forActor("worker-a")}
+	store, err := NewBoardWithBackend(backend, Config{Actor: "worker-a"})
+	if err != nil {
+		t.Fatalf("NewBoardWithBackend: %v", err)
+	}
+
+	task, err := store.Create(ctx, CreateInput{Title: "No principal", Assignee: "worker-a"})
+	if err != nil {
+		t.Fatalf("Create with Assignee on a board without a principal = %v, want nil", err)
+	}
+	backend.mu.Lock()
+	created := append([]string(nil), backend.created...)
+	backend.mu.Unlock()
+	if len(created) != 1 || created[0] != "worker-a" {
+		t.Fatalf("Create sent for=%v, want [worker-a] passed through unchanged", created)
+	}
+
+	// A bare profile cannot be proven to belong to the caller without a
+	// principal, so it reports a mismatch instead of failing the call.
+	matched, err := store.matchesAssignee(ctx, "other:user:bob+worker-a", "worker-a")
+	if err != nil || matched {
+		t.Fatalf("matchesAssignee without a principal = (%v, %v), want (false, nil)", matched, err)
+	}
+
+	// Bare assignees are still validated.
+	if _, err := store.Create(ctx, CreateInput{Title: "Bad assignee", Assignee: "!!invalid"}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("Create with invalid bare assignee = %v, want ErrInvalidConfig", err)
+	}
+
+	// Full actor IDs still pass through untouched.
+	if _, err := store.Create(ctx, CreateInput{Title: "Qualified", Assignee: "other:user:bob+worker-a"}); err != nil {
+		t.Fatalf("Create with qualified assignee = %v, want nil", err)
+	}
+	backend.mu.Lock()
+	created = append([]string(nil), backend.created...)
+	backend.mu.Unlock()
+	if len(created) != 2 || created[1] != "other:user:bob+worker-a" {
+		t.Fatalf("Create sent for=%v, want the qualified actor ID passed through", created)
+	}
+
+	assignee := "worker-b"
+	if _, err := store.Update(ctx, task.ID, UpdateInput{Assignee: &assignee}); err != nil {
+		t.Fatalf("Update with Assignee on a board without a principal = %v, want nil", err)
+	}
+	backend.mu.Lock()
+	assigned := append([]string(nil), backend.assigned...)
+	backend.mu.Unlock()
+	if len(assigned) != 1 || assigned[0] != "worker-b" {
+		t.Fatalf("Update sent for=%v, want [worker-b] passed through unchanged", assigned)
+	}
+}
+
+func TestBoardHonoursConfigMaxOutputBytes(t *testing.T) {
+	ctx := context.Background()
+	body := `{"tasks":[],"cursor":"0","pad":"` + strings.Repeat("a", 4096) + `"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	capped, err := Open(Config{
+		Adapter:        AdapterBoard,
+		MaxOutputBytes: 512,
+		Board:          &BoardConfig{URL: srv.URL + "/api/board", Token: "t"},
+	})
+	if err != nil {
+		t.Fatalf("Open with MaxOutputBytes=512: %v", err)
+	}
+	_, err = capped.List(ctx, ListQuery{})
+	if !errors.Is(err, ErrOutputLimit) {
+		t.Fatalf("List with MaxOutputBytes=512 = %v, want ErrOutputLimit", err)
+	}
+	var aerr *AdapterError
+	if !errors.As(err, &aerr) || aerr.Category != "board_api" {
+		t.Fatalf("overflow error = %v, want *AdapterError(board_api)", err)
+	}
+
+	uncapped, err := Open(Config{
+		Adapter: AdapterBoard,
+		Board:   &BoardConfig{URL: srv.URL + "/api/board", Token: "t"},
+	})
+	if err != nil {
+		t.Fatalf("Open with the default cap: %v", err)
+	}
+	if _, err := uncapped.List(ctx, ListQuery{}); err != nil {
+		t.Fatalf("List with the default cap = %v, want nil", err)
+	}
 }
