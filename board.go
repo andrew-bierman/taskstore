@@ -18,16 +18,34 @@ import (
 )
 
 const (
-	defaultBoardChannel   = "tasks"
-	boardPageLimit        = 500
-	maxBoardPages         = 1000
-	minBoardLease         = 30 * time.Second
-	maxBoardLease         = 3600 * time.Second
+	defaultBoardChannel = "tasks"
+	boardPageLimit      = 500
+	maxBoardPages       = 1000
+	minBoardLease       = 30 * time.Second
+	maxBoardLease       = 3600 * time.Second
+	// boardLabelPrefix and boardMetaPrefix are the default label-key namespaces
+	// for bare task tags and task metadata. BoardConfig.LabelPrefix and
+	// BoardConfig.MetadataPrefix override them.
 	boardLabelPrefix      = "label."
 	boardMetaPrefix       = "meta."
 	boardPriorityLabelKey = "taskstore.priority"
 	boardTypeLabelKey     = "taskstore.type"
 	boardDeferLabelKey    = "taskstore.defer_until"
+	// boardReservedAdapterPrefix is the namespace reserved for the adapter's own
+	// taskstore.* label keys; a configured prefix must never start with it.
+	boardReservedAdapterPrefix = "taskstore."
+	// maxBoardLabelKeyLen mirrors the @vercel/board label-key length limit
+	// enforced by isValidBoardLabelKey.
+	maxBoardLabelKeyLen = 64
+	// boardLabelHashSuffixLen is the length of the hex digest suffix appended to
+	// a sanitized label slug when the plain slug would not round-trip.
+	boardLabelHashSuffixLen = 8
+	// boardLabelFallbackSlug replaces an empty sanitized slug.
+	boardLabelFallbackSlug = "tag"
+	// maxBoardLabelPrefixLen is the longest configured label or metadata prefix
+	// that still leaves room for the encoder's worst-case key
+	// (prefix + boardLabelFallbackSlug + "-" + boardLabelHashSuffixLen).
+	maxBoardLabelPrefixLen = maxBoardLabelKeyLen - len(boardLabelFallbackSlug) - 1 - boardLabelHashSuffixLen
 
 	// defaultBoardName is the hosted Vercel Board name used when hosted mode is
 	// selected without an explicit name. A team may have several boards; the
@@ -71,6 +89,21 @@ type BoardConfig struct {
 	// Channel is the default board channel path for creating and listing tasks
 	// (defaults to "tasks"). Segments must match [a-z0-9][a-z0-9_-]* joined by "/".
 	Channel string `yaml:"channel,omitempty" json:"channel,omitempty"`
+	// LabelPrefix overrides the label-key namespace bare task tags are stored
+	// under (defaults to "label."). MetadataPrefix overrides the namespace task
+	// metadata keys are stored under (defaults to "meta."). Configure them when
+	// a deployment already uses the default namespaces for its own labels.
+	//
+	// Both prefixes must differ, must be at most maxBoardLabelPrefixLen (52)
+	// characters so prefix+slug still fits the 64-character board label-key
+	// limit, must satisfy the @vercel/board label-key rules, and must not be
+	// whitespace-only, contain whitespace, control characters, or "=", or start
+	// with the reserved "taskstore." namespace. Labels in namespaces the adapter
+	// does not own are left untouched and surface as plain board labels.
+	LabelPrefix string `yaml:"label_prefix,omitempty" json:"label_prefix,omitempty"`
+	// MetadataPrefix overrides the label-key namespace task metadata is stored
+	// under (defaults to "meta."); see LabelPrefix for the validation rules.
+	MetadataPrefix string `yaml:"metadata_prefix,omitempty" json:"metadata_prefix,omitempty"`
 	// Lease is the requested claim lease duration, rounded to whole seconds.
 	// Zero defers to the board server's default; non-zero values must be between 30s and 1h.
 	Lease time.Duration `yaml:"lease,omitempty" json:"lease,omitempty"`
@@ -159,6 +192,7 @@ type Board struct {
 	leaseSeconds int
 	readOnly     bool
 	claimStore   BoardClaimStore
+	namespaces   boardNamespaces
 
 	mu        sync.Mutex
 	principal string
@@ -210,6 +244,10 @@ func NewBoard(cfg Config) (*Board, error) {
 	if err := validateBoardHostedConfig(bc); err != nil {
 		return nil, err
 	}
+	namespaces, err := resolveBoardNamespaces(bc)
+	if err != nil {
+		return nil, err
+	}
 
 	backend := bc.Backend
 	if backend == nil {
@@ -245,6 +283,7 @@ func NewBoard(cfg Config) (*Board, error) {
 		leaseSeconds: leaseSeconds,
 		readOnly:     resolved.ReadOnly,
 		claimStore:   claimStore,
+		namespaces:   namespaces,
 	}, nil
 }
 
@@ -267,6 +306,83 @@ func validateBoardHostedConfig(bc BoardConfig) error {
 		}
 	}
 	return nil
+}
+
+// boardNamespaces holds the label-key namespaces the adapter stores bare task
+// tags and task metadata under.
+type boardNamespaces struct {
+	label string
+	meta  string
+}
+
+// defaultBoardNamespaces returns the namespaces used when neither prefix is
+// configured.
+func defaultBoardNamespaces() boardNamespaces {
+	return boardNamespaces{label: boardLabelPrefix, meta: boardMetaPrefix}
+}
+
+// withDefaults fills in the default namespaces for a zero value so a Board
+// built without NewBoard still encodes and decodes the documented defaults.
+func (n boardNamespaces) withDefaults() boardNamespaces {
+	defaults := defaultBoardNamespaces()
+	if n.label == "" {
+		n.label = defaults.label
+	}
+	if n.meta == "" {
+		n.meta = defaults.meta
+	}
+	return n
+}
+
+// resolveBoardNamespaces validates the configured label namespaces and returns
+// the namespaces every encode and decode site must use.
+func resolveBoardNamespaces(bc BoardConfig) (boardNamespaces, error) {
+	defaults := defaultBoardNamespaces()
+	label, err := resolveBoardPrefix("label", bc.LabelPrefix, defaults.label)
+	if err != nil {
+		return boardNamespaces{}, err
+	}
+	meta, err := resolveBoardPrefix("metadata", bc.MetadataPrefix, defaults.meta)
+	if err != nil {
+		return boardNamespaces{}, err
+	}
+	if label == meta {
+		return boardNamespaces{}, fmt.Errorf("%w: board label prefix and metadata prefix must differ (both %q)", ErrInvalidConfig, label)
+	}
+	return boardNamespaces{label: label, meta: meta}, nil
+}
+
+// resolveBoardPrefix validates one configured namespace prefix and falls back to
+// the default when the field is empty. An explicitly empty prefix means "use
+// the default", so only whitespace-only values are rejected.
+func resolveBoardPrefix(kind, configured, fallback string) (string, error) {
+	if configured == "" {
+		return fallback, nil
+	}
+	if strings.TrimSpace(configured) == "" {
+		return "", fmt.Errorf("%w: board %s prefix must not be whitespace-only", ErrInvalidConfig, kind)
+	}
+	for _, r := range configured {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '=' {
+			return "", fmt.Errorf("%w: board %s prefix must not contain whitespace, control characters, or %q", ErrInvalidConfig, kind, "=")
+		}
+	}
+	if strings.HasPrefix(configured, boardReservedAdapterPrefix) {
+		return "", fmt.Errorf("%w: board %s prefix must not start with the reserved %q namespace", ErrInvalidConfig, kind, boardReservedAdapterPrefix)
+	}
+	if !isValidBoardLabelKey(configured) {
+		return "", fmt.Errorf("%w: board %s prefix %q does not satisfy @vercel/board label key rules", ErrInvalidConfig, kind, configured)
+	}
+	if len(configured) > maxBoardLabelPrefixLen {
+		return "", fmt.Errorf("%w: board %s prefix must be at most %d characters so prefix+slug still fits the %d-character label key limit",
+			ErrInvalidConfig, kind, maxBoardLabelPrefixLen, maxBoardLabelKeyLen)
+	}
+	return configured, nil
+}
+
+// ns returns the namespaces this adapter encodes and decodes with.
+func (b *Board) ns() boardNamespaces {
+	return b.namespaces.withDefaults()
 }
 
 // validateBoardName enforces the hosted board name rules: 1-64 characters, no
@@ -660,6 +776,7 @@ func (b *Board) listByState(ctx context.Context, state string) ([]Task, map[stri
 		after       string
 		now         = time.Now().UTC()
 	)
+	ns := b.ns()
 	for pageNum := 0; pageNum < maxBoardPages; pageNum++ {
 		page, err := b.backend.ListTasks(ctx, BoardTasksQuery{
 			Channel: b.channel,
@@ -687,7 +804,7 @@ func (b *Board) listByState(ctx context.Context, state string) ([]Task, map[stri
 			}
 			seen[msg.ID] = struct{}{}
 			repliesByID[msg.ID] = summary.Replies
-			out = append(out, boardMessageToTaskAt(msg, now))
+			out = append(out, ns.messageToTaskAt(msg, now))
 		}
 		if lastID == "" || lastID == after {
 			return out, repliesByID, nil
@@ -709,7 +826,7 @@ func (b *Board) Get(ctx context.Context, id string) (Task, error) {
 	if thread.Message.Task == nil || thread.Message.Deleted || thread.Message.ID != id {
 		return Task{}, fmt.Errorf("%w: message %s is not a task", ErrNotFound, id)
 	}
-	return boardMessageToTask(thread.Message), nil
+	return b.ns().messageToTask(thread.Message), nil
 }
 
 // Create creates a new task thread in the configured board channel via POST /tasks.
@@ -720,7 +837,7 @@ func (b *Board) Create(ctx context.Context, input CreateInput) (Task, error) {
 	if strings.TrimSpace(input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
 	}
-	labels, err := encodeCreateBoardLabels(input)
+	labels, err := b.ns().encodeCreateLabels(input)
 	if err != nil {
 		return Task{}, err
 	}
@@ -740,7 +857,7 @@ func (b *Board) Create(ctx context.Context, input CreateInput) (Task, error) {
 	if err != nil {
 		return Task{}, mapBoardError("", err)
 	}
-	return boardMessageToTask(resp.Task), nil
+	return b.ns().messageToTask(resp.Task), nil
 }
 
 // Update modifies mutable task fields on the board.
@@ -936,7 +1053,7 @@ func (b *Board) Claim(ctx context.Context, id string) (Task, error) {
 	if err := b.storeClaim(ctx, id, resp.Claim); err != nil {
 		return Task{}, err
 	}
-	return boardMessageToTask(resp.Task), nil
+	return b.ns().messageToTask(resp.Task), nil
 }
 
 func (b *Board) lostRaceError(ctx context.Context, id string) error {
@@ -1178,12 +1295,13 @@ func (b *Board) Dependencies(ctx context.Context, id string) ([]DependencyRef, e
 //
 // Labels of the form "key=value" (with non-empty value and a valid non-reserved
 // board key) are stored natively so @vercel/board label filters match them
-// directly; bare tags are stored under a deterministic "label." key namespace.
+// directly; bare tags are stored under the configured label-key namespace
+// (BoardConfig.LabelPrefix, "label." by default).
 func (b *Board) AddLabel(ctx context.Context, id, label string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: AddLabel", ErrReadOnly)
 	}
-	k, v, err := encodeBoardLabel(label)
+	k, v, err := b.ns().encodeLabel(label)
 	if err != nil {
 		return err
 	}
@@ -1197,7 +1315,7 @@ func (b *Board) RemoveLabel(ctx context.Context, id, label string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
 	}
-	k, _, err := encodeBoardLabel(label)
+	k, _, err := b.ns().encodeLabel(label)
 	if err != nil {
 		return err
 	}
@@ -1269,9 +1387,10 @@ func (b *Board) Comments(ctx context.Context, id string) ([]Comment, error) {
 	}
 }
 
-// GetMetadata reads a metadata value stored under the "meta." label namespace.
+// GetMetadata reads a metadata value stored under the configured metadata
+// label namespace (BoardConfig.MetadataPrefix, "meta." by default).
 func (b *Board) GetMetadata(ctx context.Context, id, key string) (string, error) {
-	if _, err := encodeBoardMetadataKey(key); err != nil {
+	if _, err := b.ns().encodeMetadataKey(key); err != nil {
 		return "", err
 	}
 	t, err := b.Get(ctx, id)
@@ -1284,12 +1403,13 @@ func (b *Board) GetMetadata(ctx context.Context, id, key string) (string, error)
 	return t.Metadata[key], nil
 }
 
-// SetMetadata writes a metadata key-value pair under the "meta." label namespace.
+// SetMetadata writes a metadata key-value pair under the configured metadata
+// label namespace (BoardConfig.MetadataPrefix, "meta." by default).
 func (b *Board) SetMetadata(ctx context.Context, id, key, value string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: SetMetadata", ErrReadOnly)
 	}
-	labelKey, err := encodeBoardMetadataKey(key)
+	labelKey, err := b.ns().encodeMetadataKey(key)
 	if err != nil {
 		return err
 	}
@@ -1301,11 +1421,11 @@ func (b *Board) SetMetadata(ctx context.Context, id, key, value string) error {
 	}))
 }
 
-func boardMessageToTask(msg BoardMessage) Task {
-	return boardMessageToTaskAt(msg, time.Now().UTC())
+func (n boardNamespaces) messageToTask(msg BoardMessage) Task {
+	return n.messageToTaskAt(msg, time.Now().UTC())
 }
 
-func boardMessageToTaskAt(msg BoardMessage, now time.Time) Task {
+func (n boardNamespaces) messageToTaskAt(msg BoardMessage, now time.Time) Task {
 	title, desc := splitBoardTaskText(msg.Text)
 	t := Task{
 		ID:          msg.ID,
@@ -1362,12 +1482,12 @@ func boardMessageToTaskAt(msg BoardMessage, now time.Time) Task {
 			t.Type = v
 		case k == boardDeferLabelKey:
 			t.DeferUntil = parseFlexibleTime(v)
-		case strings.HasPrefix(k, boardMetaPrefix):
+		case strings.HasPrefix(k, n.meta):
 			if meta == nil {
 				meta = make(map[string]string)
 			}
-			meta[strings.TrimPrefix(k, boardMetaPrefix)] = v
-		case strings.HasPrefix(k, boardLabelPrefix):
+			meta[strings.TrimPrefix(k, n.meta)] = v
+		case strings.HasPrefix(k, n.label):
 			if trimmed := strings.TrimSpace(v); trimmed != "" {
 				labels = append(labels, trimmed)
 			}
@@ -1465,21 +1585,21 @@ func splitBoardTaskText(text string) (string, string) {
 	return normalized, ""
 }
 
-func encodeCreateBoardLabels(input CreateInput) (map[string]string, error) {
+func (n boardNamespaces) encodeCreateLabels(input CreateInput) (map[string]string, error) {
 	labels := make(map[string]string)
 	for _, lbl := range input.Labels {
 		lbl = strings.TrimSpace(lbl)
 		if lbl == "" {
 			continue
 		}
-		k, v, err := encodeBoardLabel(lbl)
+		k, v, err := n.encodeLabel(lbl)
 		if err != nil {
 			return nil, err
 		}
 		labels[k] = v
 	}
 	for k, v := range input.Metadata {
-		labelKey, err := encodeBoardMetadataKey(k)
+		labelKey, err := n.encodeMetadataKey(k)
 		if err != nil {
 			return nil, err
 		}
@@ -1503,7 +1623,7 @@ func encodeCreateBoardLabels(input CreateInput) (map[string]string, error) {
 	return labels, nil
 }
 
-func encodeBoardLabel(raw string) (string, string, error) {
+func (n boardNamespaces) encodeLabel(raw string) (string, string, error) {
 	label := strings.TrimSpace(raw)
 	if label == "" {
 		return "", "", fmt.Errorf("%w: label must not be empty", ErrInvalidConfig)
@@ -1512,25 +1632,38 @@ func encodeBoardLabel(raw string) (string, string, error) {
 		return "", "", fmt.Errorf("%w: invalid board label %q", ErrInvalidConfig, raw)
 	}
 	if k, v, hasEq := strings.Cut(label, "="); hasEq && v != "" {
-		if isValidBoardLabelKey(k) && !isReservedBoardAdapterKey(k) && isValidBoardLabelValue(v) {
+		if isValidBoardLabelKey(k) && !n.isReserved(k) && isValidBoardLabelValue(v) {
 			return k, v, nil
 		}
 	}
 	slug, changed := sanitizeBoardLabelSlug(label)
-	const maxSlugWithoutHash = 64 - len(boardLabelPrefix)
+	maxSlugWithoutHash := maxBoardLabelKeyLen - len(n.label)
 	if !changed && slug != "" && len(slug) <= maxSlugWithoutHash {
-		return boardLabelPrefix + slug, label, nil
+		return n.guardLabelKey(n.label+slug, raw, label)
 	}
 	sum := sha256.Sum256([]byte(label))
 	hashSuffix := hex.EncodeToString(sum[:4])
-	maxSlug := 64 - len(boardLabelPrefix) - 1 - len(hashSuffix)
+	maxSlug := maxBoardLabelKeyLen - len(n.label) - 1 - len(hashSuffix)
+	if maxSlug < 1 {
+		return "", "", fmt.Errorf("%w: board label prefix %q is too long to encode label %q", ErrInvalidConfig, n.label, raw)
+	}
 	if len(slug) > maxSlug {
 		slug = slug[:maxSlug]
 	}
 	if slug == "" {
-		slug = "tag"
+		slug = boardLabelFallbackSlug
 	}
-	return boardLabelPrefix + slug + "-" + hashSuffix, label, nil
+	return n.guardLabelKey(n.label+slug+"-"+hashSuffix, raw, label)
+}
+
+// guardLabelKey rejects an encoded bare-tag key that would land in the
+// configured metadata namespace, where decoding would read it back as metadata.
+// It never fires for the default namespaces, whose prefixes are disjoint.
+func (n boardNamespaces) guardLabelKey(key, raw, value string) (string, string, error) {
+	if strings.HasPrefix(key, n.meta) {
+		return "", "", fmt.Errorf("%w: board label %q collides with the board metadata namespace %q", ErrInvalidConfig, raw, n.meta)
+	}
+	return key, value, nil
 }
 
 func sanitizeBoardLabelSlug(s string) (string, bool) {
@@ -1558,21 +1691,30 @@ func sanitizeBoardLabelSlug(s string) (string, bool) {
 	return out, changed
 }
 
-func encodeBoardMetadataKey(key string) (string, error) {
+func (n boardNamespaces) encodeMetadataKey(key string) (string, error) {
 	if strings.TrimSpace(key) == "" || key != strings.TrimSpace(key) {
 		return "", fmt.Errorf("%w: invalid metadata key %q", ErrInvalidConfig, key)
 	}
-	full := boardMetaPrefix + key
+	full := n.meta + key
 	if !isValidBoardLabelKey(full) {
 		return "", fmt.Errorf("%w: metadata key %q does not satisfy @vercel/board label key rules", ErrInvalidConfig, key)
+	}
+	// The encoded key must live in the configured metadata namespace only: a
+	// key that also falls inside the configured label namespace or the reserved
+	// taskstore.* namespace would decode back as a bare tag or adapter field.
+	if strings.HasPrefix(full, n.label) || strings.HasPrefix(full, boardReservedAdapterPrefix) {
+		return "", fmt.Errorf("%w: metadata key %q collides with a reserved board label namespace", ErrInvalidConfig, key)
 	}
 	return full, nil
 }
 
-func isReservedBoardAdapterKey(key string) bool {
+// isReserved reports whether key belongs to a namespace the adapter owns: the
+// board.* server namespace, the configured label or metadata namespace, or one
+// of the reserved taskstore.* adapter keys.
+func (n boardNamespaces) isReserved(key string) bool {
 	return strings.HasPrefix(key, "board.") ||
-		strings.HasPrefix(key, boardLabelPrefix) ||
-		strings.HasPrefix(key, boardMetaPrefix) ||
+		strings.HasPrefix(key, n.label) ||
+		strings.HasPrefix(key, n.meta) ||
 		key == boardPriorityLabelKey ||
 		key == boardTypeLabelKey ||
 		key == boardDeferLabelKey
@@ -1601,7 +1743,7 @@ func isValidBoardChannel(channel string) bool {
 }
 
 func isValidBoardLabelKey(key string) bool {
-	if len(key) == 0 || len(key) > 64 {
+	if len(key) == 0 || len(key) > maxBoardLabelKeyLen {
 		return false
 	}
 	if key == "constructor" || key == "prototype" || strings.HasPrefix(key, "board.") {
