@@ -1966,3 +1966,41 @@ func TestBoardWithoutPrincipalPassesAssigneesThrough(t *testing.T) {
 		t.Fatalf("Update sent for=%v, want [worker-b] passed through unchanged", assigned)
 	}
 }
+
+func TestBoardHonoursConfigMaxOutputBytes(t *testing.T) {
+	ctx := context.Background()
+	body := `{"tasks":[],"cursor":"0","pad":"` + strings.Repeat("a", 4096) + `"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	capped, err := Open(Config{
+		Adapter:        AdapterBoard,
+		MaxOutputBytes: 512,
+		Board:          &BoardConfig{URL: srv.URL + "/api/board", Token: "t"},
+	})
+	if err != nil {
+		t.Fatalf("Open with MaxOutputBytes=512: %v", err)
+	}
+	_, err = capped.List(ctx, ListQuery{})
+	if !errors.Is(err, ErrOutputLimit) {
+		t.Fatalf("List with MaxOutputBytes=512 = %v, want ErrOutputLimit", err)
+	}
+	var aerr *AdapterError
+	if !errors.As(err, &aerr) || aerr.Category != "board_api" {
+		t.Fatalf("overflow error = %v, want *AdapterError(board_api)", err)
+	}
+
+	uncapped, err := Open(Config{
+		Adapter: AdapterBoard,
+		Board:   &BoardConfig{URL: srv.URL + "/api/board", Token: "t"},
+	})
+	if err != nil {
+		t.Fatalf("Open with the default cap: %v", err)
+	}
+	if _, err := uncapped.List(ctx, ListQuery{}); err != nil {
+		t.Fatalf("List with the default cap = %v, want nil", err)
+	}
+}

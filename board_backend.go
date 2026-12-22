@@ -408,6 +408,10 @@ type BoardHTTPConfig struct {
 	Headers map[string]string
 	// Timeout bounds each HTTP request when > 0 (defaults to [DefaultTimeout]).
 	Timeout time.Duration
+	// MaxOutputBytes caps the bytes read from a board response body; values
+	// <= 0 default to [DefaultMaxOutputBytes]. Exceeding the cap fails the call
+	// with an error matching [ErrOutputLimit].
+	MaxOutputBytes int
 	// HTTPClient overrides the underlying *http.Client. When HTTPClient is nil or has
 	// no CheckRedirect configured, redirects are disabled so credentials and proxy
 	// headers cannot leak across redirect hops.
@@ -416,13 +420,14 @@ type BoardHTTPConfig struct {
 
 // BoardHTTPBackend implements [BoardBackend] over the @vercel/board (0.87.1) HTTP API.
 type BoardHTTPBackend struct {
-	base      *url.URL
-	baseQuery url.Values
-	token     string
-	profile   string
-	headers   map[string]string
-	timeout   time.Duration
-	client    *http.Client
+	base           *url.URL
+	baseQuery      url.Values
+	token          string
+	profile        string
+	headers        map[string]string
+	timeout        time.Duration
+	maxOutputBytes int
+	client         *http.Client
 }
 
 var _ BoardBackend = (*BoardHTTPBackend)(nil)
@@ -497,6 +502,10 @@ func NewBoardHTTPBackend(cfg BoardHTTPConfig) (*BoardHTTPBackend, error) {
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
+	maxOutput := cfg.MaxOutputBytes
+	if maxOutput <= 0 {
+		maxOutput = DefaultMaxOutputBytes
+	}
 	var client *http.Client
 	if cfg.HTTPClient == nil {
 		client = &http.Client{CheckRedirect: disallowBoardRedirect}
@@ -509,13 +518,14 @@ func NewBoardHTTPBackend(cfg BoardHTTPConfig) (*BoardHTTPBackend, error) {
 	}
 
 	return &BoardHTTPBackend{
-		base:      &base,
-		baseQuery: baseQuery,
-		token:     strings.TrimSpace(cfg.Token),
-		profile:   profile,
-		headers:   hdrs,
-		timeout:   timeout,
-		client:    client,
+		base:           &base,
+		baseQuery:      baseQuery,
+		token:          strings.TrimSpace(cfg.Token),
+		profile:        profile,
+		headers:        hdrs,
+		timeout:        timeout,
+		maxOutputBytes: maxOutput,
+		client:         client,
 	}, nil
 }
 
@@ -668,12 +678,12 @@ func (b *BoardHTTPBackend) doJSON(ctx context.Context, method, path string, quer
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxOutputBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(b.maxOutputBytes)+1))
 	if err != nil {
 		return &AdapterError{Category: "board_api", Cause: fmt.Errorf("read board response: %w", err)}
 	}
-	if len(raw) > maxOutputBytes {
-		return &AdapterError{Category: "board_api", Cause: fmt.Errorf("board response exceeds %d bytes", maxOutputBytes)}
+	if len(raw) > b.maxOutputBytes {
+		return &AdapterError{Category: "board_api", Cause: fmt.Errorf("%w: board response exceeds %d bytes", ErrOutputLimit, b.maxOutputBytes)}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

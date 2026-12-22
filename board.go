@@ -225,6 +225,7 @@ func NewBoard(cfg Config) (*Board, error) {
 			CFAccessClientSecret: firstNonEmpty(bc.CFAccessClientSecret, env.getenv("CF_ACCESS_CLIENT_SECRET")),
 			Headers:              bc.Headers,
 			Timeout:              resolved.Timeout,
+			MaxOutputBytes:       resolved.MaxOutputBytes,
 			HTTPClient:           bc.HTTPClient,
 		})
 		if err != nil {
