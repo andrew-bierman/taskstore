@@ -14,7 +14,9 @@
 //     over stdio) with any external adapter executable.
 //   - [AdapterBoard] ([Board]): talks to any @vercel/board (0.87.1) backend
 //     (Vercel Board, Boardwalk / boardwalk-cf, board-beads, or local servers)
-//     over HTTP or via direct [BoardBackend] injection.
+//     over HTTP or via direct [BoardBackend] injection. It also reaches the
+//     hosted Vercel Board mount (BoardConfig.Name / Team / API) when no board
+//     URL is configured.
 //
 // # Pure-Go CLI, Stdio, and HTTP Model
 //

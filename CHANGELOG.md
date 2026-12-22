@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Hosted Vercel Board support in the `board` adapter:**
+  - `BoardConfig.Name`, `BoardConfig.Team`, and `BoardConfig.API` resolve the
+    hosted mount `https://api.vercel.com/v1/messageboard/boards/<board>` (plus
+    `?teamId=` / `?slug=`) when no `Board.URL` / `BOARD_URL` is configured;
+    opting in requires `Name` or `Team` (or `BOARD_NAME` / `BOARD_TEAM` /
+    `VERCEL_ORG_ID`).
+  - `BoardHTTPBackend` now accepts a board URL carrying a query string, preserves
+    those parameters on every request, and rejects base query keys the adapter
+    sets itself (`channel`, `state`, `label`, `after`, `limit`).
+  - Token resolution falls back to `BOARD_TOKEN` and then `VERCEL_AUTH_TOKEN`
+    (never `VERCEL_TOKEN`).
+
 ## [0.1.0] - 2026-12-20
 
 Initial public release (`v0.1.0`).
