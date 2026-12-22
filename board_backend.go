@@ -389,8 +389,11 @@ func (e *BoardAPIError) Error() string {
 
 // BoardHTTPConfig configures [BoardHTTPBackend] for HTTP communication with a @vercel/board server.
 type BoardHTTPConfig struct {
-	// URL is the base mount URL of the board HTTP API (e.g., "http://127.0.0.1:4100/api/board").
-	// Must use http or https without userinfo, query parameters, or fragments.
+	// URL is the base mount URL of the board HTTP API (e.g., "http://127.0.0.1:4100/api/board"
+	// or "https://api.vercel.com/v1/messageboard/boards/General?teamId=team_abc").
+	// Must use http or https without userinfo or fragments. Query parameters are
+	// preserved on every request; parameters the adapter sets itself (channel,
+	// state, label, after, limit) are rejected.
 	URL string
 	// Token is the Bearer token sent in the Authorization header.
 	Token string
@@ -413,15 +416,20 @@ type BoardHTTPConfig struct {
 
 // BoardHTTPBackend implements [BoardBackend] over the @vercel/board (0.87.1) HTTP API.
 type BoardHTTPBackend struct {
-	baseURL string
-	token   string
-	profile string
-	headers map[string]string
-	timeout time.Duration
-	client  *http.Client
+	base      *url.URL
+	baseQuery url.Values
+	token     string
+	profile   string
+	headers   map[string]string
+	timeout   time.Duration
+	client    *http.Client
 }
 
 var _ BoardBackend = (*BoardHTTPBackend)(nil)
+
+// boardReservedQueryKeys lists the query parameters the adapter sets per
+// request; a base URL carrying any of them would silently collide.
+var boardReservedQueryKeys = []string{"channel", "state", "label", "after", "limit"}
 
 func disallowBoardRedirect(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
@@ -429,7 +437,7 @@ func disallowBoardRedirect(*http.Request, []*http.Request) error {
 
 // NewBoardHTTPBackend validates cfg and constructs an HTTP [BoardBackend].
 func NewBoardHTTPBackend(cfg BoardHTTPConfig) (*BoardHTTPBackend, error) {
-	rawURL := strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
+	rawURL := strings.TrimSpace(cfg.URL)
 	if rawURL == "" {
 		return nil, fmt.Errorf("%w: board url is required (set Board.URL or BOARD_URL)", ErrInvalidConfig)
 	}
@@ -440,9 +448,22 @@ func NewBoardHTTPBackend(cfg BoardHTTPConfig) (*BoardHTTPBackend, error) {
 	if parsed.User != nil {
 		return nil, fmt.Errorf("%w: board url must not include userinfo credentials", ErrInvalidConfig)
 	}
-	if parsed.RawQuery != "" || parsed.Fragment != "" {
-		return nil, fmt.Errorf("%w: board url must not include query parameters or fragments", ErrInvalidConfig)
+	if parsed.Fragment != "" {
+		return nil, fmt.Errorf("%w: board url must not include a fragment", ErrInvalidConfig)
 	}
+	baseQuery, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid board url query parameters", ErrInvalidConfig)
+	}
+	for _, key := range boardReservedQueryKeys {
+		if _, ok := baseQuery[key]; ok {
+			return nil, fmt.Errorf("%w: board url query parameter %q is set by the adapter and must not be configured", ErrInvalidConfig, key)
+		}
+	}
+	base := *parsed
+	base.Path = strings.TrimRight(parsed.Path, "/")
+	base.RawPath = strings.TrimRight(parsed.RawPath, "/")
+	base.ForceQuery = false
 
 	cfID := strings.TrimSpace(cfg.CFAccessClientID)
 	cfSecret := strings.TrimSpace(cfg.CFAccessClientSecret)
@@ -488,13 +509,51 @@ func NewBoardHTTPBackend(cfg BoardHTTPConfig) (*BoardHTTPBackend, error) {
 	}
 
 	return &BoardHTTPBackend{
-		baseURL: rawURL,
-		token:   strings.TrimSpace(cfg.Token),
-		profile: profile,
-		headers: hdrs,
-		timeout: timeout,
-		client:  client,
+		base:      &base,
+		baseQuery: baseQuery,
+		token:     strings.TrimSpace(cfg.Token),
+		profile:   profile,
+		headers:   hdrs,
+		timeout:   timeout,
+		client:    client,
 	}, nil
+}
+
+// requestURL merges the parsed base URL with a route path and per-request query
+// parameters. The base path and query are preserved on every request, and route
+// paths keep their existing percent-encoding (IDs are url.PathEscape'd by the
+// callers).
+func (b *BoardHTTPBackend) requestURL(path string, query url.Values) (string, error) {
+	route, err := url.Parse(path)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid board request path", ErrInvalidConfig)
+	}
+	u := *b.base
+	u.Path = b.base.Path + route.Path
+	if escaped := b.base.EscapedPath() + route.EscapedPath(); escaped != u.Path {
+		u.RawPath = escaped
+	} else {
+		u.RawPath = ""
+	}
+
+	merged := make(url.Values, len(b.baseQuery)+len(query))
+	for k, vals := range b.baseQuery {
+		merged[k] = append([]string(nil), vals...)
+	}
+	if route.RawQuery != "" {
+		routeQuery, err := url.ParseQuery(route.RawQuery)
+		if err != nil {
+			return "", fmt.Errorf("%w: invalid board request query", ErrInvalidConfig)
+		}
+		for k, vals := range routeQuery {
+			merged[k] = append(merged[k], vals...)
+		}
+	}
+	for k, vals := range query {
+		merged[k] = append([]string(nil), vals...)
+	}
+	u.RawQuery = merged.Encode()
+	return u.String(), nil
 }
 
 // isValidBoardProfile checks @vercel/board's x-board-profile name rules:
@@ -557,7 +616,7 @@ func validateBoardPathID(id string) error {
 	return nil
 }
 
-func (b *BoardHTTPBackend) doJSON(ctx context.Context, method, path string, auth bool, reqBody any, respOut any) error {
+func (b *BoardHTTPBackend) doJSON(ctx context.Context, method, path string, query url.Values, auth bool, reqBody any, respOut any) error {
 	runCtx := ctx
 	var cancel context.CancelFunc
 	if b.timeout > 0 {
@@ -574,7 +633,12 @@ func (b *BoardHTTPBackend) doJSON(ctx context.Context, method, path string, auth
 		bodyReader = bytes.NewReader(data)
 	}
 
-	req, err := http.NewRequestWithContext(runCtx, method, b.baseURL+path, bodyReader)
+	reqURL, err := b.requestURL(path, query)
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(runCtx, method, reqURL, bodyReader)
 	if err != nil {
 		return &AdapterError{Category: "board_api", Cause: err}
 	}
@@ -674,7 +738,7 @@ func (b *BoardHTTPBackend) postTaskAction(ctx context.Context, id, verb string, 
 	var out struct {
 		Task BoardMessage `json:"task"`
 	}
-	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/"+verb, true, reqBody, &out); err != nil {
+	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/"+verb, nil, true, reqBody, &out); err != nil {
 		return BoardMessage{}, err
 	}
 	return out.Task, nil
@@ -683,7 +747,7 @@ func (b *BoardHTTPBackend) postTaskAction(ctx context.Context, id, verb string, 
 // Discovery queries GET / on the board server.
 func (b *BoardHTTPBackend) Discovery(ctx context.Context) (BoardDiscovery, error) {
 	var out BoardDiscovery
-	if err := b.doJSON(ctx, http.MethodGet, "/", false, nil, &out); err != nil {
+	if err := b.doJSON(ctx, http.MethodGet, "/", nil, false, nil, &out); err != nil {
 		return BoardDiscovery{}, err
 	}
 	return out, nil
@@ -692,7 +756,7 @@ func (b *BoardHTTPBackend) Discovery(ctx context.Context) (BoardDiscovery, error
 // Me queries GET /me on the board server.
 func (b *BoardHTTPBackend) Me(ctx context.Context) (BoardMe, error) {
 	var out BoardMe
-	if err := b.doJSON(ctx, http.MethodGet, "/me", true, nil, &out); err != nil {
+	if err := b.doJSON(ctx, http.MethodGet, "/me", nil, true, nil, &out); err != nil {
 		return BoardMe{}, err
 	}
 	return out, nil
@@ -718,12 +782,8 @@ func (b *BoardHTTPBackend) ListTasks(ctx context.Context, query BoardTasksQuery)
 	if query.Limit > 0 {
 		q.Set("limit", strconv.Itoa(query.Limit))
 	}
-	path := "/tasks"
-	if encoded := q.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
 	var out BoardTasksPage
-	if err := b.doJSON(ctx, http.MethodGet, path, true, nil, &out); err != nil {
+	if err := b.doJSON(ctx, http.MethodGet, "/tasks", q, true, nil, &out); err != nil {
 		return BoardTasksPage{}, err
 	}
 	return out, nil
@@ -741,12 +801,8 @@ func (b *BoardHTTPBackend) GetThread(ctx context.Context, id string, query Board
 	if query.Limit > 0 {
 		q.Set("limit", strconv.Itoa(query.Limit))
 	}
-	path := "/messages/" + url.PathEscape(id)
-	if encoded := q.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
 	var out BoardThread
-	if err := b.doJSON(ctx, http.MethodGet, path, true, nil, &out); err != nil {
+	if err := b.doJSON(ctx, http.MethodGet, "/messages/"+url.PathEscape(id), q, true, nil, &out); err != nil {
 		return BoardThread{}, err
 	}
 	return out, nil
@@ -755,7 +811,7 @@ func (b *BoardHTTPBackend) GetThread(ctx context.Context, id string, query Board
 // CreateTask creates a task thread via POST /tasks.
 func (b *BoardHTTPBackend) CreateTask(ctx context.Context, req BoardCreateTaskRequest) (BoardCreateTaskResponse, error) {
 	var out BoardCreateTaskResponse
-	if err := b.doJSON(ctx, http.MethodPost, "/tasks", true, req, &out); err != nil {
+	if err := b.doJSON(ctx, http.MethodPost, "/tasks", nil, true, req, &out); err != nil {
 		return BoardCreateTaskResponse{}, err
 	}
 	return out, nil
@@ -769,7 +825,7 @@ func (b *BoardHTTPBackend) EditMessage(ctx context.Context, id string, req Board
 	var out struct {
 		OK bool `json:"ok"`
 	}
-	if err := b.doJSON(ctx, http.MethodPost, "/messages/"+url.PathEscape(id)+"/edit", true, req, &out); err != nil {
+	if err := b.doJSON(ctx, http.MethodPost, "/messages/"+url.PathEscape(id)+"/edit", nil, true, req, &out); err != nil {
 		return err
 	}
 	if !out.OK {
@@ -786,7 +842,7 @@ func (b *BoardHTTPBackend) UpdateLabels(ctx context.Context, id string, req Boar
 	var out struct {
 		OK bool `json:"ok"`
 	}
-	if err := b.doJSON(ctx, http.MethodPost, "/messages/"+url.PathEscape(id)+"/labels", true, req, &out); err != nil {
+	if err := b.doJSON(ctx, http.MethodPost, "/messages/"+url.PathEscape(id)+"/labels", nil, true, req, &out); err != nil {
 		return err
 	}
 	if !out.OK {
@@ -810,7 +866,7 @@ func (b *BoardHTTPBackend) PostReply(ctx context.Context, id string, req BoardRe
 	var out struct {
 		Message BoardMessage `json:"message"`
 	}
-	if err := b.doJSON(ctx, http.MethodPost, "/messages", true, payload, &out); err != nil {
+	if err := b.doJSON(ctx, http.MethodPost, "/messages", nil, true, payload, &out); err != nil {
 		return BoardMessage{}, err
 	}
 	return out.Message, nil
@@ -822,7 +878,7 @@ func (b *BoardHTTPBackend) ClaimTask(ctx context.Context, id string, req BoardCl
 		return BoardClaimResponse{}, err
 	}
 	var out BoardClaimResponse
-	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/claim", true, req, &out); err != nil {
+	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/claim", nil, true, req, &out); err != nil {
 		return BoardClaimResponse{}, err
 	}
 	return out, nil
@@ -834,7 +890,7 @@ func (b *BoardHTTPBackend) RenewTask(ctx context.Context, id string, req BoardRe
 		return BoardRenewResponse{}, err
 	}
 	var out BoardRenewResponse
-	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/renew", true, req, &out); err != nil {
+	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/renew", nil, true, req, &out); err != nil {
 		return BoardRenewResponse{}, err
 	}
 	return out, nil

@@ -935,6 +935,9 @@ func TestBoardConfigValidationAndEnvFallbacks(t *testing.T) {
 	t.Run("missing_url_returns_invalid_config", func(t *testing.T) {
 		t.Setenv("BOARD_URL", "")
 		t.Setenv("BOARD_TOKEN", "")
+		t.Setenv("BOARD_NAME", "")
+		t.Setenv("BOARD_TEAM", "")
+		t.Setenv("VERCEL_ORG_ID", "")
 		t.Setenv("CF_ACCESS_CLIENT_ID", "")
 		t.Setenv("CF_ACCESS_CLIENT_SECRET", "")
 		if _, err := Open(Config{Adapter: AdapterBoard}); !errors.Is(err, ErrInvalidConfig) {
@@ -977,7 +980,10 @@ func TestBoardConfigValidationAndEnvFallbacks(t *testing.T) {
 			{"bad_scheme", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "ftp://example.com"}}},
 			{"missing_host", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "https://"}}},
 			{"url_userinfo", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "https://user:secret@example.com/api/board"}}},
-			{"url_query", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "https://example.com/api/board?foo=bar"}}},
+			// Base URL query parameters are now preserved on every request (hosted
+			// boards need ?teamId=/?slug=), so only parameters the adapter sets
+			// itself are rejected. See board_hosted_test.go for the accepted cases.
+			{"url_reserved_query", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "https://example.com/api/board?channel=tasks"}}},
 			{"url_fragment", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "https://example.com/api/board#frag"}}},
 			{"bad_channel_uppercase", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "http://127.0.0.1:4100/api/board", Channel: "Tasks"}}},
 			{"bad_channel_trailing_slash", Config{Adapter: AdapterBoard, Board: &BoardConfig{URL: "http://127.0.0.1:4100/api/board", Channel: "tasks/"}}},
