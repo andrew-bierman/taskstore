@@ -294,9 +294,8 @@ func TestCLIArgsRejectsUnsafeElements(t *testing.T) {
 		{"nul_byte", "--flag\x00value"},
 		{"owned_json", "--json"},
 		{"owned_actor", "--actor"},
-		{"owned_readonly", "--readonly"},
-		{"owned_no_auto_import", "--no-auto-import"},
 		{"owned_lock_timeout", "--lock-timeout"},
+		{"owned_lock_timeout_eq", "--lock-timeout=10000"},
 	}
 
 	for _, tc := range constructors {
@@ -331,11 +330,87 @@ func TestValidateCLIArgs(t *testing.T) {
 	if err := validateCLIArgs(Config{ReadOnly: true}); err != nil {
 		t.Fatalf("ReadOnly without CLIArgs: %v", err)
 	}
-	// Only elements exactly equal to an adapter-owned flag are rejected; the
-	// --flag=value form stays available to callers, who own its safety.
-	if err := validateCLIArgs(Config{CLIArgs: []string{"--lock-timeout=10000", "--no-auto-import=false"}}); err != nil {
-		t.Fatalf("--flag=value forms: %v", err)
+	// --readonly and --no-auto-import are only added by the adapters in
+	// read-only mode, where CLIArgs is rejected outright, so they can never
+	// duplicate an adapter argument and are accepted in both forms.
+	for _, arg := range []string{"--readonly", "--readonly=true", "--no-auto-import", "--no-auto-import=false"} {
+		if err := validateCLIArgs(Config{CLIArgs: []string{arg}}); err != nil {
+			t.Fatalf("validateCLIArgs(%q) = %v, want nil", arg, err)
+		}
 	}
+	// --lock-timeout is rejected in both the bare and --flag=value forms: br
+	// always appends --lock-timeout 5000 and CLI precedence is unverified.
+	for _, arg := range []string{"--lock-timeout", "--lock-timeout=10000", "--lock-timeout="} {
+		if err := validateCLIArgs(Config{CLIArgs: []string{arg}}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("validateCLIArgs(%q) = %v, want ErrInvalidConfig", arg, err)
+		}
+	}
+	// --json and --actor stay rejected; their = forms are not adapter-owned
+	// spellings and remain the caller's responsibility.
+	if err := validateCLIArgs(Config{CLIArgs: []string{"--json"}}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("validateCLIArgs(--json) = %v, want ErrInvalidConfig", err)
+	}
+	if err := validateCLIArgs(Config{CLIArgs: []string{"--actor"}}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("validateCLIArgs(--actor) = %v, want ErrInvalidConfig", err)
+	}
+	if err := validateCLIArgs(Config{CLIArgs: []string{"--flag\x00value"}}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("validateCLIArgs(NUL) = %v, want ErrInvalidConfig", err)
+	}
+	if err := validateCLIArgs(Config{ReadOnly: true, CLIArgs: []string{"--readonly"}}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("validateCLIArgs(ReadOnly+CLIArgs) = %v, want ErrInvalidConfig", err)
+	}
+}
+
+// The flags the adapters add only in read-only mode are reachable through
+// CLIArgs outside read-only mode, in the documented position.
+func TestCLIArgsAllowsReadOnlyModeFlagsOutsideReadOnly(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("br_no_auto_import", func(t *testing.T) {
+		logPath := fakeCLIEnv(t, "br")
+		store, err := NewBRSQLite(Config{
+			Adapter: AdapterBRSQLite,
+			Path:    t.TempDir(),
+			Binary:  os.Args[0],
+			Actor:   "worker-a",
+			Timeout: 10 * time.Second,
+			CLIArgs: []string{"--no-auto-import"},
+		})
+		if err != nil {
+			t.Fatalf("NewBRSQLite: %v", err)
+		}
+		if _, err := store.List(ctx, ListQuery{}); err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		list := findFakeCLICall(t, readFakeCLILog(t, logPath), "list")
+		want := []string{"list", "--limit", "0", "--actor", "worker-a", "--lock-timeout", "5000", "--no-auto-import", "--json"}
+		if !slices.Equal(list, want) {
+			t.Fatalf("br list argv = %v, want %v", list, want)
+		}
+	})
+
+	t.Run("bd_readonly", func(t *testing.T) {
+		logPath := fakeCLIEnv(t, "bd")
+		store, err := NewBDDolt(Config{
+			Adapter: AdapterBDDolt,
+			Path:    t.TempDir(),
+			Binary:  os.Args[0],
+			Actor:   "worker-bd",
+			Timeout: 10 * time.Second,
+			CLIArgs: []string{"--readonly"},
+		})
+		if err != nil {
+			t.Fatalf("NewBDDolt: %v", err)
+		}
+		if _, err := store.List(ctx, ListQuery{}); err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		list := findFakeCLICall(t, readFakeCLILog(t, logPath), "list")
+		want := []string{"list", "--limit", "0", "--readonly", "--json", "--actor", "worker-bd"}
+		if !slices.Equal(list, want) {
+			t.Fatalf("bd list argv = %v, want %v", list, want)
+		}
+	})
 }
 
 func TestCLIArgsLoadConfigAndResolveClone(t *testing.T) {

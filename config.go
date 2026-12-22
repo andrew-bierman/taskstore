@@ -57,13 +57,19 @@ type Config struct {
 	// `tk help`) are never given them.
 	//
 	// The caller owns the safety of these values: taskstore does not validate
-	// them beyond rejecting elements containing a NUL byte and elements equal
-	// to a flag the adapter already passes itself (`--json`, `--actor`,
-	// `--readonly`, `--no-auto-import`, `--lock-timeout`), which would
-	// duplicate or contradict the adapter's own argument. A non-empty CLIArgs
-	// is rejected with an error matching [ErrInvalidConfig] when
-	// [Config.ReadOnly] is true, because arbitrary extra flags could otherwise
-	// let a read-only invocation mutate the workspace.
+	// them beyond rejecting elements containing a NUL byte and elements that
+	// would duplicate a flag the adapter appends itself — `--json` (br and bd
+	// JSON invocations always append it), `--actor` (br and bd append it
+	// whenever [Config.Actor] is set; rejected unconditionally for simplicity),
+	// and `--lock-timeout` in both the bare and `--lock-timeout=VALUE` forms
+	// (br always appends `--lock-timeout 5000`). `--readonly` and
+	// `--no-auto-import` are accepted, in both the bare and `=` forms: the
+	// adapters add them only when [Config.ReadOnly] is true, and CLIArgs is
+	// rejected in that mode, so they can never collide with an adapter
+	// argument. A non-empty CLIArgs is rejected with an error matching
+	// [ErrInvalidConfig] when [Config.ReadOnly] is true, because arbitrary
+	// extra flags could otherwise let a read-only invocation mutate the
+	// workspace.
 	CLIArgs []string `yaml:"cli_args,omitempty" json:"cli_args,omitempty"`
 	// Actor identifies the caller or worker for attribution, claims, releases, and heartbeats.
 	Actor string `yaml:"actor,omitempty" json:"actor,omitempty"`
