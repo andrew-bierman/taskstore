@@ -1141,6 +1141,25 @@ func isBoardTerminalClaimReleaseError(err error) bool {
 // held, Close acquires a temporary claim and completes it (releasing or caching
 // the temporary claim if completion fails); waiting or blocked tasks (and
 // claimed tasks when Force is true) fall back to POST /tasks/:id/cancel.
+//
+// The errors a caller can see:
+//
+//   - A store opened with [Config.ReadOnly] returns an error matching
+//     [ErrReadOnly] before any board request.
+//   - A [CloseInput.IfAssignee] that does not match the task's current assignee
+//     returns an error matching [ErrLostRace].
+//   - With an active local claim, Close completes the task; if that claim was
+//     lost, it returns an error matching [ErrLostRace] unless
+//     [CloseInput.Force] is set, in which case it cancels the task instead.
+//   - With no local claim, Close claims the task first and then completes it,
+//     persisting nothing in the claim store on success. A claim rejected with
+//     task_finished returns nil, so closing an already-finished task is
+//     idempotent; task_waiting and task_blocked fall back to cancel; and
+//     task_claimed or task_assigned return an error matching [ErrLostRace]
+//     unless [CloseInput.Force] is set, in which case the task is canceled.
+//   - Every other board failure is mapped to the usual sentinel errors
+//     ([ErrNotFound], [ErrNotOwner], [ErrUnsupported], [ErrLostRace]) or to a
+//     board_api [*AdapterError].
 func (b *Board) Close(ctx context.Context, id string, input CloseInput) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: Close", ErrReadOnly)

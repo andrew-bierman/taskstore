@@ -219,6 +219,8 @@ task_store:
   # env_allow: [PATH, HOME]                   # restrict inherited env vars (exact names or trailing "*" prefixes)
   # env_scrub: [BEADS_*, BD_*]                # strip matching env vars from subprocesses and Revision()
   # max_output_bytes: 16777216                # stdout cap in bytes (default: 16 MiB; ErrOutputLimit on overflow)
+  # br_lock_timeout: 12s                      # br-sqlite only: br --lock-timeout <ms> (default 5s; values <= 0 keep it, >= 1ms)
+  # max_parent_walk: 0                        # .beads lookup bound: 0 = repository-anchored (default), N = N parents, -1 = unbounded
   # binary: /usr/local/bin/br
   # cli_args: [--no-auto-import]              # extra args passed verbatim to br / bd / tk (rejected when read_only: true)
   # command: [./custom-adapter, -file, .taskstore-custom.json]
@@ -226,6 +228,8 @@ task_store:
   #   url: https://board.example.com/api/board # omit to read BOARD_URL from env
   #   channel: tasks                           # default: tasks
   #   lease: 5m                                # 30s..1h (omit for server default)
+  #   label_prefix: label.                     # namespace bare task tags are stored under (default: label.)
+  #   metadata_prefix: meta.                   # namespace task metadata keys are stored under (default: meta.)
   #   # Omit token / cf_access_* here and supply BOARD_TOKEN, CF_ACCESS_CLIENT_ID,
   #   # and CF_ACCESS_CLIENT_SECRET via environment variables (LoadConfig does not
   #   # expand ${VAR} placeholders).
@@ -263,6 +267,26 @@ an error matching `ErrInvalidConfig` on:
 - `--json`, `--actor`, or `--lock-timeout` (including `--lock-timeout=VALUE`),
   which the adapters append themselves;
 - any non-empty value when `read_only: true`.
+
+`br_lock_timeout` (`Config.BRLockTimeout`) sets the SQLite busy/write-lock
+timeout `br-sqlite` passes to `br` as `--lock-timeout <milliseconds>`, truncated
+to whole milliseconds; it defaults to 5 seconds, every other adapter ignores it,
+`cli_args` cannot override it, and a positive value below 1ms fails
+`NewBRSQLite` with `ErrInvalidConfig` before any subprocess runs.
+`max_parent_walk` (`Config.MaxParentWalk`) bounds the upward search for the
+`.beads` directory that `Revision()` fingerprints on `br-sqlite` and `bd-dolt`,
+and its default changes what an existing caller resolves: an ancestor `.beads`
+above the repository root — or any ancestor at all when no repository boundary
+exists — is no longer fingerprinted, so `Revision()` reports `ErrUnsupported`
+there; set `max_parent_walk: -1` to restore the previous behaviour.
+
+- `0` (default): repository-anchored — every directory from `path` up to and
+  including the nearest one holding a `.git` entry (a directory, or a file for a
+  linked git worktree) is searched and nothing above it; when no `.git` entry
+  exists anywhere up to the filesystem root, only `path` itself is searched.
+- `> 0`: `path` plus at most that many parents, still stopping after a
+  directory holding `.git`; `< 0`: the previous unbounded walk to the
+  filesystem root.
 
 ### Error Handling
 
@@ -374,6 +398,22 @@ and metadata keys are stored under `meta.*`. Board responses are capped by
 `Config.MaxOutputBytes` (default `DefaultMaxOutputBytes`, 16 MiB); exceeding the
 cap fails the call with an error matching `ErrOutputLimit`.
 
+### Label Namespaces
+
+Bare task tags are stored under `BoardConfig.LabelPrefix` (`board.label_prefix`,
+`label.` by default) and task metadata keys under `BoardConfig.MetadataPrefix`
+(`board.metadata_prefix`, `meta.` by default), while the adapter's own
+`taskstore.priority`, `taskstore.type`, and `taskstore.defer_until` keys stay
+reserved. Configure the prefixes when a deployment already uses the default
+namespaces for its own labels: `NewBoard` (and therefore `NewBoardWithBackend`)
+validates both with `ErrInvalidConfig` before any backend or HTTP client is
+built, rejecting a whitespace-only prefix (an empty string still means
+"default"), any whitespace, control character, or `=`, a prefix starting with
+`taskstore.`, a prefix that breaks the `@vercel/board` label-key rules, a prefix
+longer than 52 characters (prefix+slug must still fit the 64-character label-key
+limit), and two prefixes that resolve to the same string. Labels in namespaces
+the adapter does not own are left untouched and surface as plain board labels.
+
 ### Claim Credentials (`BoardConfig.ClaimStore`)
 
 Claim credentials live in this process's memory by default, so a restart, a
@@ -400,6 +440,21 @@ than the stored claim must not replace it, and `DeleteClaim` must only remove a
 claim whose epoch still matches. Claim store errors are returned to the caller
 of `Claim`, `Heartbeat`, `Release`, and `Close`. A nil `ClaimStore` keeps the
 default in-memory behaviour.
+
+### Closing a Task
+
+`Close` completes the task so dependents waiting on it become ready, claiming it
+first when this adapter holds no claim for it. An active local claim is
+completed directly; if that claim was lost, `Close` returns an error matching
+`ErrLostRace` unless `CloseInput.Force` is set, in which case it cancels the
+task instead. With no local claim, `Close` claims the task and then completes
+it, persisting nothing in the claim store on success: a claim rejected with
+`task_finished` returns nil, so closing an already-finished task is idempotent;
+`task_waiting` and `task_blocked` fall back to cancel; and `task_claimed` /
+`task_assigned` return an error matching `ErrLostRace` unless `Force` is set, in
+which case the task is canceled. A `CloseInput.IfAssignee` mismatch returns an
+error matching `ErrLostRace`, and a store opened with `Config.ReadOnly` returns
+`ErrReadOnly` before any board request.
 
 ### Assignees and Principals
 
