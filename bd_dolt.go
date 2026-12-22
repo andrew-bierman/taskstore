@@ -19,6 +19,7 @@ type BDDolt struct {
 	readOnly       bool
 	env            envPolicy
 	maxOutputBytes int
+	maxParentWalk  int
 	cliArgs        []string
 }
 
@@ -49,6 +50,7 @@ func NewBDDolt(cfg Config) (*BDDolt, error) {
 		readOnly:       resolved.ReadOnly,
 		env:            env,
 		maxOutputBytes: resolved.MaxOutputBytes,
+		maxParentWalk:  resolved.MaxParentWalk,
 		cliArgs:        resolved.CLIArgs,
 	}, nil
 }
@@ -168,7 +170,7 @@ func (b *BDDolt) Capabilities(ctx context.Context) (Capabilities, error) {
 	if _, _, _, err := runSubprocessWithOptions(ctx, b.subprocOpts(), b.bin, []string{"--version"}, nil); err != nil {
 		return Capabilities{}, &AdapterError{Category: "bd_cli", Cause: err}
 	}
-	_, _, hasRevision := resolveBDDoltManifestsWithEnv(b.dir, b.env)
+	_, _, hasRevision := resolveBDDoltManifestsWithEnv(b.dir, b.env, b.maxParentWalk)
 	return Capabilities{
 		RenameTask:     true,
 		AtomicClaim:    true,
@@ -190,7 +192,7 @@ func (b *BDDolt) Revision(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", &AdapterError{Category: "bd_cli", Cause: err}
 	}
-	manifests, reason, ok := resolveBDDoltManifestsWithEnv(b.dir, b.env)
+	manifests, reason, ok := resolveBDDoltManifestsWithEnv(b.dir, b.env, b.maxParentWalk)
 	if !ok {
 		return "", fmt.Errorf("%w: %s", ErrUnsupported, reason)
 	}

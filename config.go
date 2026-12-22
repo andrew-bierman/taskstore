@@ -111,6 +111,9 @@ type Config struct {
 	//
 	// A .beads/redirect target that resolves outside the searched directories
 	// is rejected.
+	//
+	// BEADS_DIR and BEADS_DB name a store explicitly and are never bounded by
+	// this field.
 	MaxParentWalk int `yaml:"max_parent_walk,omitempty" json:"max_parent_walk,omitempty"`
 	// Board configures AdapterBoard (HTTP endpoint/credentials or direct BoardBackend injection).
 	Board *BoardConfig `yaml:"board,omitempty" json:"board,omitempty"`

@@ -391,3 +391,139 @@ func TestConfigMaxParentWalkYAMLAndJSON(t *testing.T) {
 		t.Fatalf("zero-value MaxParentWalk = %d, want the repository-anchored default 0", got)
 	}
 }
+
+// TestNewBRSQLiteHonorsConfigMaxParentWalk proves Config.MaxParentWalk reaches
+// a real adapter built by NewBRSQLite, not just the internal resolver. Revision
+// reads files directly and never spawns a subprocess, so these trees need no
+// tracker binary.
+func TestNewBRSQLiteHonorsConfigMaxParentWalk(t *testing.T) {
+	clearBeadsWalkEnv(t)
+	ctx := context.Background()
+
+	newStore := func(t *testing.T, path string, maxParentWalk int) *BRSQLite {
+		t.Helper()
+		store, err := NewBRSQLite(Config{
+			Path:          path,
+			Binary:        os.Args[0],
+			MaxParentWalk: maxParentWalk,
+		})
+		if err != nil {
+			t.Fatalf("NewBRSQLite(MaxParentWalk=%d): %v", maxParentWalk, err)
+		}
+		return store
+	}
+
+	writeBeadsDB := func(t *testing.T, dir string) {
+		t.Helper()
+		beadsDir := mustMkdirBeads(t, dir)
+		header := make([]byte, 128)
+		copy(header, "SQLite format 3\x00")
+		if err := os.WriteFile(filepath.Join(beadsDir, "beads.db"), header, 0o600); err != nil {
+			t.Fatalf("write beads.db: %v", err)
+		}
+	}
+
+	t.Run("default_ignores_ancestor_store_and_unbounded_reaches_it", func(t *testing.T) {
+		root := t.TempDir()
+		skipIfAmbientGitAbove(t, root)
+		ancestor := mustMkdirAll(t, filepath.Join(root, "shared-home"))
+		writeBeadsDB(t, ancestor)
+		start := mustMkdirAll(t, filepath.Join(ancestor, "workspace", "service"))
+
+		if _, err := newStore(t, start, 0).Revision(ctx); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("default Revision() err = %v, want ErrUnsupported for an ancestor store", err)
+		}
+		rev, err := newStore(t, start, -1).Revision(ctx)
+		if err != nil {
+			t.Fatalf("MaxParentWalk=-1 Revision(): %v", err)
+		}
+		if !strings.HasPrefix(rev, "br:v1:") {
+			t.Fatalf("MaxParentWalk=-1 Revision() = %q, want a br:v1: token", rev)
+		}
+	})
+
+	t.Run("positive_cap_bounds_the_walk", func(t *testing.T) {
+		root := t.TempDir()
+		skipIfAmbientGitAbove(t, root)
+		// The store sits two parents above start.
+		twoParentsUp := mustMkdirAll(t, filepath.Join(root, "a", "b"))
+		writeBeadsDB(t, twoParentsUp)
+		start := mustMkdirAll(t, filepath.Join(twoParentsUp, "c", "start"))
+
+		if _, err := newStore(t, start, 1).Revision(ctx); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("MaxParentWalk=1 Revision() err = %v, want ErrUnsupported beyond one parent", err)
+		}
+		rev, err := newStore(t, start, 2).Revision(ctx)
+		if err != nil {
+			t.Fatalf("MaxParentWalk=2 Revision(): %v", err)
+		}
+		if !strings.HasPrefix(rev, "br:v1:") {
+			t.Fatalf("MaxParentWalk=2 Revision() = %q, want a br:v1: token", rev)
+		}
+	})
+}
+
+// TestNewBDDoltHonorsConfigMaxParentWalk proves the same knob reaches the
+// bd-dolt adapter, which resolves .beads through its own manifest path.
+func TestNewBDDoltHonorsConfigMaxParentWalk(t *testing.T) {
+	clearBeadsWalkEnv(t)
+	ctx := context.Background()
+
+	newStore := func(t *testing.T, path string, maxParentWalk int) *BDDolt {
+		t.Helper()
+		store, err := NewBDDolt(Config{
+			Path:          path,
+			Binary:        os.Args[0],
+			MaxParentWalk: maxParentWalk,
+		})
+		if err != nil {
+			t.Fatalf("NewBDDolt(MaxParentWalk=%d): %v", maxParentWalk, err)
+		}
+		return store
+	}
+
+	writeDoltManifest := func(t *testing.T, dir string) {
+		t.Helper()
+		beadsDir := mustMkdirBeads(t, dir)
+		nomsDir := mustMkdirAll(t, filepath.Join(beadsDir, "embeddeddolt", ".dolt", "noms"))
+		mustWriteFile(t, filepath.Join(nomsDir, "manifest"), "manifest-bytes")
+	}
+
+	t.Run("default_ignores_ancestor_store_and_unbounded_reaches_it", func(t *testing.T) {
+		root := t.TempDir()
+		skipIfAmbientGitAbove(t, root)
+		ancestor := mustMkdirAll(t, filepath.Join(root, "shared-home"))
+		writeDoltManifest(t, ancestor)
+		start := mustMkdirAll(t, filepath.Join(ancestor, "workspace", "service"))
+
+		if _, err := newStore(t, start, 0).Revision(ctx); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("default Revision() err = %v, want ErrUnsupported for an ancestor store", err)
+		}
+		rev, err := newStore(t, start, -1).Revision(ctx)
+		if err != nil {
+			t.Fatalf("MaxParentWalk=-1 Revision(): %v", err)
+		}
+		if !strings.HasPrefix(rev, "bd:v1:") {
+			t.Fatalf("MaxParentWalk=-1 Revision() = %q, want a bd:v1: token", rev)
+		}
+	})
+
+	t.Run("positive_cap_bounds_the_walk", func(t *testing.T) {
+		root := t.TempDir()
+		skipIfAmbientGitAbove(t, root)
+		twoParentsUp := mustMkdirAll(t, filepath.Join(root, "a", "b"))
+		writeDoltManifest(t, twoParentsUp)
+		start := mustMkdirAll(t, filepath.Join(twoParentsUp, "c", "start"))
+
+		if _, err := newStore(t, start, 1).Revision(ctx); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("MaxParentWalk=1 Revision() err = %v, want ErrUnsupported beyond one parent", err)
+		}
+		rev, err := newStore(t, start, 2).Revision(ctx)
+		if err != nil {
+			t.Fatalf("MaxParentWalk=2 Revision(): %v", err)
+		}
+		if !strings.HasPrefix(rev, "bd:v1:") {
+			t.Fatalf("MaxParentWalk=2 Revision() = %q, want a bd:v1: token", rev)
+		}
+	})
+}

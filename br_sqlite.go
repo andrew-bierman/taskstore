@@ -42,6 +42,7 @@ type BRSQLite struct {
 	readOnly       bool
 	env            envPolicy
 	maxOutputBytes int
+	maxParentWalk  int
 	cliArgs        []string
 	lockTimeout    time.Duration
 
@@ -104,6 +105,7 @@ func NewBRSQLite(cfg Config) (*BRSQLite, error) {
 		readOnly:       resolved.ReadOnly,
 		env:            env,
 		maxOutputBytes: resolved.MaxOutputBytes,
+		maxParentWalk:  resolved.MaxParentWalk,
 		cliArgs:        resolved.CLIArgs,
 		lockTimeout:    resolved.BRLockTimeout,
 	}, nil
@@ -218,7 +220,7 @@ func (b *BRSQLite) Capabilities(ctx context.Context) (Capabilities, error) {
 	if _, _, _, err := runSubprocessWithOptions(ctx, b.subprocOpts(), b.bin, []string{"--version"}, nil); err != nil {
 		return Capabilities{}, &AdapterError{Category: "br_cli", Cause: err}
 	}
-	_, hasRevision := resolveBRRevisionPathsWithEnv(b.dir, b.env)
+	_, hasRevision := resolveBRRevisionPathsWithEnv(b.dir, b.env, b.maxParentWalk)
 	return Capabilities{
 		RenameTask:    true,
 		AtomicClaim:   true,
@@ -237,7 +239,7 @@ func (b *BRSQLite) Revision(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", &AdapterError{Category: "br_cli", Cause: err}
 	}
-	paths, ok := resolveBRRevisionPathsWithEnv(b.dir, b.env)
+	paths, ok := resolveBRRevisionPathsWithEnv(b.dir, b.env, b.maxParentWalk)
 	if !ok {
 		return "", fmt.Errorf("%w: br-sqlite database not found on local disk", ErrUnsupported)
 	}
