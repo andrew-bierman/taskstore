@@ -223,10 +223,17 @@ func TestBoardClaimStoreKeepsHighestEpoch(t *testing.T) {
 		// not hand it a claim that would replace a higher epoch.
 		board := newClaimStoreBoard(t, newMemBoardBackend(), newNaiveBoardClaimStore(), "worker-a")
 
-		board.setClaim("t-1", BoardClaim{Epoch: 5, Token: "new"})
-		board.setClaim("t-1", BoardClaim{Epoch: 4, Token: "old"})
+		if err := board.storeClaim(context.Background(), "t-1", BoardClaim{Epoch: 5, Token: "new"}); err != nil {
+			t.Fatalf("storeClaim: %v", err)
+		}
+		if err := board.storeClaim(context.Background(), "t-1", BoardClaim{Epoch: 4, Token: "old"}); err != nil {
+			t.Fatalf("storeClaim: %v", err)
+		}
 
-		claim, ok := board.getClaim("t-1")
+		claim, ok, err := board.loadClaim(context.Background(), "t-1")
+		if err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		}
 		if !ok || claim.Epoch != 5 || claim.Token != "new" {
 			t.Fatalf("stored claim = (%+v, %v), want epoch 5 token new", claim, ok)
 		}
@@ -236,8 +243,12 @@ func TestBoardClaimStoreKeepsHighestEpoch(t *testing.T) {
 		claims := newFakeBoardClaimStore()
 		board := newClaimStoreBoard(t, newMemBoardBackend(), claims, "worker-a")
 
-		board.setClaim("t-1", BoardClaim{Epoch: 5, Token: "new"})
-		board.setClaim("t-1", BoardClaim{Epoch: 4, Token: "old"})
+		if err := board.storeClaim(context.Background(), "t-1", BoardClaim{Epoch: 5, Token: "new"}); err != nil {
+			t.Fatalf("storeClaim: %v", err)
+		}
+		if err := board.storeClaim(context.Background(), "t-1", BoardClaim{Epoch: 4, Token: "old"}); err != nil {
+			t.Fatalf("storeClaim: %v", err)
+		}
 
 		stored, ok, err := claims.GetClaim(ctx, "t-1")
 		if err != nil || !ok || stored.Epoch != 5 || stored.Token != "new" {

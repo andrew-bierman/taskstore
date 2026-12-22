@@ -1634,7 +1634,9 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		if err := storeA.Heartbeat(ctx, t1.ID); !errors.Is(err, ErrNotOwner) {
 			t.Fatalf("Heartbeat on expired claim = %v, want ErrNotOwner", err)
 		}
-		if _, held := storeA.getClaim(t1.ID); held {
+		if _, held, err := storeA.loadClaim(context.Background(), t1.ID); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if held {
 			t.Fatal("stale claim was not evicted on Heartbeat claim_lost")
 		}
 
@@ -1646,7 +1648,9 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		if err := storeA.Release(ctx, t1.ID); !errors.Is(err, ErrNotOwner) {
 			t.Fatalf("Release on expired claim = %v, want ErrNotOwner", err)
 		}
-		if _, held := storeA.getClaim(t1.ID); held {
+		if _, held, err := storeA.loadClaim(context.Background(), t1.ID); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if held {
 			t.Fatal("stale claim was not evicted on Release claim_lost")
 		}
 
@@ -1659,7 +1663,9 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		if _, err := storeA.Update(ctx, t1.ID, UpdateInput{Status: &blockedStatus}); !errors.Is(err, ErrNotOwner) {
 			t.Fatalf("Block on expired claim = %v, want ErrNotOwner", err)
 		}
-		if _, held := storeA.getClaim(t1.ID); held {
+		if _, held, err := storeA.loadClaim(context.Background(), t1.ID); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if held {
 			t.Fatal("stale claim was not evicted on BlockTask claim_lost")
 		}
 		// Retry now succeeds without stale epoch/token.
@@ -1679,7 +1685,9 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		if err := storeA.Close(ctx, t1.ID, CloseInput{Reason: "done"}); !errors.Is(err, ErrLostRace) {
 			t.Fatalf("Close on expired claim = %v, want ErrLostRace", err)
 		}
-		if _, held := storeA.getClaim(t1.ID); held {
+		if _, held, err := storeA.loadClaim(context.Background(), t1.ID); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if held {
 			t.Fatal("stale claim was not evicted on Close claim_lost")
 		}
 
@@ -1728,7 +1736,9 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		if err := store.Close(ctx, task.ID, CloseInput{Reason: "done"}); err == nil {
 			t.Fatal("expected Close error when CompleteTask and ReleaseTask fail")
 		}
-		if _, held := store.getClaim(task.ID); !held {
+		if _, held, err := store.loadClaim(context.Background(), task.ID); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if !held {
 			t.Fatal("expected temp claim to be cached when fallback ReleaseTask fails")
 		}
 		wrapped.failReleaseErr = nil
@@ -1742,9 +1752,16 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		store.setClaim("1", BoardClaim{Epoch: 5, Token: "new"})
-		store.setClaim("1", BoardClaim{Epoch: 4, Token: "old"})
-		c, ok := store.getClaim("1")
+		if err := store.storeClaim(context.Background(), "1", BoardClaim{Epoch: 5, Token: "new"}); err != nil {
+			t.Fatalf("storeClaim: %v", err)
+		}
+		if err := store.storeClaim(context.Background(), "1", BoardClaim{Epoch: 4, Token: "old"}); err != nil {
+			t.Fatalf("storeClaim: %v", err)
+		}
+		c, ok, err := store.loadClaim(context.Background(), "1")
+		if err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		}
 		if !ok || c.Epoch != 5 || c.Token != "new" {
 			t.Fatalf("setClaim regressed epoch: %+v", c)
 		}
@@ -1757,14 +1774,28 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		}
 		later := time.Now().UTC().Add(10 * time.Minute).Format(time.RFC3339Nano)
 		earlier := time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339Nano)
-		store.setClaim("1", BoardClaim{Epoch: 1, Token: "tok", Until: later})
-		store.updateClaimUntil("1", 1, earlier)
-		if c, ok := store.getClaim("1"); !ok || c.Until != later {
+		if err := store.storeClaim(context.Background(), "1", BoardClaim{Epoch: 1, Token: "tok", Until: later}); err != nil {
+			t.Fatalf("storeClaim: %v", err)
+		}
+		if err := store.refreshClaimUntil(context.Background(), "1", 1, earlier); err != nil {
+			t.Fatalf("refreshClaimUntil: %v", err)
+		}
+		c, ok, err := store.loadClaim(context.Background(), "1")
+		if err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		}
+		if !ok || c.Until != later {
 			t.Fatalf("updateClaimUntil regressed Until: %+v", c)
 		}
-		store.deleteClaim("1", 1)
-		store.updateClaimUntil("1", 1, later)
-		if _, ok := store.getClaim("1"); ok {
+		if err := store.removeClaim(context.Background(), "1", 1); err != nil {
+			t.Fatalf("removeClaim: %v", err)
+		}
+		if err := store.refreshClaimUntil(context.Background(), "1", 1, later); err != nil {
+			t.Fatalf("refreshClaimUntil: %v", err)
+		}
+		if _, ok, err := store.loadClaim(context.Background(), "1"); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if ok {
 			t.Fatal("updateClaimUntil resurrected deleted claim")
 		}
 	})
@@ -1812,7 +1843,9 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		if err := store.Close(ctx, task.ID, CloseInput{Reason: "done"}); err == nil {
 			t.Fatal("expected Close error on CompleteTask 504")
 		}
-		if _, held := store.getClaim(task.ID); held {
+		if _, held, err := store.loadClaim(context.Background(), task.ID); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if held {
 			t.Fatal("Close cached dead temporary claim after ReleaseTask returned claim_lost")
 		}
 	})
@@ -1836,7 +1869,9 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		}
 		past := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)
 		mem.expireClaim(task.ID)
-		store.setClaim(task.ID, BoardClaim{Epoch: 1, Token: "expired-tok", Until: past})
+		if err := store.storeClaim(context.Background(), task.ID, BoardClaim{Epoch: 1, Token: "expired-tok", Until: past}); err != nil {
+			t.Fatalf("storeClaim: %v", err)
+		}
 
 		openStatus := StatusOpen
 		_, err = store.Update(ctx, task.ID, UpdateInput{Status: &openStatus})
@@ -1846,7 +1881,9 @@ func TestBoardClaimExpiryAndRecoveryPaths(t *testing.T) {
 		if !strings.Contains(err.Error(), task.ID) || !strings.Contains(err.Error(), "expired lease") {
 			t.Fatalf("error %q must name task %s and the expired lease", err, task.ID)
 		}
-		if _, held := store.getClaim(task.ID); held {
+		if _, held, err := store.loadClaim(context.Background(), task.ID); err != nil {
+			t.Fatalf("loadClaim: %v", err)
+		} else if held {
 			t.Fatal("expired local claim was not evicted by Update(StatusOpen)")
 		}
 	})

@@ -486,26 +486,6 @@ func (b *Board) evictStaleClaim(ctx context.Context, id string, now time.Time) e
 	return nil
 }
 
-// getClaim returns the claim stored for id and whether one is stored. Adapter
-// operations use the context-aware helpers above; these wrappers exist for
-// callers that have no context and ignore claim store failures.
-func (b *Board) getClaim(id string) (BoardClaim, bool) {
-	claim, ok, _ := b.loadClaim(context.Background(), id)
-	return claim, ok
-}
-
-func (b *Board) setClaim(id string, c BoardClaim) {
-	_ = b.storeClaim(context.Background(), id, c)
-}
-
-func (b *Board) deleteClaim(id string, epoch int) {
-	_ = b.removeClaim(context.Background(), id, epoch)
-}
-
-func (b *Board) updateClaimUntil(id string, epoch int, until string) {
-	_ = b.refreshClaimUntil(context.Background(), id, epoch, until)
-}
-
 // errBoardNoPrincipal marks a board whose GET /me response carries no
 // principal, meaning the deployment has no principal+profile actor concept.
 var errBoardNoPrincipal = errors.New("board /me response did not include principal")
