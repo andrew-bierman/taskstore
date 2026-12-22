@@ -21,8 +21,11 @@ var (
 	ErrInvalidConfig = errors.New("invalid taskstore config")
 	// ErrReadOnly indicates a mutating operation was attempted on a TaskStore opened with Config.ReadOnly.
 	ErrReadOnly = errors.New("store is read-only")
-	// ErrOutputLimit indicates subprocess stdout (Config.MaxOutputBytes) or stderr (1 MiB) exceeded its byte limit.
-	ErrOutputLimit = errors.New("subprocess output limit exceeded")
+	// ErrOutputLimit indicates a byte cap was exceeded: subprocess stdout
+	// (Config.MaxOutputBytes) or stderr (1 MiB), or a board HTTP response.
+	// Each path wraps this sentinel with its own context naming the stream or
+	// response and the cap, so match it with [errors.Is].
+	ErrOutputLimit = errors.New("output limit exceeded")
 )
 
 // LostRaceError reports a claim that failed because the task is no longer
