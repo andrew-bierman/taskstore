@@ -1509,3 +1509,105 @@ func TestUpdateInvalidStatusDoesNotPartiallyApply(t *testing.T) {
 		})
 	}
 }
+
+func TestMapBDErrorStatusRejection(t *testing.T) {
+	base := errors.New("exit status 1")
+	bdMsg := `error: invalid status "needs-human" (built-in: open, in_progress, blocked, deferred, closed, pinned, hooked; or configure custom statuses via 'bd config set status.custom')`
+
+	err := mapBDError(strings.ToLower(bdMsg), base, 1)
+	if !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("mapBDError(invalid status) = %v, want ErrUnsupported", err)
+	}
+	if !strings.Contains(err.Error(), "built-in: open, in_progress, blocked, deferred, closed, pinned, hooked") {
+		t.Fatalf("ErrUnsupported dropped the bd built-in status list: %v", err)
+	}
+
+	// Existing classifications must still win over the status branch.
+	precedence := []struct {
+		name     string
+		msg      string
+		exitCode int
+		wantIs   error
+	}{
+		{"lost_race_by_exit_code", bdMsg, 13, ErrLostRace},
+		{"lost_race_by_already_claimed", "invalid status: issue already claimed by worker-b", 1, ErrLostRace},
+		{"lost_race_by_precondition", "invalid status: claim precondition failed", 1, ErrLostRace},
+		{"not_found", "invalid status: issue bd-999 not found", 1, ErrNotFound},
+		{"no_issue", "invalid status: no issue with that id", 1, ErrNotFound},
+		{"not_owner", "cannot close issue: invalid status for assignee worker-other", 1, ErrNotOwner},
+	}
+	for _, tc := range precedence {
+		t.Run(tc.name, func(t *testing.T) {
+			got := mapBDError(strings.ToLower(tc.msg), base, tc.exitCode)
+			if !errors.Is(got, tc.wantIs) {
+				t.Fatalf("mapBDError(%q, exit %d) = %v, want %v", tc.msg, tc.exitCode, got, tc.wantIs)
+			}
+			if errors.Is(got, ErrUnsupported) {
+				t.Fatalf("mapBDError(%q, exit %d) shadowed %v with ErrUnsupported: %v", tc.msg, tc.exitCode, tc.wantIs, got)
+			}
+		})
+	}
+
+	// Unrelated failures stay generic bd_cli adapter errors.
+	other := mapBDError("dolt remote unreachable", base, 2)
+	var aerr *AdapterError
+	if !errors.As(other, &aerr) || aerr.Category != "bd_cli" {
+		t.Fatalf("mapBDError(unrelated) = %v, want bd_cli AdapterError", other)
+	}
+	if errors.Is(other, ErrUnsupported) {
+		t.Fatalf("unrelated failure unexpectedly matched ErrUnsupported: %v", other)
+	}
+}
+
+func TestBDDoltRejectedStatusMapsToErrUnsupported(t *testing.T) {
+	clearTrackerEnv(t)
+	bdMsg := `Error: invalid status "needs-human" (built-in: open, in_progress, blocked, deferred, closed, pinned, hooked; or configure custom statuses via 'bd config set status.custom')`
+
+	newStore := func(t *testing.T, dir string) *BDDolt {
+		t.Helper()
+		store, err := NewBDDolt(Config{Adapter: AdapterBDDolt, Path: dir, Binary: os.Args[0], Actor: "worker-bd", Timeout: 10 * time.Second})
+		if err != nil {
+			t.Fatalf("NewBDDolt: %v", err)
+		}
+		return store
+	}
+
+	t.Run("update_preserves_cli_message", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_MODE", "bd")
+		t.Setenv("TASKSTORE_FAKE_CLI_EXIT_CODE", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_ERR_MSG", bdMsg)
+
+		store := newStore(t, dir)
+		needsHuman := StatusNeedsHuman
+		_, err := store.Update(context.Background(), "bd-1", UpdateInput{Status: &needsHuman})
+		if !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("Update(Status=needs-human) = %v, want ErrUnsupported", err)
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "built-in: open, in_progress") {
+			t.Fatalf("error dropped the bd built-in status list: %v", err)
+		}
+	})
+
+	t.Run("context_cancellation_wins", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_MODE", "bd")
+		t.Setenv("TASKSTORE_FAKE_CLI_EXIT_CODE", "1")
+		t.Setenv("TASKSTORE_FAKE_CLI_ERR_MSG", bdMsg)
+
+		store := newStore(t, dir)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		needsHuman := StatusNeedsHuman
+		_, err := store.Update(ctx, "bd-1", UpdateInput{Status: &needsHuman})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled Update = %v, want context.Canceled", err)
+		}
+		if errors.Is(err, ErrUnsupported) {
+			t.Fatalf("cancellation was misclassified as ErrUnsupported: %v", err)
+		}
+	})
+}
