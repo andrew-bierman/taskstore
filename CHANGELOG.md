@@ -27,6 +27,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     instances sharing a board. Implementations must be safe for concurrent use,
     and the highest `Epoch` wins.
   - A nil `ClaimStore` keeps the previous in-memory behaviour.
+- **`Config.CLIArgs` (`cli_args` in YAML/JSON) passes extra arguments to the
+  `br`, `bd`, and `tk` CLIs:** each element is handed to the tracker CLI
+  verbatim as one argv element — immediately before the adapter's trailing
+  `--json` for the `br` and `bd` JSON invocations, and at the very end of argv
+  for `bd --readonly export` and for every `tk` invocation. The adapters'
+  minimal capability probes (`br --version`, `bd --version`, `tk help`) never
+  receive them. Adapter construction fails with an error matching
+  `ErrInvalidConfig` on a non-empty `CLIArgs` when `Config.ReadOnly` is true, on
+  any element containing a NUL byte, and on any element duplicating a flag the
+  adapter appends itself: `--json`, `--actor`, and `--lock-timeout` (the last
+  in both its bare and `--lock-timeout=VALUE` forms). `--readonly` and
+  `--no-auto-import` are accepted, because the adapters add them only in
+  read-only mode, where `CLIArgs` is rejected anyway. Empty and nil values
+  change nothing.
+- **`bd-dolt-e2e` CI job:** a separate workflow job installs pinned Dolt v2.7.3
+  and `bd` v1.3.4 release artifacts and runs
+  `go test -race -count=1 -run 'TestE2EBDDolt' ./...`, so the `bd` end-to-end
+  tests run on every pull request and push to `main`.
 
 ### Changed
 
@@ -72,6 +90,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Setting an `Assignee` on a board whose `GET /me` reports no principal no
   longer fails: the validated raw assignee is passed through, and
   `matchesAssignee` reports a mismatch instead of an error.
+- **`ErrOutputLimit` no longer names subprocesses in its message:** the sentinel
+  text is now the path-neutral `output limit exceeded`, because the `board`
+  adapter's HTTP backend reports the same sentinel when a board response
+  exceeds its byte cap. Matching with `errors.Is` is unchanged.
 
 ## [0.1.0] - 2026-12-20
 
@@ -120,10 +142,12 @@ Initial public release (`v0.1.0`).
   - Full GoDoc coverage, runnable examples (`example_test.go`,
     `examples/beads-migration`, and pure-stdlib `examples/custom-adapter`),
     `PROTOCOL.md`, `SECURITY.md`, `CONTRIBUTING.md`, MIT `LICENSE`, adapter
-    contract tests, and CI end-to-end suites for `br`, `tk`, and the local
-    `board` backend only — CI installs `br` and `tk` (plus the local
+    contract tests, and CI end-to-end suites for `br`, `tk`, the local `board`
+    backend, and `bd` — the `test` job installs `br` and `tk` (plus the local
     `@vercel/board` Node server) and runs `go test -race -v -run 'TestE2E(BRSQLite|TK|BoardLocalBackend)' ./...`,
-    so the `bd` E2E tests never run there.
+    and a separate `bd-dolt-e2e` job installs pinned `bd` v1.3.4 and Dolt
+    v2.7.3 and runs `go test -race -count=1 -run 'TestE2EBDDolt' ./...`, so the
+    `bd` E2E tests run there too.
 
 [Unreleased]: https://github.com/andrew-bierman/taskstore/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/andrew-bierman/taskstore/releases/tag/v0.1.0
