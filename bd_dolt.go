@@ -295,6 +295,11 @@ func (b *BDDolt) Update(ctx context.Context, id string, input UpdateInput) (Task
 	if b.readOnly {
 		return Task{}, fmt.Errorf("%w: Update", ErrReadOnly)
 	}
+	if input.Status != nil {
+		if err := validateStatusInput(*input.Status); err != nil {
+			return Task{}, err
+		}
+	}
 	args := []string{"update", id}
 	if input.Title != nil {
 		args = append(args, "--title", *input.Title)

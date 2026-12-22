@@ -623,6 +623,11 @@ func (b *BRSQLite) Update(ctx context.Context, id string, input UpdateInput) (Ta
 	if b.readOnly {
 		return Task{}, fmt.Errorf("%w: Update", ErrReadOnly)
 	}
+	if input.Status != nil {
+		if err := validateStatusInput(*input.Status); err != nil {
+			return Task{}, err
+		}
+	}
 	args := []string{"update", id}
 	if input.Title != nil {
 		args = append(args, "--title", *input.Title)

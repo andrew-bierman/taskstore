@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type rawBeadsIssue struct {
@@ -177,6 +178,42 @@ func normalizeStatus(s string) Status {
 	default:
 		return Status(strings.ToLower(strings.TrimSpace(s)))
 	}
+}
+
+// maxStatusInputLen bounds a caller-supplied status value that is passed to a
+// tracker CLI as a single argv element.
+const maxStatusInputLen = 64
+
+// validateStatusInput rejects status values that cannot be handed to a tracker
+// CLI safely as one argv element: empty or whitespace-only values, values
+// containing whitespace or control characters, values starting with "-" (the
+// CLI parses those as a flag rather than a value), and values longer than
+// maxStatusInputLen bytes. Rejections wrap [ErrInvalidConfig] and must be
+// reported before any subprocess is spawned so a bad status never partially
+// applies the other fields of an [UpdateInput].
+//
+// Well-formed unknown status names are deliberately accepted: bd supports
+// user-configured statuses (`bd config set status.custom`) and br stores
+// arbitrary status strings, so an allow-list would break existing callers. A
+// tracker that refuses a well-formed status is surfaced by the adapter (for bd,
+// as [ErrUnsupported]).
+func validateStatusInput(s Status) error {
+	raw := string(s)
+	if strings.TrimSpace(raw) == "" {
+		return fmt.Errorf("%w: status must not be empty", ErrInvalidConfig)
+	}
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("%w: status %q must not contain whitespace or control characters", ErrInvalidConfig, raw)
+		}
+	}
+	if strings.HasPrefix(raw, "-") {
+		return fmt.Errorf("%w: status %q must not start with '-'", ErrInvalidConfig, raw)
+	}
+	if len(raw) > maxStatusInputLen {
+		return fmt.Errorf("%w: status is %d bytes, limit is %d", ErrInvalidConfig, len(raw), maxStatusInputLen)
+	}
+	return nil
 }
 
 func normalizeLabels(labels []string) []string {

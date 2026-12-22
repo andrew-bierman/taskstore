@@ -336,6 +336,11 @@ func (t *TK) Update(ctx context.Context, id string, input UpdateInput) (Task, er
 	if t.readOnly {
 		return Task{}, fmt.Errorf("%w: Update", ErrReadOnly)
 	}
+	if input.Status != nil {
+		if err := validateStatusInput(*input.Status); err != nil {
+			return Task{}, err
+		}
+	}
 	if input.Title != nil || input.Description != nil || input.Priority != nil || input.Assignee != nil || input.DeferUntil != nil || input.ClearDefer {
 		return Task{}, fmt.Errorf("%w: tk CLI only supports status updates", ErrUnsupported)
 	}
