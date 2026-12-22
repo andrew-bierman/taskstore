@@ -104,6 +104,7 @@ type rpcIssue struct {
 	AcceptanceCriteria string            `json:"AcceptanceCriteria"`
 	Status             string            `json:"Status"`
 	State              string            `json:"State"`
+	Type               string            `json:"Type"`
 	Priority           int               `json:"Priority"`
 	Assignee           string            `json:"Assignee"`
 	Labels             []string          `json:"Labels"`
@@ -127,6 +128,7 @@ func (r rpcIssue) toTask() Task {
 		AcceptanceCriteria: r.AcceptanceCriteria,
 		Status:             normalizeStatus(r.Status),
 		State:              r.State,
+		Type:               r.Type,
 		Priority:           r.Priority,
 		Assignee:           r.Assignee,
 		Labels:             normalizeLabels(r.Labels),
@@ -341,7 +343,8 @@ func (c *Command) Get(ctx context.Context, id string) (Task, error) {
 }
 
 // Create creates a task via create_task. Protocol v1 create_task accepts Title,
-// Labels, and Metadata (written via put_metadata after creation).
+// Labels, and the optional Description, Type, Priority, and Assignee (each sent
+// only when set), plus Metadata (written via put_metadata after creation).
 func (c *Command) Create(ctx context.Context, input CreateInput) (Task, error) {
 	if c.readOnly {
 		return Task{}, fmt.Errorf("%w: Create", ErrReadOnly)
@@ -349,10 +352,23 @@ func (c *Command) Create(ctx context.Context, input CreateInput) (Task, error) {
 	if strings.TrimSpace(input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
 	}
-	raw, err := rpcCall[rpcIssue](ctx, c, "create_task", map[string]any{
+	params := map[string]any{
 		"title":  input.Title,
 		"labels": input.Labels,
-	})
+	}
+	if input.Description != "" {
+		params["description"] = input.Description
+	}
+	if input.Type != "" {
+		params["type"] = input.Type
+	}
+	if input.Priority != nil {
+		params["priority"] = *input.Priority
+	}
+	if input.Assignee != "" {
+		params["assignee"] = input.Assignee
+	}
+	raw, err := rpcCall[rpcIssue](ctx, c, "create_task", params)
 	if err != nil {
 		return Task{}, err
 	}

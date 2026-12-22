@@ -57,6 +57,7 @@ type helperIssue struct {
 	Description string            `json:"Description"`
 	Status      string            `json:"Status"`
 	State       string            `json:"State"`
+	Type        string            `json:"Type"`
 	Priority    int               `json:"Priority"`
 	Assignee    string            `json:"Assignee"`
 	Labels      []string          `json:"Labels"`
@@ -367,8 +368,12 @@ func runStatefulHelper(statePath string, interfere bool) int {
 
 	case "create_task":
 		var p struct {
-			Title  string   `json:"title"`
-			Labels []string `json:"labels"`
+			Title       string   `json:"title"`
+			Description string   `json:"description"`
+			Type        string   `json:"type"`
+			Priority    *int     `json:"priority"`
+			Assignee    string   `json:"assignee"`
+			Labels      []string `json:"labels"`
 		}
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return writeHelperError("invalid_params", err.Error())
@@ -377,15 +382,21 @@ func runStatefulHelper(statePath string, interfere bool) int {
 		st.Revision++
 		id := fmt.Sprintf("ts-%d", st.NextID)
 		issue := &helperIssue{
-			ID:        id,
-			Title:     p.Title,
-			Status:    "open",
-			State:     "open",
-			Labels:    p.Labels,
-			Metadata:  map[string]string{},
-			Revision:  "1",
-			CreatedAt: now,
-			UpdatedAt: now,
+			ID:          id,
+			Title:       p.Title,
+			Description: p.Description,
+			Type:        p.Type,
+			Status:      "open",
+			State:       "open",
+			Assignee:    p.Assignee,
+			Labels:      p.Labels,
+			Metadata:    map[string]string{},
+			Revision:    "1",
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		if p.Priority != nil {
+			issue.Priority = *p.Priority
 		}
 		st.Issues[id] = issue
 		if code := save(); code != 0 {
@@ -1245,6 +1256,71 @@ func TestCommandUpdateReadsOnlyWhenGuarding(t *testing.T) {
 	}
 	if got, want := helperRequestMethods(readHelperRequestLog(t, statePath)[before:]), []string{"dispatchable", "rename_task", "dispatchable"}; !slices.Equal(got, want) {
 		t.Fatalf("title Update calls = %v, want %v", got, want)
+	}
+}
+
+func TestCommandCreateForwardsOptionalFields(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	worker := newTestCommandStore(t, "worker-a", "state", statePath)
+	ctx := context.Background()
+
+	priority := 2
+	created, err := worker.Create(ctx, CreateInput{
+		Title:       "Triage ticket",
+		Description: "Needs a second look",
+		Type:        "bug",
+		Priority:    &priority,
+		Assignee:    "worker-b",
+		Labels:      []string{"triage"},
+		Metadata:    map[string]string{"env": "test"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if created.Description != "Needs a second look" || created.Type != "bug" || created.Priority != 2 || created.Assignee != "worker-b" {
+		t.Fatalf("Create dropped optional fields: %+v", created)
+	}
+	if created.Metadata["env"] != "test" {
+		t.Fatalf("Create metadata = %+v, want env=test", created.Metadata)
+	}
+
+	got, err := worker.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Description != "Needs a second look" || got.Type != "bug" || got.Priority != 2 || got.Assignee != "worker-b" {
+		t.Fatalf("Get lost optional fields: %+v", got)
+	}
+
+	params := lastHelperRequestParams(t, statePath, "create_task")
+	var wire map[string]any
+	if err := json.Unmarshal(params, &wire); err != nil {
+		t.Fatalf("decode create_task params: %v", err)
+	}
+	if wire["description"] != "Needs a second look" || wire["type"] != "bug" || wire["assignee"] != "worker-b" {
+		t.Fatalf("create_task params = %s, want description/type/assignee", params)
+	}
+	if wire["priority"] != float64(2) {
+		t.Fatalf("create_task priority = %v, want 2", wire["priority"])
+	}
+
+	// Omitting the optional fields must keep working and must not send them.
+	plain, err := worker.Create(ctx, CreateInput{Title: "Plain ticket"})
+	if err != nil {
+		t.Fatalf("Create plain: %v", err)
+	}
+	if plain.Description != "" || plain.Type != "" || plain.Priority != 0 || plain.Assignee != "" {
+		t.Fatalf("plain Create = %+v, want empty optional fields", plain)
+	}
+	plainParams := lastHelperRequestParams(t, statePath, "create_task")
+	var plainWire map[string]any
+	if err := json.Unmarshal(plainParams, &plainWire); err != nil {
+		t.Fatalf("decode plain create_task params: %v", err)
+	}
+	for _, key := range []string{"description", "type", "priority", "assignee"} {
+		if _, ok := plainWire[key]; ok {
+			t.Fatalf("plain create_task params unexpectedly sent %q: %s", key, plainParams)
+		}
 	}
 }
 
