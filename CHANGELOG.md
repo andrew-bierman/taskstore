@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     sets itself (`channel`, `state`, `label`, `after`, `limit`).
   - Token resolution falls back to `BOARD_TOKEN` and then `VERCEL_AUTH_TOKEN`
     (never `VERCEL_TOKEN`).
+- **Optional board claim store (`BoardClaimStore`, `BoardConfig.ClaimStore`):**
+  - Claim credentials (`{epoch, token}`) can live outside the process so
+    `Heartbeat`, `Release`, and `Close` work across processes and `Board`
+    instances sharing a board. Implementations must be safe for concurrent use,
+    and the highest `Epoch` wins.
+  - A nil `ClaimStore` keeps the previous in-memory behaviour.
 
 ### Changed
 
@@ -40,6 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (an `invalid status` rejection) now maps to `ErrUnsupported` with bd's
   message preserved, so callers can branch on it and still read bd's list of
   built-in statuses. `lost_race`, `not_found`, and `not_owner` keep precedence.
+- `Update` with `Status: open` on a task the board still shows as `claimed`
+  with an expired lease evicts the stale local claim and returns an error
+  matching `ErrLostRace` instead of silently reporting success.
 
 ### Fixed
 
@@ -56,6 +65,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matching `CreateInput` field is set; previously they were dropped.
 - **`command` adapter decodes `Type`:** `rpcIssue` reads the `Type` field, so
   protocol responses populate `Task.Type`.
+- The `board` adapter honours `Config.MaxOutputBytes` for board responses
+  (`BoardHTTPConfig.MaxOutputBytes`, default `DefaultMaxOutputBytes`); an
+  oversized response fails with an error matching `ErrOutputLimit` while
+  remaining a `board_api` `*AdapterError`.
+- Setting an `Assignee` on a board whose `GET /me` reports no principal no
+  longer fails: the validated raw assignee is passed through, and
+  `matchesAssignee` reports a mismatch instead of an error.
 
 ## [0.1.0] - 2026-12-20
 

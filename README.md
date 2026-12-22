@@ -350,11 +350,56 @@ store, err := taskstore.Open(taskstore.Config{
 })
 ```
 
-Claims track the server-issued `{epoch, token}` fencing credentials in memory so
+Claims track the server-issued `{epoch, token}` fencing credentials so
 `Heartbeat`, `Release`, and `Close` renew, release, or complete the leased task
 safely across concurrent workers. Labels formatted as `key=value` are stored as
 native `@vercel/board` labels (`step=fix`), bare tags are stored under `label.*`,
-and metadata keys are stored under `meta.*`.
+and metadata keys are stored under `meta.*`. Board responses are capped by
+`Config.MaxOutputBytes` (default `DefaultMaxOutputBytes`, 16 MiB); exceeding the
+cap fails the call with an error matching `ErrOutputLimit`.
+
+### Claim Credentials (`BoardConfig.ClaimStore`)
+
+Claim credentials live in this process's memory by default, so a restart, a
+second process, or a second `Board` instance against the same board cannot renew
+or release a lease it holds. Set `BoardConfig.ClaimStore` to keep them where
+every process can read them:
+
+```go
+store, err := taskstore.Open(taskstore.Config{
+	Adapter: taskstore.AdapterBoard,
+	Actor:   "worker-1",
+	Board: &taskstore.BoardConfig{
+		URL:        os.Getenv("BOARD_URL"),
+		Token:      os.Getenv("BOARD_TOKEN"),
+		ClaimStore: myClaimStore, // any taskstore.BoardClaimStore
+	},
+})
+```
+
+`BoardClaimStore` has three context-aware methods — `GetClaim`, `SetClaim`, and
+`DeleteClaim` — and implementations must be safe for concurrent use, including
+across processes. The highest `Epoch` wins: a `SetClaim` carrying a lower epoch
+than the stored claim must not replace it, and `DeleteClaim` must only remove a
+claim whose epoch still matches. Claim store errors are returned to the caller
+of `Claim`, `Heartbeat`, `Release`, and `Close`. A nil `ClaimStore` keeps the
+default in-memory behaviour.
+
+### Assignees and Principals
+
+A bare assignee (for example `worker-1`) is validated against the board profile
+rules and qualified as `<principal>+<lowercase-profile>` from `GET /me`; an
+assignee containing `:` is passed through as a full actor ID. A board whose
+`GET /me` reports no principal has no principal+profile concept, so the
+validated raw assignee is sent unchanged and `Close` with a bare `IfAssignee`
+reports `ErrLostRace` instead of failing on configuration.
+
+### Reopening a Task Whose Lease Expired
+
+`Update` with `Status: open` on a task the board still shows as `claimed` with
+an expired lease evicts the stale local claim and returns an error matching
+`ErrLostRace` that names the task and the expired lease. The board never
+reopened the task, so the call no longer reports success.
 
 ### Hosted Vercel Board
 
