@@ -28,8 +28,8 @@ const (
 	AdapterBoard AdapterKind = "board"
 	// AdapterOmnigent selects the Omnigent Factory HTTP tickets adapter.
 	AdapterOmnigent AdapterKind = "omnigent"
-	// AdapterHQ selects the GitHub Projects v2 (hq) adapter via gh GraphQL/REST.
-	AdapterHQ AdapterKind = "hq"
+	// AdapterGHProjects selects the GitHub Projects v2 adapter via gh GraphQL/REST.
+	AdapterGHProjects AdapterKind = "gh-projects"
 )
 
 // DefaultTimeout is applied to CLI, command subprocess, and HTTP requests when Config.Timeout <= 0.
@@ -123,8 +123,8 @@ type Config struct {
 	Board *BoardConfig `yaml:"board,omitempty" json:"board,omitempty"`
 	// Omnigent configures AdapterOmnigent (HTTP endpoint, project ID, and optional token).
 	Omnigent *OmnigentConfig `yaml:"omnigent,omitempty" json:"omnigent,omitempty"`
-	// HQ configures AdapterHQ (GitHub Projects v2 owner, project number, and optional repo).
-	HQ *HQConfig `yaml:"hq,omitempty" json:"hq,omitempty"`
+	// GHProjects configures AdapterGHProjects (GitHub Projects v2 owner, project number, and optional repo).
+	GHProjects *GHProjectsConfig `yaml:"gh_projects,omitempty" json:"gh_projects,omitempty"`
 	// BRLockTimeout sets the SQLite busy/write-lock timeout the br-sqlite
 	// adapter passes to br; every other adapter ignores it. Values <= 0 keep
 	// the default of 5 seconds. The value is sent to br as
@@ -218,8 +218,8 @@ func Open(cfg Config) (TaskStore, error) {
 		return NewBoard(resolved)
 	case AdapterOmnigent:
 		return NewOmnigent(resolved)
-	case AdapterHQ:
-		return NewHQ(resolved)
+	case AdapterGHProjects:
+		return NewGHProjects(resolved)
 	default:
 		return nil, fmt.Errorf("%w: unknown adapter %q", ErrInvalidConfig, resolved.Adapter)
 	}
