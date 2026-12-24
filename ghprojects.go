@@ -12,15 +12,15 @@ import (
 )
 
 const (
-	defaultHQBinary        = "gh"
-	defaultHQStatusField   = "Status"
-	defaultHQPriorityField = "Priority"
-	hqPageLimit            = 100
-	maxHQPages             = 100
+	defaultGHProjectsBinary        = "gh"
+	defaultGHProjectsStatusField   = "Status"
+	defaultGHProjectsPriorityField = "Priority"
+	ghProjectsPageLimit            = 100
+	maxGHProjectsPages             = 100
 )
 
-// hqRunner abstracts subprocess execution for the GitHub Projects v2 (hq) adapter.
-type hqRunner interface {
+// ghProjectsRunner abstracts subprocess execution for the GitHub Projects v2 adapter.
+type ghProjectsRunner interface {
 	Run(ctx context.Context, args []string, stdin []byte) ([]byte, []byte, int, error)
 }
 
@@ -33,11 +33,11 @@ func (r *ghCLIRunner) Run(ctx context.Context, args []string, stdin []byte) ([]b
 	return runSubprocessWithOptions(ctx, r.opts, r.bin, args, stdin)
 }
 
-// HQConfig configures the GitHub Projects v2 (hq) adapter.
+// GHProjectsConfig configures the GitHub Projects v2 adapter.
 //
 // Authentication is delegated entirely to the gh CLI (for example via keyring
-// or GH_TOKEN in the process environment); HQConfig never stores tokens.
-type HQConfig struct {
+// or GH_TOKEN in the process environment); GHProjectsConfig never stores tokens.
+type GHProjectsConfig struct {
 	// Owner is the GitHub user or organization login owning the project
 	// (for example, "andrew-bierman"). Falls back to GH_PROJECT_OWNER.
 	Owner string `yaml:"owner,omitempty" json:"owner,omitempty"`
@@ -57,69 +57,69 @@ type HQConfig struct {
 	// Status option names (case-insensitive) to normalized [Status] values.
 	StatusMap map[string]Status `yaml:"status_map,omitempty" json:"status_map,omitempty"`
 	// Runner optionally overrides gh CLI execution for testing.
-	Runner hqRunner `yaml:"-" json:"-"`
+	Runner ghProjectsRunner `yaml:"-" json:"-"`
 }
 
-// HQ implements [TaskStore] against a GitHub Projects v2 board (such as
-// Project #5 "hq") via the gh CLI's GraphQL and REST APIs.
-type HQ struct {
+// GHProjects implements [TaskStore] against a GitHub Projects v2 board (for example,
+// Project #5) via the gh CLI's GraphQL and REST APIs.
+type GHProjects struct {
 	owner         string
 	projectNumber int
 	repo          string
 	statusField   string
 	priorityField string
 	statusMap     map[string]Status
-	runner        hqRunner
+	runner        ghProjectsRunner
 	actor         string
 	readOnly      bool
 
 	mu   sync.Mutex
-	meta *hqProjectMeta
+	meta *ghProjectsMeta
 }
 
-var _ TaskStore = (*HQ)(nil)
+var _ TaskStore = (*GHProjects)(nil)
 
-// NewHQ validates cfg and constructs an [HQ] adapter.
-func NewHQ(cfg Config) (*HQ, error) {
+// NewGHProjects validates cfg and constructs a [GHProjects] adapter.
+func NewGHProjects(cfg Config) (*GHProjects, error) {
 	resolved := ResolveConfig(cfg)
 	env, err := newEnvPolicy(resolved)
 	if err != nil {
 		return nil, err
 	}
-	var hc HQConfig
-	if resolved.HQ != nil {
-		hc = *resolved.HQ
+	var hc GHProjectsConfig
+	if resolved.GHProjects != nil {
+		hc = *resolved.GHProjects
 	}
 
 	owner := firstNonEmpty(hc.Owner, env.getenv("GH_PROJECT_OWNER"))
 	if owner == "" {
-		return nil, fmt.Errorf("%w: hq owner is required", ErrInvalidConfig)
+		return nil, fmt.Errorf("%w: gh-projects owner is required", ErrInvalidConfig)
 	}
 	if strings.ContainsAny(owner, "/?# \t\n") {
-		return nil, fmt.Errorf("%w: invalid hq owner %q", ErrInvalidConfig, owner)
+		return nil, fmt.Errorf("%w: invalid gh-projects owner %q", ErrInvalidConfig, owner)
 	}
 	if hc.ProjectNumber <= 0 {
-		return nil, fmt.Errorf("%w: hq project_number must be > 0", ErrInvalidConfig)
+		return nil, fmt.Errorf("%w: gh-projects project_number must be > 0", ErrInvalidConfig)
 	}
 	repo := strings.TrimSpace(hc.Repo)
 	if repo != "" {
 		parts := strings.Split(repo, "/")
 		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
-			return nil, fmt.Errorf("%w: invalid hq repo %q (expected owner/repo)", ErrInvalidConfig, repo)
+			return nil, fmt.Errorf("%w: invalid gh-projects repo %q (expected owner/repo)", ErrInvalidConfig, repo)
 		}
 	}
 
-	statusField := firstNonEmpty(hc.StatusField, defaultHQStatusField)
-	priorityField := firstNonEmpty(hc.PriorityField, defaultHQPriorityField)
+	statusField := firstNonEmpty(hc.StatusField, defaultGHProjectsStatusField)
+	priorityField := firstNonEmpty(hc.PriorityField, defaultGHProjectsPriorityField)
 
-	statusMap := defaultHQStatusMap()
+	statusMap := defaultGHProjectsStatusMap()
 	for k, v := range hc.StatusMap {
 		statusMap[strings.ToLower(strings.TrimSpace(k))] = v
 	}
 
 	runner := hc.Runner
 	if runner == nil {
-		bin := firstNonEmpty(resolved.Binary, defaultHQBinary)
+		bin := firstNonEmpty(resolved.Binary, defaultGHProjectsBinary)
 		runner = &ghCLIRunner{
 			bin: bin,
 			opts: subprocessOptions{
@@ -131,7 +131,7 @@ func NewHQ(cfg Config) (*HQ, error) {
 		}
 	}
 
-	return &HQ{
+	return &GHProjects{
 		owner:         owner,
 		projectNumber: hc.ProjectNumber,
 		repo:          repo,
@@ -144,35 +144,35 @@ func NewHQ(cfg Config) (*HQ, error) {
 	}, nil
 }
 
-type hqFieldOption struct {
+type ghProjectsFieldOption struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 }
 
-type hqProjectMeta struct {
+type ghProjectsMeta struct {
 	ProjectID       string
 	StatusFieldID   string
-	StatusOptions   map[string]hqFieldOption // lowercase name -> option
+	StatusOptions   map[string]ghProjectsFieldOption // lowercase name -> option
 	PriorityFieldID string
-	PriorityOptions map[string]hqFieldOption // lowercase name -> option
+	PriorityOptions map[string]ghProjectsFieldOption // lowercase name -> option
 }
 
-type hqGraphQLRequest struct {
+type ghProjectsGraphQLRequest struct {
 	Query     string         `json:"query"`
 	Variables map[string]any `json:"variables,omitempty"`
 }
 
-type hqGraphQLError struct {
+type ghProjectsGraphQLError struct {
 	Message string `json:"message"`
 	Type    string `json:"type,omitempty"`
 }
 
-type hqGraphQLResponse struct {
-	Data   json.RawMessage  `json:"data"`
-	Errors []hqGraphQLError `json:"errors,omitempty"`
+type ghProjectsGraphQLResponse struct {
+	Data   json.RawMessage          `json:"data"`
+	Errors []ghProjectsGraphQLError `json:"errors,omitempty"`
 }
 
-type hqItem struct {
+type ghProjectsItem struct {
 	ID          string `json:"id"`
 	Type        string `json:"type"`
 	CreatedAt   string `json:"createdAt"`
@@ -187,10 +187,10 @@ type hqItem struct {
 			} `json:"field"`
 		} `json:"nodes"`
 	} `json:"fieldValues"`
-	Content *hqItemContent `json:"content"`
+	Content *ghProjectsItemContent `json:"content"`
 }
 
-type hqItemContent struct {
+type ghProjectsItemContent struct {
 	TypeName   string `json:"__typename"`
 	ID         string `json:"id"`
 	Number     int    `json:"number"`
@@ -220,7 +220,7 @@ type hqItemContent struct {
 }
 
 // Capabilities probes the GitHub Project v2 board and caches its field metadata.
-func (h *HQ) Capabilities(ctx context.Context) (Capabilities, error) {
+func (h *GHProjects) Capabilities(ctx context.Context) (Capabilities, error) {
 	if _, err := h.ensureProjectMeta(ctx); err != nil {
 		return Capabilities{}, err
 	}
@@ -233,7 +233,7 @@ func (h *HQ) Capabilities(ctx context.Context) (Capabilities, error) {
 }
 
 // List returns tasks matching query from the GitHub Project v2 board.
-func (h *HQ) List(ctx context.Context, query ListQuery) ([]Task, error) {
+func (h *GHProjects) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	items, err := h.listItems(ctx)
 	if err != nil {
 		return nil, err
@@ -257,7 +257,7 @@ func (h *HQ) List(ctx context.Context, query ListQuery) ([]Task, error) {
 }
 
 // Ready returns open, unblocked, non-deferred, unclaimed tasks matching query.
-func (h *HQ) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
+func (h *GHProjects) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 	items, err := h.listItems(ctx)
 	if err != nil {
 		return nil, err
@@ -284,7 +284,7 @@ func (h *HQ) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 }
 
 // Get retrieves a single Project v2 item by its node ID.
-func (h *HQ) Get(ctx context.Context, id string) (Task, error) {
+func (h *GHProjects) Get(ctx context.Context, id string) (Task, error) {
 	item, err := h.getItem(ctx, id)
 	if err != nil {
 		return Task{}, err
@@ -292,9 +292,9 @@ func (h *HQ) Get(ctx context.Context, id string) (Task, error) {
 	return h.itemToTask(item), nil
 }
 
-// Create creates a new issue in HQConfig.Repo (or a DraftIssue when Repo is empty)
+// Create creates a new issue in GHProjectsConfig.Repo (or a DraftIssue when Repo is empty)
 // and adds it to the Project v2 board.
-func (h *HQ) Create(ctx context.Context, input CreateInput) (Task, error) {
+func (h *GHProjects) Create(ctx context.Context, input CreateInput) (Task, error) {
 	if h.readOnly {
 		return Task{}, fmt.Errorf("%w: Create", ErrReadOnly)
 	}
@@ -302,7 +302,7 @@ func (h *HQ) Create(ctx context.Context, input CreateInput) (Task, error) {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
 	}
 	if len(input.Metadata) > 0 {
-		return Task{}, fmt.Errorf("%w: hq adapter does not support task metadata", ErrUnsupported)
+		return Task{}, fmt.Errorf("%w: gh-projects adapter does not support task metadata", ErrUnsupported)
 	}
 
 	meta, err := h.ensureProjectMeta(ctx)
@@ -332,7 +332,7 @@ func (h *HQ) Create(ctx context.Context, input CreateInput) (Task, error) {
 }
 
 // Update modifies mutable fields on a Project v2 item and its underlying issue.
-func (h *HQ) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
+func (h *GHProjects) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
 	if h.readOnly {
 		return Task{}, fmt.Errorf("%w: Update", ErrReadOnly)
 	}
@@ -380,7 +380,7 @@ func (h *HQ) Update(ctx context.Context, id string, input UpdateInput) (Task, er
 }
 
 // Claim transitions an item to In progress for the configured actor.
-func (h *HQ) Claim(ctx context.Context, id string) (Task, error) {
+func (h *GHProjects) Claim(ctx context.Context, id string) (Task, error) {
 	if h.readOnly {
 		return Task{}, fmt.Errorf("%w: Claim", ErrReadOnly)
 	}
@@ -409,7 +409,7 @@ func (h *HQ) Claim(ctx context.Context, id string) (Task, error) {
 }
 
 // Release transitions a claimed item back to open.
-func (h *HQ) Release(ctx context.Context, id string) error {
+func (h *GHProjects) Release(ctx context.Context, id string) error {
 	if h.readOnly {
 		return fmt.Errorf("%w: Release", ErrReadOnly)
 	}
@@ -433,7 +433,7 @@ func (h *HQ) Release(ctx context.Context, id string) error {
 }
 
 // Heartbeat verifies that the configured actor still holds the claim.
-func (h *HQ) Heartbeat(ctx context.Context, id string) error {
+func (h *GHProjects) Heartbeat(ctx context.Context, id string) error {
 	if h.readOnly {
 		return fmt.Errorf("%w: Heartbeat", ErrReadOnly)
 	}
@@ -451,7 +451,7 @@ func (h *HQ) Heartbeat(ctx context.Context, id string) error {
 }
 
 // Close marks an item Done and closes its underlying GitHub issue when present.
-func (h *HQ) Close(ctx context.Context, id string, input CloseInput) error {
+func (h *GHProjects) Close(ctx context.Context, id string, input CloseInput) error {
 	if h.readOnly {
 		return fmt.Errorf("%w: Close", ErrReadOnly)
 	}
@@ -482,22 +482,22 @@ func (h *HQ) Close(ctx context.Context, id string, input CloseInput) error {
 
 // AddDependency returns ErrUnsupported because GitHub Projects v2 does not expose
 // a native blocking dependency edge API through taskstore.
-func (h *HQ) AddDependency(context.Context, string, string) error {
-	return fmt.Errorf("%w: hq adapter does not support dependencies", ErrUnsupported)
+func (h *GHProjects) AddDependency(context.Context, string, string) error {
+	return fmt.Errorf("%w: gh-projects adapter does not support dependencies", ErrUnsupported)
 }
 
 // RemoveDependency returns ErrUnsupported.
-func (h *HQ) RemoveDependency(context.Context, string, string) error {
-	return fmt.Errorf("%w: hq adapter does not support dependencies", ErrUnsupported)
+func (h *GHProjects) RemoveDependency(context.Context, string, string) error {
+	return fmt.Errorf("%w: gh-projects adapter does not support dependencies", ErrUnsupported)
 }
 
 // Dependencies returns ErrUnsupported.
-func (h *HQ) Dependencies(context.Context, string) ([]DependencyRef, error) {
-	return nil, fmt.Errorf("%w: hq adapter does not support dependencies", ErrUnsupported)
+func (h *GHProjects) Dependencies(context.Context, string) ([]DependencyRef, error) {
+	return nil, fmt.Errorf("%w: gh-projects adapter does not support dependencies", ErrUnsupported)
 }
 
 // AddLabel attaches a label to an Issue-backed Project v2 item.
-func (h *HQ) AddLabel(ctx context.Context, id, label string) error {
+func (h *GHProjects) AddLabel(ctx context.Context, id, label string) error {
 	if h.readOnly {
 		return fmt.Errorf("%w: AddLabel", ErrReadOnly)
 	}
@@ -519,7 +519,7 @@ func (h *HQ) AddLabel(ctx context.Context, id, label string) error {
 }
 
 // RemoveLabel removes a label from an Issue-backed Project v2 item.
-func (h *HQ) RemoveLabel(ctx context.Context, id, label string) error {
+func (h *GHProjects) RemoveLabel(ctx context.Context, id, label string) error {
 	if h.readOnly {
 		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
 	}
@@ -541,7 +541,7 @@ func (h *HQ) RemoveLabel(ctx context.Context, id, label string) error {
 }
 
 // AddComment posts a comment on an Issue-backed Project v2 item.
-func (h *HQ) AddComment(ctx context.Context, id, body string) error {
+func (h *GHProjects) AddComment(ctx context.Context, id, body string) error {
 	if h.readOnly {
 		return fmt.Errorf("%w: AddComment", ErrReadOnly)
 	}
@@ -559,7 +559,7 @@ func (h *HQ) AddComment(ctx context.Context, id, body string) error {
 }
 
 // Comments lists comments on an Issue-backed Project v2 item.
-func (h *HQ) Comments(ctx context.Context, id string) ([]Comment, error) {
+func (h *GHProjects) Comments(ctx context.Context, id string) ([]Comment, error) {
 	item, err := h.getItem(ctx, id)
 	if err != nil {
 		return nil, err
@@ -571,16 +571,16 @@ func (h *HQ) Comments(ctx context.Context, id string) ([]Comment, error) {
 }
 
 // GetMetadata returns ErrUnsupported.
-func (h *HQ) GetMetadata(context.Context, string, string) (string, error) {
-	return "", fmt.Errorf("%w: hq adapter does not support task metadata", ErrUnsupported)
+func (h *GHProjects) GetMetadata(context.Context, string, string) (string, error) {
+	return "", fmt.Errorf("%w: gh-projects adapter does not support task metadata", ErrUnsupported)
 }
 
 // SetMetadata returns ErrUnsupported.
-func (h *HQ) SetMetadata(context.Context, string, string, string) error {
-	return fmt.Errorf("%w: hq adapter does not support task metadata", ErrUnsupported)
+func (h *GHProjects) SetMetadata(context.Context, string, string, string) error {
+	return fmt.Errorf("%w: gh-projects adapter does not support task metadata", ErrUnsupported)
 }
 
-func (h *HQ) ensureProjectMeta(ctx context.Context) (*hqProjectMeta, error) {
+func (h *GHProjects) ensureProjectMeta(ctx context.Context) (*ghProjectsMeta, error) {
 	h.mu.Lock()
 	cached := h.meta
 	h.mu.Unlock()
@@ -601,7 +601,7 @@ func (h *HQ) ensureProjectMeta(ctx context.Context) (*hqProjectMeta, error) {
 	return meta, nil
 }
 
-func (h *HQ) fetchProjectMeta(ctx context.Context, ownerKind string) (*hqProjectMeta, error) {
+func (h *GHProjects) fetchProjectMeta(ctx context.Context, ownerKind string) (*ghProjectsMeta, error) {
 	query := fmt.Sprintf(`query($owner: String!, $number: Int!) {
 		%s(login: $owner) {
 			projectV2(number: $number) {
@@ -624,10 +624,10 @@ func (h *HQ) fetchProjectMeta(ctx context.Context, ownerKind string) (*hqProject
 			ID     string `json:"id"`
 			Fields struct {
 				Nodes []struct {
-					TypeName string          `json:"__typename"`
-					ID       string          `json:"id"`
-					Name     string          `json:"name"`
-					Options  []hqFieldOption `json:"options"`
+					TypeName string                  `json:"__typename"`
+					ID       string                  `json:"id"`
+					Name     string                  `json:"name"`
+					Options  []ghProjectsFieldOption `json:"options"`
 				} `json:"nodes"`
 			} `json:"fields"`
 		} `json:"projectV2"`
@@ -643,10 +643,10 @@ func (h *HQ) fetchProjectMeta(ctx context.Context, ownerKind string) (*hqProject
 		return nil, fmt.Errorf("%w: github project %s/#%d not found", ErrNotFound, h.owner, h.projectNumber)
 	}
 	proj := ownerNode.ProjectV2
-	meta := &hqProjectMeta{
+	meta := &ghProjectsMeta{
 		ProjectID:       proj.ID,
-		StatusOptions:   make(map[string]hqFieldOption),
-		PriorityOptions: make(map[string]hqFieldOption),
+		StatusOptions:   make(map[string]ghProjectsFieldOption),
+		PriorityOptions: make(map[string]ghProjectsFieldOption),
 	}
 	for _, f := range proj.Fields.Nodes {
 		switch {
@@ -665,7 +665,7 @@ func (h *HQ) fetchProjectMeta(ctx context.Context, ownerKind string) (*hqProject
 	return meta, nil
 }
 
-func (h *HQ) listItems(ctx context.Context) ([]hqItem, error) {
+func (h *GHProjects) listItems(ctx context.Context) ([]ghProjectsItem, error) {
 	meta, err := h.ensureProjectMeta(ctx)
 	if err != nil {
 		return nil, err
@@ -720,13 +720,13 @@ func (h *HQ) listItems(ctx context.Context) ([]hqItem, error) {
 		}
 	}`
 	var (
-		out   []hqItem
+		out   []ghProjectsItem
 		after *string
 	)
-	for pageNum := 0; pageNum < maxHQPages; pageNum++ {
+	for pageNum := 0; pageNum < maxGHProjectsPages; pageNum++ {
 		vars := map[string]any{
 			"projectId": meta.ProjectID,
-			"first":     hqPageLimit,
+			"first":     ghProjectsPageLimit,
 		}
 		if after != nil {
 			vars["after"] = *after
@@ -738,7 +738,7 @@ func (h *HQ) listItems(ctx context.Context) ([]hqItem, error) {
 						HasNextPage bool   `json:"hasNextPage"`
 						EndCursor   string `json:"endCursor"`
 					} `json:"pageInfo"`
-					Nodes []hqItem `json:"nodes"`
+					Nodes []ghProjectsItem `json:"nodes"`
 				} `json:"items"`
 			} `json:"node"`
 		}
@@ -756,14 +756,14 @@ func (h *HQ) listItems(ctx context.Context) ([]hqItem, error) {
 		after = &cursor
 	}
 	return nil, &AdapterError{
-		Category: "hq_api",
-		Cause:    fmt.Errorf("hq list exceeded maximum page count (%d)", maxHQPages),
+		Category: "gh_projects_api",
+		Cause:    fmt.Errorf("gh-projects list exceeded maximum page count (%d)", maxGHProjectsPages),
 	}
 }
 
-func (h *HQ) getItem(ctx context.Context, id string) (hqItem, error) {
+func (h *GHProjects) getItem(ctx context.Context, id string) (ghProjectsItem, error) {
 	if strings.TrimSpace(id) == "" {
-		return hqItem{}, fmt.Errorf("%w: task id is required", ErrInvalidConfig)
+		return ghProjectsItem{}, fmt.Errorf("%w: task id is required", ErrInvalidConfig)
 	}
 	const query = `query($id: ID!) {
 		node(id: $id) {
@@ -810,18 +810,18 @@ func (h *HQ) getItem(ctx context.Context, id string) (hqItem, error) {
 		}
 	}`
 	var resp struct {
-		Node *hqItem `json:"node"`
+		Node *ghProjectsItem `json:"node"`
 	}
 	if err := h.graphql(ctx, query, map[string]any{"id": id}, &resp); err != nil {
-		return hqItem{}, err
+		return ghProjectsItem{}, err
 	}
 	if resp.Node == nil || resp.Node.ID == "" {
-		return hqItem{}, fmt.Errorf("%w: project item %s not found", ErrNotFound, id)
+		return ghProjectsItem{}, fmt.Errorf("%w: project item %s not found", ErrNotFound, id)
 	}
 	return *resp.Node, nil
 }
 
-func (h *HQ) createRepoIssueItem(ctx context.Context, projectID string, input CreateInput) (string, error) {
+func (h *GHProjects) createRepoIssueItem(ctx context.Context, projectID string, input CreateInput) (string, error) {
 	endpoint := fmt.Sprintf("repos/%s/issues", h.repo)
 	payload := map[string]any{
 		"title": input.Title,
@@ -844,10 +844,10 @@ func (h *HQ) createRepoIssueItem(ctx context.Context, projectID string, input Cr
 		NodeID string `json:"node_id"`
 	}
 	if err := json.Unmarshal(out, &created); err != nil {
-		return "", &AdapterError{Category: "hq_response", Cause: err}
+		return "", &AdapterError{Category: "gh_projects_response", Cause: err}
 	}
 	if created.NodeID == "" {
-		return "", &AdapterError{Category: "hq_response", Cause: errors.New("created issue missing node_id")}
+		return "", &AdapterError{Category: "gh_projects_response", Cause: errors.New("created issue missing node_id")}
 	}
 	const addMutation = `mutation($projectId: ID!, $contentId: ID!) {
 		addProjectV2ItemById(input: {projectId: $projectId, contentId: $contentId}) {
@@ -870,7 +870,7 @@ func (h *HQ) createRepoIssueItem(ctx context.Context, projectID string, input Cr
 	return addResp.AddProjectV2ItemByID.Item.ID, nil
 }
 
-func (h *HQ) createDraftIssueItem(ctx context.Context, projectID string, input CreateInput) (string, error) {
+func (h *GHProjects) createDraftIssueItem(ctx context.Context, projectID string, input CreateInput) (string, error) {
 	const mutation = `mutation($projectId: ID!, $title: String!, $body: String) {
 		addProjectV2DraftIssue(input: {projectId: $projectId, title: $title, body: $body}) {
 			projectItem { id }
@@ -896,7 +896,7 @@ func (h *HQ) createDraftIssueItem(ctx context.Context, projectID string, input C
 	return resp.AddProjectV2DraftIssue.ProjectItem.ID, nil
 }
 
-func (h *HQ) updateItemContent(ctx context.Context, item hqItem, input UpdateInput) error {
+func (h *GHProjects) updateItemContent(ctx context.Context, item ghProjectsItem, input UpdateInput) error {
 	if item.Content == nil {
 		return nil
 	}
@@ -954,7 +954,7 @@ func (h *HQ) updateItemContent(ctx context.Context, item hqItem, input UpdateInp
 	return nil
 }
 
-func (h *HQ) updateIssueAssignees(ctx context.Context, item hqItem, assignee string) error {
+func (h *GHProjects) updateIssueAssignees(ctx context.Context, item ghProjectsItem, assignee string) error {
 	if item.Content == nil || item.Content.TypeName != "Issue" || item.Content.Repository == nil {
 		return nil
 	}
@@ -970,12 +970,12 @@ func (h *HQ) updateIssueAssignees(ctx context.Context, item hqItem, assignee str
 	return err
 }
 
-func (h *HQ) closeIssue(ctx context.Context, issueID string) error {
+func (h *GHProjects) closeIssue(ctx context.Context, issueID string) error {
 	const mutation = `mutation($id: ID!) { closeIssue(input: {issueId: $id}) { issue { id } } }`
 	return h.graphql(ctx, mutation, map[string]any{"id": issueID}, nil)
 }
 
-func (h *HQ) setStatusOption(ctx context.Context, meta *hqProjectMeta, itemID string, status Status) error {
+func (h *GHProjects) setStatusOption(ctx context.Context, meta *ghProjectsMeta, itemID string, status Status) error {
 	if meta.StatusFieldID == "" {
 		return nil
 	}
@@ -986,7 +986,7 @@ func (h *HQ) setStatusOption(ctx context.Context, meta *hqProjectMeta, itemID st
 	return h.setSingleSelectField(ctx, meta.ProjectID, itemID, meta.StatusFieldID, opt.ID)
 }
 
-func (h *HQ) setPriorityOption(ctx context.Context, meta *hqProjectMeta, itemID string, priority int) error {
+func (h *GHProjects) setPriorityOption(ctx context.Context, meta *ghProjectsMeta, itemID string, priority int) error {
 	if meta.PriorityFieldID == "" {
 		return nil
 	}
@@ -998,7 +998,7 @@ func (h *HQ) setPriorityOption(ctx context.Context, meta *hqProjectMeta, itemID 
 	return h.setSingleSelectField(ctx, meta.ProjectID, itemID, meta.PriorityFieldID, opt.ID)
 }
 
-func (h *HQ) setSingleSelectField(ctx context.Context, projectID, itemID, fieldID, optionID string) error {
+func (h *GHProjects) setSingleSelectField(ctx context.Context, projectID, itemID, fieldID, optionID string) error {
 	const mutation = `mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
 		updateProjectV2ItemFieldValue(input: {
 			projectId: $projectId,
@@ -1017,7 +1017,7 @@ func (h *HQ) setSingleSelectField(ctx context.Context, projectID, itemID, fieldI
 	}, nil)
 }
 
-func (h *HQ) resolveStatusOption(meta *hqProjectMeta, status Status) (hqFieldOption, bool) {
+func (h *GHProjects) resolveStatusOption(meta *ghProjectsMeta, status Status) (ghProjectsFieldOption, bool) {
 	var candidates []string
 	switch status {
 	case StatusOpen:
@@ -1038,10 +1038,10 @@ func (h *HQ) resolveStatusOption(meta *hqProjectMeta, status Status) (hqFieldOpt
 			return opt, true
 		}
 	}
-	return hqFieldOption{}, false
+	return ghProjectsFieldOption{}, false
 }
 
-func (h *HQ) addIssueComment(ctx context.Context, issueID, body string) error {
+func (h *GHProjects) addIssueComment(ctx context.Context, issueID, body string) error {
 	const mutation = `mutation($subjectId: ID!, $body: String!) {
 		addComment(input: {subjectId: $subjectId, body: $body}) {
 			commentEdge { node { id } }
@@ -1053,7 +1053,7 @@ func (h *HQ) addIssueComment(ctx context.Context, issueID, body string) error {
 	}, nil)
 }
 
-func (h *HQ) listIssueComments(ctx context.Context, itemID, issueID string) ([]Comment, error) {
+func (h *GHProjects) listIssueComments(ctx context.Context, itemID, issueID string) ([]Comment, error) {
 	const query = `query($id: ID!, $first: Int!, $after: String) {
 		node(id: $id) {
 			... on Issue {
@@ -1073,10 +1073,10 @@ func (h *HQ) listIssueComments(ctx context.Context, itemID, issueID string) ([]C
 		out   []Comment
 		after *string
 	)
-	for pageNum := 0; pageNum < maxHQPages; pageNum++ {
+	for pageNum := 0; pageNum < maxGHProjectsPages; pageNum++ {
 		vars := map[string]any{
 			"id":    issueID,
-			"first": hqPageLimit,
+			"first": ghProjectsPageLimit,
 		}
 		if after != nil {
 			vars["after"] = *after
@@ -1127,7 +1127,7 @@ func (h *HQ) listIssueComments(ctx context.Context, itemID, issueID string) ([]C
 	return out, nil
 }
 
-func (h *HQ) hydrateComments(ctx context.Context, tasks []Task, commentCounts map[string]int) error {
+func (h *GHProjects) hydrateComments(ctx context.Context, tasks []Task, commentCounts map[string]int) error {
 	for i := range tasks {
 		if commentCounts[tasks[i].ID] == 0 {
 			continue
@@ -1144,7 +1144,7 @@ func (h *HQ) hydrateComments(ctx context.Context, tasks []Task, commentCounts ma
 	return nil
 }
 
-func (h *HQ) itemToTask(item hqItem) Task {
+func (h *GHProjects) itemToTask(item ghProjectsItem) Task {
 	var (
 		rawStatus string
 		priority  int
@@ -1163,7 +1163,7 @@ func (h *HQ) itemToTask(item hqItem) Task {
 		}
 	}
 
-	status := h.mapHQStatus(rawStatus, item.Content)
+	status := h.mapGHProjectsStatus(rawStatus, item.Content)
 	t := Task{
 		ID:        item.ID,
 		Status:    status,
@@ -1193,7 +1193,7 @@ func (h *HQ) itemToTask(item hqItem) Task {
 	return t
 }
 
-func (h *HQ) mapHQStatus(raw string, content *hqItemContent) Status {
+func (h *GHProjects) mapGHProjectsStatus(raw string, content *ghProjectsItemContent) Status {
 	if content != nil && strings.EqualFold(content.State, "CLOSED") {
 		return StatusClosed
 	}
@@ -1207,21 +1207,21 @@ func (h *HQ) mapHQStatus(raw string, content *hqItemContent) Status {
 	return StatusOpen
 }
 
-func (h *HQ) graphql(ctx context.Context, query string, vars map[string]any, dst any) error {
-	reqBody, err := json.Marshal(hqGraphQLRequest{
+func (h *GHProjects) graphql(ctx context.Context, query string, vars map[string]any, dst any) error {
+	reqBody, err := json.Marshal(ghProjectsGraphQLRequest{
 		Query:     query,
 		Variables: vars,
 	})
 	if err != nil {
-		return &AdapterError{Category: "hq_request", Cause: err}
+		return &AdapterError{Category: "gh_projects_request", Cause: err}
 	}
 	out, err := h.runGH(ctx, []string{"api", "graphql", "--input", "-"}, reqBody)
 	if err != nil {
 		return err
 	}
-	var gqlResp hqGraphQLResponse
+	var gqlResp ghProjectsGraphQLResponse
 	if err := json.Unmarshal(out, &gqlResp); err != nil {
-		return &AdapterError{Category: "hq_response", Cause: err}
+		return &AdapterError{Category: "gh_projects_response", Cause: err}
 	}
 	if len(gqlResp.Errors) > 0 {
 		msg := gqlResp.Errors[0].Message
@@ -1229,18 +1229,18 @@ func (h *HQ) graphql(ctx context.Context, query string, vars map[string]any, dst
 			strings.Contains(strings.ToLower(msg), "could not resolve") {
 			return fmt.Errorf("%w: %s", ErrNotFound, msg)
 		}
-		return &AdapterError{Category: "hq_api", Cause: errors.New(msg)}
+		return &AdapterError{Category: "gh_projects_api", Cause: errors.New(msg)}
 	}
 	if dst == nil || len(bytes.TrimSpace(gqlResp.Data)) == 0 {
 		return nil
 	}
 	if err := json.Unmarshal(gqlResp.Data, dst); err != nil {
-		return &AdapterError{Category: "hq_response", Cause: err}
+		return &AdapterError{Category: "gh_projects_response", Cause: err}
 	}
 	return nil
 }
 
-func (h *HQ) runGH(ctx context.Context, args []string, stdin []byte) ([]byte, error) {
+func (h *GHProjects) runGH(ctx context.Context, args []string, stdin []byte) ([]byte, error) {
 	stdout, stderr, code, err := h.runner.Run(ctx, args, stdin)
 	if err != nil {
 		return nil, &AdapterError{Category: "gh_cli", Cause: err}
@@ -1265,7 +1265,7 @@ func (h *HQ) runGH(ctx context.Context, args []string, stdin []byte) ([]byte, er
 	return stdout, nil
 }
 
-func defaultHQStatusMap() map[string]Status {
+func defaultGHProjectsStatusMap() map[string]Status {
 	return map[string]Status{
 		"backlog":     StatusOpen,
 		"ready":       StatusOpen,

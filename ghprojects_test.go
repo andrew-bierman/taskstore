@@ -8,26 +8,26 @@ import (
 	"testing"
 )
 
-type fakeHQRunner struct {
+type fakeGHProjectsRunner struct {
 	calls []string
 	fn    func(args []string, stdin []byte) ([]byte, []byte, int, error)
 }
 
-func (f *fakeHQRunner) Run(_ context.Context, args []string, stdin []byte) ([]byte, []byte, int, error) {
+func (f *fakeGHProjectsRunner) Run(_ context.Context, args []string, stdin []byte) ([]byte, []byte, int, error) {
 	f.calls = append(f.calls, strings.Join(args, " "))
 	return f.fn(args, stdin)
 }
 
-func TestHQAdapterLifecycle(t *testing.T) {
+func TestGHProjectsAdapterLifecycle(t *testing.T) {
 	itemStatus := "Ready"
 	itemState := "OPEN"
-	itemTitle := "Ship hq adapter"
+	itemTitle := "Ship gh-projects adapter"
 	var comments []map[string]any
 
-	runner := &fakeHQRunner{}
+	runner := &fakeGHProjectsRunner{}
 	runner.fn = func(args []string, stdin []byte) ([]byte, []byte, int, error) {
 		if len(args) >= 2 && args[0] == "api" && args[1] == "graphql" {
-			var req hqGraphQLRequest
+			var req ghProjectsGraphQLRequest
 			if err := json.Unmarshal(stdin, &req); err != nil {
 				t.Fatalf("unmarshal graphql stdin: %v", err)
 			}
@@ -99,7 +99,7 @@ func TestHQAdapterLifecycle(t *testing.T) {
 											"id":         "I_1",
 											"number":     42,
 											"title":      itemTitle,
-											"body":       "Implement HQ",
+											"body":       "Implement gh-projects",
 											"state":      itemState,
 											"repository": map[string]any{"nameWithOwner": "andrew-bierman/taskstore"},
 											"assignees":  map[string]any{"nodes": []any{}},
@@ -157,7 +157,7 @@ func TestHQAdapterLifecycle(t *testing.T) {
 								"id":         "I_1",
 								"number":     42,
 								"title":      itemTitle,
-								"body":       "Implement HQ",
+								"body":       "Implement gh-projects",
 								"state":      itemState,
 								"repository": map[string]any{"nameWithOwner": "andrew-bierman/taskstore"},
 								"assignees":  map[string]any{"nodes": []map[string]any{{"login": "andrew-bierman"}}},
@@ -231,9 +231,9 @@ func TestHQAdapterLifecycle(t *testing.T) {
 
 	ctx := context.Background()
 	store, err := Open(Config{
-		Adapter: AdapterHQ,
+		Adapter: AdapterGHProjects,
 		Actor:   "andrew-bierman",
-		HQ: &HQConfig{
+		GHProjects: &GHProjectsConfig{
 			Owner:         "andrew-bierman",
 			ProjectNumber: 5,
 			Repo:          "andrew-bierman/taskstore",
@@ -267,7 +267,7 @@ func TestHQAdapterLifecycle(t *testing.T) {
 	}
 
 	prio := 0
-	created, err := store.Create(ctx, CreateInput{Title: "Ship hq adapter", Priority: &prio})
+	created, err := store.Create(ctx, CreateInput{Title: "Ship gh-projects adapter", Priority: &prio})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -313,28 +313,28 @@ func TestHQAdapterLifecycle(t *testing.T) {
 	}
 }
 
-func TestHQConfigAndReadOnly(t *testing.T) {
-	if _, err := NewHQ(Config{Adapter: AdapterHQ}); !errors.Is(err, ErrInvalidConfig) {
+func TestGHProjectsConfigAndReadOnly(t *testing.T) {
+	if _, err := NewGHProjects(Config{Adapter: AdapterGHProjects}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("missing owner err = %v, want ErrInvalidConfig", err)
 	}
-	if _, err := NewHQ(Config{Adapter: AdapterHQ, HQ: &HQConfig{Owner: "andrew-bierman"}}); !errors.Is(err, ErrInvalidConfig) {
+	if _, err := NewGHProjects(Config{Adapter: AdapterGHProjects, GHProjects: &GHProjectsConfig{Owner: "andrew-bierman"}}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("missing project_number err = %v, want ErrInvalidConfig", err)
 	}
-	if _, err := NewHQ(Config{Adapter: AdapterHQ, HQ: &HQConfig{Owner: "andrew-bierman", ProjectNumber: 5, Repo: "bad"}}); !errors.Is(err, ErrInvalidConfig) {
+	if _, err := NewGHProjects(Config{Adapter: AdapterGHProjects, GHProjects: &GHProjectsConfig{Owner: "andrew-bierman", ProjectNumber: 5, Repo: "bad"}}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("bad repo err = %v, want ErrInvalidConfig", err)
 	}
 
-	store, err := NewHQ(Config{
-		Adapter:  AdapterHQ,
+	store, err := NewGHProjects(Config{
+		Adapter:  AdapterGHProjects,
 		ReadOnly: true,
-		HQ: &HQConfig{
+		GHProjects: &GHProjectsConfig{
 			Owner:         "andrew-bierman",
 			ProjectNumber: 5,
-			Runner:        &fakeHQRunner{},
+			Runner:        &fakeGHProjectsRunner{},
 		},
 	})
 	if err != nil {
-		t.Fatalf("NewHQ ReadOnly: %v", err)
+		t.Fatalf("NewGHProjects ReadOnly: %v", err)
 	}
 	if _, err := store.Create(context.Background(), CreateInput{Title: "x"}); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("ReadOnly Create err = %v, want ErrReadOnly", err)
