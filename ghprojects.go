@@ -168,7 +168,7 @@ type ghProjectsGraphQLError struct {
 }
 
 type ghProjectsGraphQLResponse struct {
-	Data   json.RawMessage  `json:"data"`
+	Data   json.RawMessage          `json:"data"`
 	Errors []ghProjectsGraphQLError `json:"errors,omitempty"`
 }
 
@@ -624,9 +624,9 @@ func (h *GHProjects) fetchProjectMeta(ctx context.Context, ownerKind string) (*g
 			ID     string `json:"id"`
 			Fields struct {
 				Nodes []struct {
-					TypeName string          `json:"__typename"`
-					ID       string          `json:"id"`
-					Name     string          `json:"name"`
+					TypeName string                  `json:"__typename"`
+					ID       string                  `json:"id"`
+					Name     string                  `json:"name"`
 					Options  []ghProjectsFieldOption `json:"options"`
 				} `json:"nodes"`
 			} `json:"fields"`
