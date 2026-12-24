@@ -1,0 +1,946 @@
+package taskstore
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	defaultOmnigentURL       = "http://127.0.0.1:6767"
+	omnigentPageLimit        = 100
+	maxOmnigentPages         = 1000
+	omnigentMaxResponseBytes = DefaultMaxOutputBytes
+)
+
+// OmnigentConfig configures the Omnigent Factory HTTP tickets adapter.
+type OmnigentConfig struct {
+	// URL is the base origin of the Omnigent HTTP server (for example,
+	// "http://127.0.0.1:6767"). When empty, NewOmnigent falls back to
+	// OMNIGENT_URL and then "http://127.0.0.1:6767".
+	URL string `yaml:"url,omitempty" json:"url,omitempty"`
+	// ProjectID is the Omnigent project ID whose tickets are managed.
+	// When empty, NewOmnigent falls back to OMNIGENT_PROJECT_ID.
+	ProjectID string `yaml:"project_id,omitempty" json:"project_id,omitempty"`
+	// Token is an optional Bearer credential sent in the Authorization header.
+	// When empty, NewOmnigent falls back to OMNIGENT_TOKEN if set.
+	Token string `yaml:"token,omitempty" json:"token,omitempty"`
+	// Headers specifies optional extra static HTTP headers sent on every request.
+	Headers map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
+	// HTTPClient optionally overrides the *http.Client used by the adapter.
+	HTTPClient *http.Client `yaml:"-" json:"-"`
+}
+
+// Omnigent implements [TaskStore] against Omnigent's HTTP ticket API
+// (/v1/projects/{project_id}/tickets).
+type Omnigent struct {
+	baseURL        string
+	projectID      string
+	token          string
+	headers        map[string]string
+	client         *http.Client
+	actor          string
+	readOnly       bool
+	maxOutputBytes int64
+}
+
+var _ TaskStore = (*Omnigent)(nil)
+
+// NewOmnigent validates cfg and constructs an [Omnigent] adapter.
+func NewOmnigent(cfg Config) (*Omnigent, error) {
+	resolved := ResolveConfig(cfg)
+	env, err := newEnvPolicy(resolved)
+	if err != nil {
+		return nil, err
+	}
+	var oc OmnigentConfig
+	if resolved.Omnigent != nil {
+		oc = *resolved.Omnigent
+	}
+
+	rawURL := firstNonEmpty(oc.URL, env.getenv("OMNIGENT_URL"), defaultOmnigentURL)
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return nil, fmt.Errorf("%w: invalid omnigent url %q (expected http or https URL with host)", ErrInvalidConfig, rawURL)
+	}
+	baseURL := strings.TrimRight(parsed.String(), "/")
+
+	projectID := firstNonEmpty(oc.ProjectID, env.getenv("OMNIGENT_PROJECT_ID"))
+	if projectID == "" {
+		return nil, fmt.Errorf("%w: omnigent project_id is required", ErrInvalidConfig)
+	}
+	if strings.ContainsAny(projectID, "/?#") {
+		return nil, fmt.Errorf("%w: invalid omnigent project_id %q", ErrInvalidConfig, projectID)
+	}
+
+	token := firstNonEmpty(oc.Token, env.getenv("OMNIGENT_TOKEN"))
+	var headers map[string]string
+	if len(oc.Headers) > 0 {
+		headers = make(map[string]string, len(oc.Headers))
+		for k, v := range oc.Headers {
+			headers[k] = v
+		}
+	}
+
+	client := oc.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: resolved.Timeout}
+	}
+
+	maxBytes := int64(resolved.MaxOutputBytes)
+	if maxBytes <= 0 {
+		maxBytes = omnigentMaxResponseBytes
+	}
+
+	return &Omnigent{
+		baseURL:        baseURL,
+		projectID:      projectID,
+		token:          token,
+		headers:        headers,
+		client:         client,
+		actor:          strings.TrimSpace(resolved.Actor),
+		readOnly:       resolved.ReadOnly,
+		maxOutputBytes: maxBytes,
+	}, nil
+}
+
+type omnigentLabel struct {
+	Key        string `json:"key"`
+	Value      string `json:"value"`
+	IdentityID string `json:"identity_id,omitempty"`
+}
+
+type omnigentTicket struct {
+	ID           string          `json:"id"`
+	ProjectID    string          `json:"project_id"`
+	Number       int             `json:"number"`
+	Title        string          `json:"title"`
+	Description  string          `json:"description"`
+	StageID      string          `json:"stage_id"`
+	Labels       []omnigentLabel `json:"labels"`
+	RelatedIDs   []string        `json:"related_ids"`
+	LatestUpdate string          `json:"latest_update"`
+	RequestedBy  string          `json:"requested_by"`
+	OwnerID      string          `json:"owner_id"`
+	CommentCount int             `json:"comment_count"`
+	LastPosition int             `json:"last_position"`
+	CreatedAt    int64           `json:"created_at"`
+	UpdatedAt    int64           `json:"updated_at"`
+	CompletedAt  *int64          `json:"completed_at,omitempty"`
+	Ask          json.RawMessage `json:"ask,omitempty"`
+}
+
+type omnigentTicketList struct {
+	Object     string           `json:"object"`
+	Data       []omnigentTicket `json:"data"`
+	NextCursor *string          `json:"next_cursor,omitempty"`
+}
+
+type omnigentEvent struct {
+	ID        string          `json:"id"`
+	TicketID  string          `json:"ticket_id"`
+	Position  int             `json:"position"`
+	Kind      string          `json:"kind"`
+	UserID    string          `json:"user_id"`
+	SessionID *string         `json:"session_id,omitempty"`
+	Payload   json.RawMessage `json:"payload"`
+	CreatedAt int64           `json:"created_at"`
+}
+
+type omnigentEventList struct {
+	Object     string          `json:"object"`
+	Data       []omnigentEvent `json:"data"`
+	NextCursor *string         `json:"next_cursor,omitempty"`
+}
+
+type omnigentCreateRequest struct {
+	Title       string          `json:"title"`
+	Description string          `json:"description,omitempty"`
+	StageID     string          `json:"stage_id,omitempty"`
+	Labels      []omnigentLabel `json:"labels,omitempty"`
+	RelatedIDs  []string        `json:"related_ids,omitempty"`
+}
+
+type omnigentEditRequest struct {
+	Title        *string         `json:"title,omitempty"`
+	Description  *string         `json:"description,omitempty"`
+	StageID      *string         `json:"stage_id,omitempty"`
+	AddLabels    []omnigentLabel `json:"add_labels,omitempty"`
+	RemoveLabels []string        `json:"remove_labels,omitempty"`
+	RelatedIDs   *[]string       `json:"related_ids,omitempty"`
+	Comment      *string         `json:"comment,omitempty"`
+	Audience     *string         `json:"audience,omitempty"`
+	Final        bool            `json:"final,omitempty"`
+}
+
+type omnigentCommentRequest struct {
+	Text     string  `json:"text"`
+	Audience *string `json:"audience,omitempty"`
+	Final    bool    `json:"final,omitempty"`
+}
+
+type omnigentErrorResponse struct {
+	Error *struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// Capabilities probes the Omnigent project tickets summary endpoint and
+// reports supported features.
+func (o *Omnigent) Capabilities(ctx context.Context) (Capabilities, error) {
+	path := fmt.Sprintf("/v1/projects/%s/tickets/summary", url.PathEscape(o.projectID))
+	if err := o.doJSON(ctx, http.MethodGet, path, nil, nil); err != nil {
+		return Capabilities{}, err
+	}
+	return Capabilities{
+		RenameTask:    true,
+		MoveTask:      true,
+		MutableLabels: true,
+		Dependencies:  true,
+		ListComments:  true,
+	}, nil
+}
+
+// List returns tasks matching query from the Omnigent project.
+func (o *Omnigent) List(ctx context.Context, query ListQuery) ([]Task, error) {
+	tickets, err := o.listTickets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tasks := make([]Task, 0, len(tickets))
+	commentCounts := make(map[string]int, len(tickets))
+	for _, tk := range tickets {
+		tasks = append(tasks, omnigentTicketToTask(tk))
+		commentCounts[tk.ID] = tk.CommentCount
+	}
+	filtered := filterTasks(tasks, query)
+	if query.IncludeComments {
+		if err := o.hydrateComments(ctx, filtered, commentCounts); err != nil {
+			return nil, err
+		}
+	}
+	return filtered, nil
+}
+
+// Ready returns open, unblocked, non-deferred, unclaimed tasks matching query.
+func (o *Omnigent) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
+	tickets, err := o.listTickets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ready := make([]Task, 0, len(tickets))
+	commentCounts := make(map[string]int, len(tickets))
+	for _, tk := range tickets {
+		t := omnigentTicketToTask(tk)
+		if t.Status != StatusOpen || strings.TrimSpace(t.Assignee) != "" {
+			continue
+		}
+		ready = append(ready, t)
+		commentCounts[tk.ID] = tk.CommentCount
+	}
+	filtered := filterTasks(ready, query)
+	if query.IncludeComments {
+		if err := o.hydrateComments(ctx, filtered, commentCounts); err != nil {
+			return nil, err
+		}
+	}
+	return filtered, nil
+}
+
+// Get retrieves a single ticket by ID.
+func (o *Omnigent) Get(ctx context.Context, id string) (Task, error) {
+	if strings.TrimSpace(id) == "" {
+		return Task{}, fmt.Errorf("%w: ticket id is required", ErrInvalidConfig)
+	}
+	var tk omnigentTicket
+	path := fmt.Sprintf("/v1/projects/%s/tickets/%s", url.PathEscape(o.projectID), url.PathEscape(id))
+	if err := o.doJSON(ctx, http.MethodGet, path, nil, &tk); err != nil {
+		return Task{}, err
+	}
+	return omnigentTicketToTask(tk), nil
+}
+
+// Create creates a new ticket in the Omnigent project.
+func (o *Omnigent) Create(ctx context.Context, input CreateInput) (Task, error) {
+	if o.readOnly {
+		return Task{}, fmt.Errorf("%w: Create", ErrReadOnly)
+	}
+	if strings.TrimSpace(input.Title) == "" {
+		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
+	}
+	if len(input.Metadata) > 0 {
+		return Task{}, fmt.Errorf("%w: omnigent adapter does not support task metadata", ErrUnsupported)
+	}
+
+	req := omnigentCreateRequest{
+		Title:       input.Title,
+		Description: input.Description,
+		Labels:      encodeOmnigentLabels(input),
+	}
+	var created omnigentTicket
+	path := fmt.Sprintf("/v1/projects/%s/tickets", url.PathEscape(o.projectID))
+	if err := o.doJSON(ctx, http.MethodPost, path, req, &created); err != nil {
+		return Task{}, err
+	}
+	return omnigentTicketToTask(created), nil
+}
+
+// Update modifies mutable ticket fields via PATCH.
+func (o *Omnigent) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
+	if o.readOnly {
+		return Task{}, fmt.Errorf("%w: Update", ErrReadOnly)
+	}
+	if strings.TrimSpace(id) == "" {
+		return Task{}, fmt.Errorf("%w: ticket id is required", ErrInvalidConfig)
+	}
+	if input.Title == nil && input.Description == nil && input.Status == nil &&
+		input.Priority == nil && input.Assignee == nil && input.DeferUntil == nil && !input.ClearDefer {
+		return o.Get(ctx, id)
+	}
+	if input.Title != nil && strings.TrimSpace(*input.Title) == "" {
+		return Task{}, fmt.Errorf("%w: title must not be empty", ErrInvalidConfig)
+	}
+
+	req := omnigentEditRequest{
+		Title:       input.Title,
+		Description: input.Description,
+	}
+	if input.Status != nil {
+		stage, addLabels, removeLabels, err := omnigentStatusMutation(*input.Status)
+		if err != nil {
+			return Task{}, err
+		}
+		req.StageID = &stage
+		req.AddLabels = append(req.AddLabels, addLabels...)
+		req.RemoveLabels = append(req.RemoveLabels, removeLabels...)
+	}
+	if input.Priority != nil {
+		req.AddLabels = append(req.AddLabels, omnigentLabel{
+			Key:   "priority",
+			Value: formatPriority(*input.Priority),
+		})
+	}
+	if input.Assignee != nil {
+		if strings.TrimSpace(*input.Assignee) == "" {
+			req.RemoveLabels = append(req.RemoveLabels, "assignee")
+		} else {
+			req.AddLabels = append(req.AddLabels, omnigentLabel{
+				Key:   "assignee",
+				Value: strings.TrimSpace(*input.Assignee),
+			})
+		}
+	}
+	if input.ClearDefer {
+		req.RemoveLabels = append(req.RemoveLabels, "deferred")
+	} else if input.DeferUntil != nil {
+		req.AddLabels = append(req.AddLabels, omnigentLabel{
+			Key:   "deferred",
+			Value: input.DeferUntil.UTC().Format(time.RFC3339),
+		})
+	}
+
+	var updated omnigentTicket
+	path := fmt.Sprintf("/v1/projects/%s/tickets/%s", url.PathEscape(o.projectID), url.PathEscape(id))
+	if err := o.doJSON(ctx, http.MethodPatch, path, req, &updated); err != nil {
+		return Task{}, err
+	}
+	return omnigentTicketToTask(updated), nil
+}
+
+// Claim assigns and moves a ticket to in_progress for the configured actor.
+func (o *Omnigent) Claim(ctx context.Context, id string) (Task, error) {
+	if o.readOnly {
+		return Task{}, fmt.Errorf("%w: Claim", ErrReadOnly)
+	}
+	if o.actor == "" {
+		return Task{}, fmt.Errorf("%w: actor is required for Claim", ErrInvalidConfig)
+	}
+	cur, err := o.Get(ctx, id)
+	if err != nil {
+		return Task{}, err
+	}
+	if cur.Status == StatusClosed {
+		return Task{}, &LostRaceError{ID: id}
+	}
+	if cur.Assignee != "" && cur.Assignee != o.actor {
+		return Task{}, &LostRaceError{ID: id, Owner: cur.Assignee}
+	}
+	if cur.Status == StatusInProgress && cur.Assignee == o.actor {
+		return cur, nil
+	}
+	status := StatusInProgress
+	assignee := o.actor
+	return o.Update(ctx, id, UpdateInput{
+		Status:   &status,
+		Assignee: &assignee,
+	})
+}
+
+// Release relinquishes a claimed ticket back to open.
+func (o *Omnigent) Release(ctx context.Context, id string) error {
+	if o.readOnly {
+		return fmt.Errorf("%w: Release", ErrReadOnly)
+	}
+	if o.actor == "" {
+		return fmt.Errorf("%w: actor is required for Release", ErrInvalidConfig)
+	}
+	cur, err := o.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if cur.Assignee != o.actor {
+		return fmt.Errorf("%w: ticket %s is assigned to %q", ErrNotOwner, id, cur.Assignee)
+	}
+	status := StatusOpen
+	empty := ""
+	_, err = o.Update(ctx, id, UpdateInput{
+		Status:   &status,
+		Assignee: &empty,
+	})
+	return err
+}
+
+// Heartbeat verifies that the configured actor still holds the ticket claim.
+func (o *Omnigent) Heartbeat(ctx context.Context, id string) error {
+	if o.readOnly {
+		return fmt.Errorf("%w: Heartbeat", ErrReadOnly)
+	}
+	if o.actor == "" {
+		return fmt.Errorf("%w: actor is required for Heartbeat", ErrInvalidConfig)
+	}
+	cur, err := o.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if cur.Status != StatusInProgress || cur.Assignee != o.actor {
+		return fmt.Errorf("%w: ticket %s is not actively claimed by %q", ErrNotOwner, id, o.actor)
+	}
+	return nil
+}
+
+// Close moves a ticket to the done stage and optionally records a final comment.
+func (o *Omnigent) Close(ctx context.Context, id string, input CloseInput) error {
+	if o.readOnly {
+		return fmt.Errorf("%w: Close", ErrReadOnly)
+	}
+	if strings.TrimSpace(input.IfAssignee) != "" {
+		cur, err := o.Get(ctx, id)
+		if err != nil {
+			return err
+		}
+		if cur.Assignee != strings.TrimSpace(input.IfAssignee) {
+			return fmt.Errorf("%w: ticket %s assignee is %q, expected %q", ErrLostRace, id, cur.Assignee, input.IfAssignee)
+		}
+	}
+	doneStage := "done"
+	req := omnigentEditRequest{
+		StageID: &doneStage,
+	}
+	if reason := strings.TrimSpace(input.Reason); reason != "" {
+		req.Comment = &reason
+		req.Final = true
+	}
+	path := fmt.Sprintf("/v1/projects/%s/tickets/%s", url.PathEscape(o.projectID), url.PathEscape(id))
+	return o.doJSON(ctx, http.MethodPatch, path, req, nil)
+}
+
+// AddDependency records dependsOnID in the ticket's related_ids list.
+func (o *Omnigent) AddDependency(ctx context.Context, id, dependsOnID string) error {
+	if o.readOnly {
+		return fmt.Errorf("%w: AddDependency", ErrReadOnly)
+	}
+	if strings.TrimSpace(dependsOnID) == "" {
+		return fmt.Errorf("%w: dependsOnID is required", ErrInvalidConfig)
+	}
+	cur, err := o.getRaw(ctx, id)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(cur.RelatedIDs, dependsOnID) {
+		return nil
+	}
+	next := append(slices.Clone(cur.RelatedIDs), dependsOnID)
+	path := fmt.Sprintf("/v1/projects/%s/tickets/%s", url.PathEscape(o.projectID), url.PathEscape(id))
+	return o.doJSON(ctx, http.MethodPatch, path, omnigentEditRequest{RelatedIDs: &next}, nil)
+}
+
+// RemoveDependency removes dependsOnID from the ticket's related_ids list.
+func (o *Omnigent) RemoveDependency(ctx context.Context, id, dependsOnID string) error {
+	if o.readOnly {
+		return fmt.Errorf("%w: RemoveDependency", ErrReadOnly)
+	}
+	cur, err := o.getRaw(ctx, id)
+	if err != nil {
+		return err
+	}
+	next := make([]string, 0, len(cur.RelatedIDs))
+	removed := false
+	for _, rel := range cur.RelatedIDs {
+		if rel == dependsOnID {
+			removed = true
+			continue
+		}
+		next = append(next, rel)
+	}
+	if !removed {
+		return nil
+	}
+	path := fmt.Sprintf("/v1/projects/%s/tickets/%s", url.PathEscape(o.projectID), url.PathEscape(id))
+	return o.doJSON(ctx, http.MethodPatch, path, omnigentEditRequest{RelatedIDs: &next}, nil)
+}
+
+// Dependencies returns the ticket's related_ids as DependencyRef entries.
+func (o *Omnigent) Dependencies(ctx context.Context, id string) ([]DependencyRef, error) {
+	cur, err := o.getRaw(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	deps := make([]DependencyRef, 0, len(cur.RelatedIDs))
+	for _, rel := range cur.RelatedIDs {
+		deps = append(deps, DependencyRef{ID: rel, Type: "related"})
+	}
+	return deps, nil
+}
+
+// AddLabel attaches a label to the ticket. Labels in "key=value" form set
+// key and value; plain labels set key with an empty value.
+func (o *Omnigent) AddLabel(ctx context.Context, id, label string) error {
+	if o.readOnly {
+		return fmt.Errorf("%w: AddLabel", ErrReadOnly)
+	}
+	lbl, ok := parseOmnigentLabel(label)
+	if !ok {
+		return fmt.Errorf("%w: label must not be empty", ErrInvalidConfig)
+	}
+	path := fmt.Sprintf("/v1/projects/%s/tickets/%s", url.PathEscape(o.projectID), url.PathEscape(id))
+	return o.doJSON(ctx, http.MethodPatch, path, omnigentEditRequest{
+		AddLabels: []omnigentLabel{lbl},
+	}, nil)
+}
+
+// RemoveLabel detaches a label key from the ticket.
+func (o *Omnigent) RemoveLabel(ctx context.Context, id, label string) error {
+	if o.readOnly {
+		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
+	}
+	lbl, ok := parseOmnigentLabel(label)
+	if !ok {
+		return fmt.Errorf("%w: label must not be empty", ErrInvalidConfig)
+	}
+	path := fmt.Sprintf("/v1/projects/%s/tickets/%s", url.PathEscape(o.projectID), url.PathEscape(id))
+	return o.doJSON(ctx, http.MethodPatch, path, omnigentEditRequest{
+		RemoveLabels: []string{lbl.Key},
+	}, nil)
+}
+
+// AddComment posts a comment to the ticket.
+func (o *Omnigent) AddComment(ctx context.Context, id, body string) error {
+	if o.readOnly {
+		return fmt.Errorf("%w: AddComment", ErrReadOnly)
+	}
+	if strings.TrimSpace(body) == "" {
+		return fmt.Errorf("%w: comment body must not be empty", ErrInvalidConfig)
+	}
+	path := fmt.Sprintf("/v1/projects/%s/tickets/%s/comments", url.PathEscape(o.projectID), url.PathEscape(id))
+	return o.doJSON(ctx, http.MethodPost, path, omnigentCommentRequest{Text: body}, nil)
+}
+
+// Comments returns comment events from the ticket's /events stream.
+func (o *Omnigent) Comments(ctx context.Context, id string) ([]Comment, error) {
+	var (
+		comments []Comment
+		after    string
+	)
+	for pageNum := 0; pageNum < maxOmnigentPages; pageNum++ {
+		q := url.Values{}
+		q.Set("limit", strconv.Itoa(omnigentPageLimit))
+		if after != "" {
+			q.Set("after", after)
+		}
+		path := fmt.Sprintf("/v1/projects/%s/tickets/%s/events?%s",
+			url.PathEscape(o.projectID), url.PathEscape(id), q.Encode())
+		var page omnigentEventList
+		if err := o.doJSON(ctx, http.MethodGet, path, nil, &page); err != nil {
+			return nil, err
+		}
+		for _, ev := range page.Data {
+			if ev.Kind != "comment" {
+				continue
+			}
+			var payload struct {
+				Text string `json:"text"`
+			}
+			if len(ev.Payload) > 0 {
+				_ = json.Unmarshal(ev.Payload, &payload)
+			}
+			comments = append(comments, Comment{
+				ID:        ev.ID,
+				IssueID:   ev.TicketID,
+				Author:    ev.UserID,
+				Body:      payload.Text,
+				CreatedAt: unixSecondsPtr(ev.CreatedAt),
+			})
+		}
+		if page.NextCursor == nil || *page.NextCursor == "" || *page.NextCursor == after {
+			return comments, nil
+		}
+		after = *page.NextCursor
+	}
+	return nil, &AdapterError{
+		Category: "omnigent_api",
+		Cause:    fmt.Errorf("omnigent events exceeded maximum page count (%d)", maxOmnigentPages),
+	}
+}
+
+// GetMetadata returns ErrUnsupported because Omnigent tickets have no arbitrary metadata map.
+func (o *Omnigent) GetMetadata(context.Context, string, string) (string, error) {
+	return "", fmt.Errorf("%w: omnigent adapter does not support task metadata", ErrUnsupported)
+}
+
+// SetMetadata returns ErrUnsupported because Omnigent tickets have no arbitrary metadata map.
+func (o *Omnigent) SetMetadata(context.Context, string, string, string) error {
+	return fmt.Errorf("%w: omnigent adapter does not support task metadata", ErrUnsupported)
+}
+
+func (o *Omnigent) getRaw(ctx context.Context, id string) (omnigentTicket, error) {
+	if strings.TrimSpace(id) == "" {
+		return omnigentTicket{}, fmt.Errorf("%w: ticket id is required", ErrInvalidConfig)
+	}
+	var tk omnigentTicket
+	path := fmt.Sprintf("/v1/projects/%s/tickets/%s", url.PathEscape(o.projectID), url.PathEscape(id))
+	if err := o.doJSON(ctx, http.MethodGet, path, nil, &tk); err != nil {
+		return omnigentTicket{}, err
+	}
+	return tk, nil
+}
+
+func (o *Omnigent) listTickets(ctx context.Context) ([]omnigentTicket, error) {
+	var (
+		out   []omnigentTicket
+		seen  = make(map[string]struct{})
+		after string
+	)
+	for pageNum := 0; pageNum < maxOmnigentPages; pageNum++ {
+		q := url.Values{}
+		q.Set("limit", strconv.Itoa(omnigentPageLimit))
+		if after != "" {
+			q.Set("after", after)
+		}
+		path := fmt.Sprintf("/v1/projects/%s/tickets?%s", url.PathEscape(o.projectID), q.Encode())
+		var page omnigentTicketList
+		if err := o.doJSON(ctx, http.MethodGet, path, nil, &page); err != nil {
+			return nil, err
+		}
+		for _, tk := range page.Data {
+			if _, dup := seen[tk.ID]; dup {
+				continue
+			}
+			seen[tk.ID] = struct{}{}
+			out = append(out, tk)
+		}
+		if page.NextCursor == nil || *page.NextCursor == "" || *page.NextCursor == after {
+			return out, nil
+		}
+		after = *page.NextCursor
+	}
+	return nil, &AdapterError{
+		Category: "omnigent_api",
+		Cause:    fmt.Errorf("omnigent list exceeded maximum page count (%d)", maxOmnigentPages),
+	}
+}
+
+func (o *Omnigent) hydrateComments(ctx context.Context, tasks []Task, commentCounts map[string]int) error {
+	for i := range tasks {
+		if commentCounts[tasks[i].ID] == 0 {
+			continue
+		}
+		comments, err := o.Comments(ctx, tasks[i].ID)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			return err
+		}
+		tasks[i].Comments = comments
+	}
+	return nil
+}
+
+func (o *Omnigent) doJSON(ctx context.Context, method, path string, reqBody any, dst any) error {
+	var bodyReader io.Reader
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return &AdapterError{Category: "omnigent_request", Cause: err}
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, o.baseURL+path, bodyReader)
+	if err != nil {
+		return &AdapterError{Category: "omnigent_request", Cause: err}
+	}
+	req.Header.Set("Accept", "application/json")
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if o.token != "" {
+		req.Header.Set("Authorization", "Bearer "+o.token)
+	}
+	for k, v := range o.headers {
+		req.Header.Set(k, v)
+	}
+
+	resp, err := o.client.Do(req)
+	if err != nil {
+		return &AdapterError{Category: "omnigent_request", Cause: err}
+	}
+	defer resp.Body.Close()
+
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, o.maxOutputBytes+1))
+	if err != nil {
+		return &AdapterError{Category: "omnigent_response", Cause: err}
+	}
+	if int64(len(rawResp)) > o.maxOutputBytes {
+		return fmt.Errorf("%w: omnigent response exceeds %d bytes", ErrOutputLimit, o.maxOutputBytes)
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return mapOmnigentHTTPError(resp.StatusCode, rawResp)
+	}
+	if dst == nil || len(bytes.TrimSpace(rawResp)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(rawResp, dst); err != nil {
+		return &AdapterError{Category: "omnigent_response", Cause: err}
+	}
+	return nil
+}
+
+func mapOmnigentHTTPError(status int, body []byte) error {
+	var errResp omnigentErrorResponse
+	_ = json.Unmarshal(body, &errResp)
+
+	msg := strings.TrimSpace(errResp.Detail)
+	code := ""
+	if errResp.Error != nil {
+		code = strings.TrimSpace(errResp.Error.Code)
+		if m := strings.TrimSpace(errResp.Error.Message); m != "" {
+			msg = m
+		}
+	}
+	if msg == "" {
+		msg = strings.TrimSpace(string(body))
+	}
+	if msg == "" {
+		msg = http.StatusText(status)
+	}
+
+	switch status {
+	case http.StatusNotFound:
+		return fmt.Errorf("%w: %s", ErrNotFound, msg)
+	case http.StatusConflict:
+		return fmt.Errorf("%w: %s", ErrLostRace, msg)
+	case http.StatusForbidden:
+		return fmt.Errorf("%w: %s", ErrNotOwner, msg)
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		if code == "not_found" {
+			return fmt.Errorf("%w: %s", ErrNotFound, msg)
+		}
+		return &AdapterError{Category: "omnigent_api", Cause: fmt.Errorf("HTTP %d: %s", status, msg)}
+	default:
+		return &AdapterError{Category: "omnigent_api", Cause: fmt.Errorf("HTTP %d: %s", status, msg)}
+	}
+}
+
+func omnigentTicketToTask(tk omnigentTicket) Task {
+	status := mapOmnigentStage(tk.StageID, tk.Labels, hasOmnigentAsk(tk.Ask))
+	var (
+		taskType string
+		assignee string
+		priority int
+		labels   []string
+		deferAt  *time.Time
+	)
+	for _, lbl := range tk.Labels {
+		switch lbl.Key {
+		case "kind":
+			taskType = lbl.Value
+		case "assignee":
+			assignee = lbl.Value
+		case "priority":
+			if p, ok := parsePriorityValue(lbl.Value); ok {
+				priority = p
+			}
+		case "deferred":
+			if lbl.Value != "" {
+				deferAt = parseFlexibleTime(lbl.Value)
+			}
+		case "blocked", "needs-human":
+			// Reflected in normalized Status.
+		default:
+			if lbl.Value != "" {
+				labels = append(labels, lbl.Key+"="+lbl.Value)
+			} else if lbl.Key != "" {
+				labels = append(labels, lbl.Key)
+			}
+		}
+	}
+	var blockedBy []DependencyRef
+	for _, rel := range tk.RelatedIDs {
+		blockedBy = append(blockedBy, DependencyRef{ID: rel, Type: "related"})
+	}
+	return Task{
+		ID:          tk.ID,
+		Title:       tk.Title,
+		Description: tk.Description,
+		Notes:       tk.LatestUpdate,
+		Status:      status,
+		State:       tk.StageID,
+		Type:        taskType,
+		Priority:    priority,
+		Assignee:    assignee,
+		Owner:       tk.OwnerID,
+		Labels:      labels,
+		BlockedBy:   blockedBy,
+		CreatedAt:   unixSecondsPtr(tk.CreatedAt),
+		UpdatedAt:   unixSecondsPtr(tk.UpdatedAt),
+		ClosedAt:    unixSecondsPtrPtr(tk.CompletedAt),
+		DeferUntil:  deferAt,
+	}
+}
+
+func mapOmnigentStage(stageID string, labels []omnigentLabel, hasAsk bool) Status {
+	norm := strings.ToLower(strings.TrimSpace(stageID))
+	switch norm {
+	case "done", "completed", "closed", "cancelled", "canceled":
+		return StatusClosed
+	case "in_progress", "working":
+		if hasAsk || hasOmnigentLabel(labels, "needs-human") {
+			return StatusNeedsHuman
+		}
+		if hasOmnigentLabel(labels, "blocked") {
+			return StatusBlocked
+		}
+		return StatusInProgress
+	case "review", "in_review", "needs_human", "needs-human":
+		return StatusNeedsHuman
+	case "blocked":
+		return StatusBlocked
+	case "deferred":
+		return StatusDeferred
+	default:
+		if hasAsk || hasOmnigentLabel(labels, "needs-human") {
+			return StatusNeedsHuman
+		}
+		if hasOmnigentLabel(labels, "blocked") {
+			return StatusBlocked
+		}
+		if hasOmnigentLabel(labels, "deferred") {
+			return StatusDeferred
+		}
+		return StatusOpen
+	}
+}
+
+func omnigentStatusMutation(status Status) (stageID string, addLabels []omnigentLabel, removeLabels []string, err error) {
+	switch status {
+	case StatusOpen:
+		return "open", nil, []string{"blocked", "needs-human", "deferred"}, nil
+	case StatusInProgress:
+		return "in_progress", nil, []string{"blocked", "needs-human", "deferred"}, nil
+	case StatusNeedsHuman:
+		return "review", nil, []string{"blocked", "deferred"}, nil
+	case StatusBlocked:
+		return "open", []omnigentLabel{{Key: "blocked", Value: ""}}, []string{"deferred"}, nil
+	case StatusDeferred:
+		return "open", []omnigentLabel{{Key: "deferred", Value: ""}}, []string{"blocked"}, nil
+	case StatusClosed:
+		return "done", nil, []string{"blocked", "needs-human", "deferred"}, nil
+	default:
+		return "", nil, nil, fmt.Errorf("%w: unsupported omnigent status %q", ErrInvalidConfig, status)
+	}
+}
+
+func encodeOmnigentLabels(input CreateInput) []omnigentLabel {
+	var labels []omnigentLabel
+	if t := strings.TrimSpace(input.Type); t != "" {
+		labels = append(labels, omnigentLabel{Key: "kind", Value: t})
+	}
+	if a := strings.TrimSpace(input.Assignee); a != "" {
+		labels = append(labels, omnigentLabel{Key: "assignee", Value: a})
+	}
+	if input.Priority != nil {
+		labels = append(labels, omnigentLabel{Key: "priority", Value: formatPriority(*input.Priority)})
+	}
+	for _, raw := range input.Labels {
+		if lbl, ok := parseOmnigentLabel(raw); ok {
+			labels = append(labels, lbl)
+		}
+	}
+	return labels
+}
+
+func parseOmnigentLabel(raw string) (omnigentLabel, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return omnigentLabel{}, false
+	}
+	if k, v, ok := strings.Cut(trimmed, "="); ok {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			return omnigentLabel{}, false
+		}
+		return omnigentLabel{Key: k, Value: strings.TrimSpace(v)}, true
+	}
+	return omnigentLabel{Key: trimmed, Value: ""}, true
+}
+
+func hasOmnigentLabel(labels []omnigentLabel, key string) bool {
+	for _, lbl := range labels {
+		if strings.EqualFold(lbl.Key, key) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasOmnigentAsk(ask json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(ask)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func parsePriorityValue(v string) (int, bool) {
+	s := strings.TrimSpace(strings.ToUpper(v))
+	s = strings.TrimPrefix(s, "P")
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+func unixSecondsPtr(sec int64) *time.Time {
+	if sec <= 0 {
+		return nil
+	}
+	t := time.Unix(sec, 0).UTC()
+	return &t
+}
+
+func unixSecondsPtrPtr(sec *int64) *time.Time {
+	if sec == nil {
+		return nil
+	}
+	return unixSecondsPtr(*sec)
+}

@@ -75,6 +75,8 @@ Two core invariants keep adapters predictable:
 | `bd-dolt` | classic Beads (`bd`), Dolt | `bd ... --json` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes\* | Local Dolt\* |
 | `tk` | `wedow/ticket` (`tk`), Markdown+YAML | `tk ...` | No | No | No | No | No | Yes | Yes | Yes\* | Yes |
 | `board` | `@vercel/board` (`0.87.1`): Vercel Board, Boardwalk (`boardwalk-cf`), `board-beads`, `local()` | HTTP (`net/http`) or direct `BoardBackend` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No\* | No |
+| `omnigent` | Omnigent Factory (`/v1/projects/{id}/tickets`) | HTTP (`net/http`) | No | No | Yes | No | Yes | Yes | Yes | No\* | No |
+| `hq` | GitHub Projects v2 (`gh` GraphQL + repo issues) | `gh api` | No | No | Yes | No | Yes | No | Yes | No\* | No |
 | `command` | Any executable (protocol v1) | JSON over stdin/stdout | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | No\* | No\* | No\* | Dynamic\* |
 
 \* `BulkComments` indicates whether `List(ctx, ListQuery{IncludeComments: true})`
@@ -211,7 +213,7 @@ block (an omitted `adapter` defaults to `br-sqlite`, and `timeout` defaults to
 
 ```yaml
 task_store:
-  adapter: br-sqlite # br-sqlite (default) | bd-dolt | tk | board | command
+  adapter: br-sqlite # br-sqlite (default) | bd-dolt | tk | board | omnigent | hq | command
   path: /path/to/repo
   actor: worker-1
   timeout: 30s

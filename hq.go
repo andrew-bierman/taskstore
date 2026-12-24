@@ -1,0 +1,1287 @@
+package taskstore
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+const (
+	defaultHQBinary        = "gh"
+	defaultHQStatusField   = "Status"
+	defaultHQPriorityField = "Priority"
+	hqPageLimit            = 100
+	maxHQPages             = 100
+)
+
+// hqRunner abstracts subprocess execution for the GitHub Projects v2 (hq) adapter.
+type hqRunner interface {
+	Run(ctx context.Context, args []string, stdin []byte) ([]byte, []byte, int, error)
+}
+
+type ghCLIRunner struct {
+	bin  string
+	opts subprocessOptions
+}
+
+func (r *ghCLIRunner) Run(ctx context.Context, args []string, stdin []byte) ([]byte, []byte, int, error) {
+	return runSubprocessWithOptions(ctx, r.opts, r.bin, args, stdin)
+}
+
+// HQConfig configures the GitHub Projects v2 (hq) adapter.
+//
+// Authentication is delegated entirely to the gh CLI (for example via keyring
+// or GH_TOKEN in the process environment); HQConfig never stores tokens.
+type HQConfig struct {
+	// Owner is the GitHub user or organization login owning the project
+	// (for example, "andrew-bierman"). Falls back to GH_PROJECT_OWNER.
+	Owner string `yaml:"owner,omitempty" json:"owner,omitempty"`
+	// ProjectNumber is the GitHub Projects v2 number (for example, 5).
+	ProjectNumber int `yaml:"project_number,omitempty" json:"project_number,omitempty"`
+	// Repo is the optional default "owner/repo" slug used when creating
+	// repository issues (for example, "andrew-bierman/taskstore"). When empty,
+	// Create creates a DraftIssue directly on the project.
+	Repo string `yaml:"repo,omitempty" json:"repo,omitempty"`
+	// StatusField overrides the single-select field name used for task status
+	// (defaults to "Status").
+	StatusField string `yaml:"status_field,omitempty" json:"status_field,omitempty"`
+	// PriorityField overrides the single-select field name used for task
+	// priority (defaults to "Priority").
+	PriorityField string `yaml:"priority_field,omitempty" json:"priority_field,omitempty"`
+	// StatusMap optionally overrides or extends the mapping from Project v2
+	// Status option names (case-insensitive) to normalized [Status] values.
+	StatusMap map[string]Status `yaml:"status_map,omitempty" json:"status_map,omitempty"`
+	// Runner optionally overrides gh CLI execution for testing.
+	Runner hqRunner `yaml:"-" json:"-"`
+}
+
+// HQ implements [TaskStore] against a GitHub Projects v2 board (such as
+// Project #5 "hq") via the gh CLI's GraphQL and REST APIs.
+type HQ struct {
+	owner         string
+	projectNumber int
+	repo          string
+	statusField   string
+	priorityField string
+	statusMap     map[string]Status
+	runner        hqRunner
+	actor         string
+	readOnly      bool
+
+	mu   sync.Mutex
+	meta *hqProjectMeta
+}
+
+var _ TaskStore = (*HQ)(nil)
+
+// NewHQ validates cfg and constructs an [HQ] adapter.
+func NewHQ(cfg Config) (*HQ, error) {
+	resolved := ResolveConfig(cfg)
+	env, err := newEnvPolicy(resolved)
+	if err != nil {
+		return nil, err
+	}
+	var hc HQConfig
+	if resolved.HQ != nil {
+		hc = *resolved.HQ
+	}
+
+	owner := firstNonEmpty(hc.Owner, env.getenv("GH_PROJECT_OWNER"))
+	if owner == "" {
+		return nil, fmt.Errorf("%w: hq owner is required", ErrInvalidConfig)
+	}
+	if strings.ContainsAny(owner, "/?# \t\n") {
+		return nil, fmt.Errorf("%w: invalid hq owner %q", ErrInvalidConfig, owner)
+	}
+	if hc.ProjectNumber <= 0 {
+		return nil, fmt.Errorf("%w: hq project_number must be > 0", ErrInvalidConfig)
+	}
+	repo := strings.TrimSpace(hc.Repo)
+	if repo != "" {
+		parts := strings.Split(repo, "/")
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			return nil, fmt.Errorf("%w: invalid hq repo %q (expected owner/repo)", ErrInvalidConfig, repo)
+		}
+	}
+
+	statusField := firstNonEmpty(hc.StatusField, defaultHQStatusField)
+	priorityField := firstNonEmpty(hc.PriorityField, defaultHQPriorityField)
+
+	statusMap := defaultHQStatusMap()
+	for k, v := range hc.StatusMap {
+		statusMap[strings.ToLower(strings.TrimSpace(k))] = v
+	}
+
+	runner := hc.Runner
+	if runner == nil {
+		bin := firstNonEmpty(resolved.Binary, defaultHQBinary)
+		runner = &ghCLIRunner{
+			bin: bin,
+			opts: subprocessOptions{
+				dir:            resolved.Path,
+				env:            env,
+				maxOutputBytes: resolved.MaxOutputBytes,
+				timeout:        resolved.Timeout,
+			},
+		}
+	}
+
+	return &HQ{
+		owner:         owner,
+		projectNumber: hc.ProjectNumber,
+		repo:          repo,
+		statusField:   statusField,
+		priorityField: priorityField,
+		statusMap:     statusMap,
+		runner:        runner,
+		actor:         strings.TrimSpace(resolved.Actor),
+		readOnly:      resolved.ReadOnly,
+	}, nil
+}
+
+type hqFieldOption struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type hqProjectMeta struct {
+	ProjectID       string
+	StatusFieldID   string
+	StatusOptions   map[string]hqFieldOption // lowercase name -> option
+	PriorityFieldID string
+	PriorityOptions map[string]hqFieldOption // lowercase name -> option
+}
+
+type hqGraphQLRequest struct {
+	Query     string         `json:"query"`
+	Variables map[string]any `json:"variables,omitempty"`
+}
+
+type hqGraphQLError struct {
+	Message string `json:"message"`
+	Type    string `json:"type,omitempty"`
+}
+
+type hqGraphQLResponse struct {
+	Data   json.RawMessage  `json:"data"`
+	Errors []hqGraphQLError `json:"errors,omitempty"`
+}
+
+type hqItem struct {
+	ID          string `json:"id"`
+	Type        string `json:"type"`
+	CreatedAt   string `json:"createdAt"`
+	UpdatedAt   string `json:"updatedAt"`
+	FieldValues struct {
+		Nodes []struct {
+			Name     string `json:"name"`
+			OptionID string `json:"optionId"`
+			Field    *struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"field"`
+		} `json:"nodes"`
+	} `json:"fieldValues"`
+	Content *hqItemContent `json:"content"`
+}
+
+type hqItemContent struct {
+	TypeName   string `json:"__typename"`
+	ID         string `json:"id"`
+	Number     int    `json:"number"`
+	Title      string `json:"title"`
+	Body       string `json:"body"`
+	State      string `json:"state"`
+	CreatedAt  string `json:"createdAt"`
+	UpdatedAt  string `json:"updatedAt"`
+	ClosedAt   string `json:"closedAt"`
+	Repository *struct {
+		NameWithOwner string `json:"nameWithOwner"`
+	} `json:"repository"`
+	Assignees struct {
+		Nodes []struct {
+			Login string `json:"login"`
+		} `json:"nodes"`
+	} `json:"assignees"`
+	Labels struct {
+		Nodes []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"nodes"`
+	} `json:"labels"`
+	Comments struct {
+		TotalCount int `json:"totalCount"`
+	} `json:"comments"`
+}
+
+// Capabilities probes the GitHub Project v2 board and caches its field metadata.
+func (h *HQ) Capabilities(ctx context.Context) (Capabilities, error) {
+	if _, err := h.ensureProjectMeta(ctx); err != nil {
+		return Capabilities{}, err
+	}
+	return Capabilities{
+		RenameTask:    true,
+		MoveTask:      true,
+		MutableLabels: true,
+		ListComments:  true,
+	}, nil
+}
+
+// List returns tasks matching query from the GitHub Project v2 board.
+func (h *HQ) List(ctx context.Context, query ListQuery) ([]Task, error) {
+	items, err := h.listItems(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tasks := make([]Task, 0, len(items))
+	commentCounts := make(map[string]int, len(items))
+	for _, item := range items {
+		t := h.itemToTask(item)
+		tasks = append(tasks, t)
+		if item.Content != nil {
+			commentCounts[item.ID] = item.Content.Comments.TotalCount
+		}
+	}
+	filtered := filterTasks(tasks, query)
+	if query.IncludeComments {
+		if err := h.hydrateComments(ctx, filtered, commentCounts); err != nil {
+			return nil, err
+		}
+	}
+	return filtered, nil
+}
+
+// Ready returns open, unblocked, non-deferred, unclaimed tasks matching query.
+func (h *HQ) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
+	items, err := h.listItems(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ready := make([]Task, 0, len(items))
+	commentCounts := make(map[string]int, len(items))
+	for _, item := range items {
+		t := h.itemToTask(item)
+		if t.Status != StatusOpen || strings.TrimSpace(t.Assignee) != "" {
+			continue
+		}
+		ready = append(ready, t)
+		if item.Content != nil {
+			commentCounts[item.ID] = item.Content.Comments.TotalCount
+		}
+	}
+	filtered := filterTasks(ready, query)
+	if query.IncludeComments {
+		if err := h.hydrateComments(ctx, filtered, commentCounts); err != nil {
+			return nil, err
+		}
+	}
+	return filtered, nil
+}
+
+// Get retrieves a single Project v2 item by its node ID.
+func (h *HQ) Get(ctx context.Context, id string) (Task, error) {
+	item, err := h.getItem(ctx, id)
+	if err != nil {
+		return Task{}, err
+	}
+	return h.itemToTask(item), nil
+}
+
+// Create creates a new issue in HQConfig.Repo (or a DraftIssue when Repo is empty)
+// and adds it to the Project v2 board.
+func (h *HQ) Create(ctx context.Context, input CreateInput) (Task, error) {
+	if h.readOnly {
+		return Task{}, fmt.Errorf("%w: Create", ErrReadOnly)
+	}
+	if strings.TrimSpace(input.Title) == "" {
+		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
+	}
+	if len(input.Metadata) > 0 {
+		return Task{}, fmt.Errorf("%w: hq adapter does not support task metadata", ErrUnsupported)
+	}
+
+	meta, err := h.ensureProjectMeta(ctx)
+	if err != nil {
+		return Task{}, err
+	}
+
+	var itemID string
+	if h.repo != "" {
+		itemID, err = h.createRepoIssueItem(ctx, meta.ProjectID, input)
+	} else {
+		itemID, err = h.createDraftIssueItem(ctx, meta.ProjectID, input)
+	}
+	if err != nil {
+		return Task{}, err
+	}
+
+	if err := h.setStatusOption(ctx, meta, itemID, StatusOpen); err != nil {
+		return Task{}, err
+	}
+	if input.Priority != nil {
+		if err := h.setPriorityOption(ctx, meta, itemID, *input.Priority); err != nil {
+			return Task{}, err
+		}
+	}
+	return h.Get(ctx, itemID)
+}
+
+// Update modifies mutable fields on a Project v2 item and its underlying issue.
+func (h *HQ) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
+	if h.readOnly {
+		return Task{}, fmt.Errorf("%w: Update", ErrReadOnly)
+	}
+	if strings.TrimSpace(id) == "" {
+		return Task{}, fmt.Errorf("%w: task id is required", ErrInvalidConfig)
+	}
+	if input.Title == nil && input.Description == nil && input.Status == nil &&
+		input.Priority == nil && input.Assignee == nil && input.DeferUntil == nil && !input.ClearDefer {
+		return h.Get(ctx, id)
+	}
+	if input.Title != nil && strings.TrimSpace(*input.Title) == "" {
+		return Task{}, fmt.Errorf("%w: title must not be empty", ErrInvalidConfig)
+	}
+
+	meta, err := h.ensureProjectMeta(ctx)
+	if err != nil {
+		return Task{}, err
+	}
+	item, err := h.getItem(ctx, id)
+	if err != nil {
+		return Task{}, err
+	}
+
+	if input.Title != nil || input.Description != nil || input.Status != nil {
+		if err := h.updateItemContent(ctx, item, input); err != nil {
+			return Task{}, err
+		}
+	}
+	if input.Status != nil {
+		if err := h.setStatusOption(ctx, meta, id, *input.Status); err != nil {
+			return Task{}, err
+		}
+	}
+	if input.Priority != nil {
+		if err := h.setPriorityOption(ctx, meta, id, *input.Priority); err != nil {
+			return Task{}, err
+		}
+	}
+	if input.Assignee != nil {
+		if err := h.updateIssueAssignees(ctx, item, strings.TrimSpace(*input.Assignee)); err != nil {
+			return Task{}, err
+		}
+	}
+	return h.Get(ctx, id)
+}
+
+// Claim transitions an item to In progress for the configured actor.
+func (h *HQ) Claim(ctx context.Context, id string) (Task, error) {
+	if h.readOnly {
+		return Task{}, fmt.Errorf("%w: Claim", ErrReadOnly)
+	}
+	if h.actor == "" {
+		return Task{}, fmt.Errorf("%w: actor is required for Claim", ErrInvalidConfig)
+	}
+	cur, err := h.Get(ctx, id)
+	if err != nil {
+		return Task{}, err
+	}
+	if cur.Status == StatusClosed {
+		return Task{}, &LostRaceError{ID: id}
+	}
+	if cur.Assignee != "" && cur.Assignee != h.actor {
+		return Task{}, &LostRaceError{ID: id, Owner: cur.Assignee}
+	}
+	if cur.Status == StatusInProgress && cur.Assignee == h.actor {
+		return cur, nil
+	}
+	status := StatusInProgress
+	assignee := h.actor
+	return h.Update(ctx, id, UpdateInput{
+		Status:   &status,
+		Assignee: &assignee,
+	})
+}
+
+// Release transitions a claimed item back to open.
+func (h *HQ) Release(ctx context.Context, id string) error {
+	if h.readOnly {
+		return fmt.Errorf("%w: Release", ErrReadOnly)
+	}
+	if h.actor == "" {
+		return fmt.Errorf("%w: actor is required for Release", ErrInvalidConfig)
+	}
+	cur, err := h.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if cur.Assignee != h.actor {
+		return fmt.Errorf("%w: task %s is assigned to %q", ErrNotOwner, id, cur.Assignee)
+	}
+	status := StatusOpen
+	empty := ""
+	_, err = h.Update(ctx, id, UpdateInput{
+		Status:   &status,
+		Assignee: &empty,
+	})
+	return err
+}
+
+// Heartbeat verifies that the configured actor still holds the claim.
+func (h *HQ) Heartbeat(ctx context.Context, id string) error {
+	if h.readOnly {
+		return fmt.Errorf("%w: Heartbeat", ErrReadOnly)
+	}
+	if h.actor == "" {
+		return fmt.Errorf("%w: actor is required for Heartbeat", ErrInvalidConfig)
+	}
+	cur, err := h.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if cur.Status != StatusInProgress || cur.Assignee != h.actor {
+		return fmt.Errorf("%w: task %s is not actively claimed by %q", ErrNotOwner, id, h.actor)
+	}
+	return nil
+}
+
+// Close marks an item Done and closes its underlying GitHub issue when present.
+func (h *HQ) Close(ctx context.Context, id string, input CloseInput) error {
+	if h.readOnly {
+		return fmt.Errorf("%w: Close", ErrReadOnly)
+	}
+	item, err := h.getItem(ctx, id)
+	if err != nil {
+		return err
+	}
+	cur := h.itemToTask(item)
+	if strings.TrimSpace(input.IfAssignee) != "" && cur.Assignee != strings.TrimSpace(input.IfAssignee) {
+		return fmt.Errorf("%w: task %s assignee is %q, expected %q", ErrLostRace, id, cur.Assignee, input.IfAssignee)
+	}
+	meta, err := h.ensureProjectMeta(ctx)
+	if err != nil {
+		return err
+	}
+	if reason := strings.TrimSpace(input.Reason); reason != "" && item.Content != nil && item.Content.TypeName == "Issue" {
+		if err := h.addIssueComment(ctx, item.Content.ID, reason); err != nil {
+			return err
+		}
+	}
+	if item.Content != nil && item.Content.TypeName == "Issue" && strings.ToUpper(item.Content.State) != "CLOSED" {
+		if err := h.closeIssue(ctx, item.Content.ID); err != nil {
+			return err
+		}
+	}
+	return h.setStatusOption(ctx, meta, id, StatusClosed)
+}
+
+// AddDependency returns ErrUnsupported because GitHub Projects v2 does not expose
+// a native blocking dependency edge API through taskstore.
+func (h *HQ) AddDependency(context.Context, string, string) error {
+	return fmt.Errorf("%w: hq adapter does not support dependencies", ErrUnsupported)
+}
+
+// RemoveDependency returns ErrUnsupported.
+func (h *HQ) RemoveDependency(context.Context, string, string) error {
+	return fmt.Errorf("%w: hq adapter does not support dependencies", ErrUnsupported)
+}
+
+// Dependencies returns ErrUnsupported.
+func (h *HQ) Dependencies(context.Context, string) ([]DependencyRef, error) {
+	return nil, fmt.Errorf("%w: hq adapter does not support dependencies", ErrUnsupported)
+}
+
+// AddLabel attaches a label to an Issue-backed Project v2 item.
+func (h *HQ) AddLabel(ctx context.Context, id, label string) error {
+	if h.readOnly {
+		return fmt.Errorf("%w: AddLabel", ErrReadOnly)
+	}
+	name := strings.TrimSpace(label)
+	if name == "" {
+		return fmt.Errorf("%w: label must not be empty", ErrInvalidConfig)
+	}
+	item, err := h.getItem(ctx, id)
+	if err != nil {
+		return err
+	}
+	if item.Content == nil || item.Content.TypeName != "Issue" || item.Content.Repository == nil {
+		return fmt.Errorf("%w: labels are only supported on repository issue items", ErrUnsupported)
+	}
+	endpoint := fmt.Sprintf("repos/%s/issues/%d/labels", item.Content.Repository.NameWithOwner, item.Content.Number)
+	body, _ := json.Marshal(map[string][]string{"labels": {name}})
+	_, err = h.runGH(ctx, []string{"api", endpoint, "--method", "POST", "--input", "-"}, body)
+	return err
+}
+
+// RemoveLabel removes a label from an Issue-backed Project v2 item.
+func (h *HQ) RemoveLabel(ctx context.Context, id, label string) error {
+	if h.readOnly {
+		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
+	}
+	name := strings.TrimSpace(label)
+	if name == "" {
+		return fmt.Errorf("%w: label must not be empty", ErrInvalidConfig)
+	}
+	item, err := h.getItem(ctx, id)
+	if err != nil {
+		return err
+	}
+	if item.Content == nil || item.Content.TypeName != "Issue" || item.Content.Repository == nil {
+		return fmt.Errorf("%w: labels are only supported on repository issue items", ErrUnsupported)
+	}
+	endpoint := fmt.Sprintf("repos/%s/issues/%d/labels/%s",
+		item.Content.Repository.NameWithOwner, item.Content.Number, name)
+	_, err = h.runGH(ctx, []string{"api", endpoint, "--method", "DELETE"}, nil)
+	return err
+}
+
+// AddComment posts a comment on an Issue-backed Project v2 item.
+func (h *HQ) AddComment(ctx context.Context, id, body string) error {
+	if h.readOnly {
+		return fmt.Errorf("%w: AddComment", ErrReadOnly)
+	}
+	if strings.TrimSpace(body) == "" {
+		return fmt.Errorf("%w: comment body must not be empty", ErrInvalidConfig)
+	}
+	item, err := h.getItem(ctx, id)
+	if err != nil {
+		return err
+	}
+	if item.Content == nil || item.Content.TypeName != "Issue" {
+		return fmt.Errorf("%w: comments are only supported on repository issue items", ErrUnsupported)
+	}
+	return h.addIssueComment(ctx, item.Content.ID, body)
+}
+
+// Comments lists comments on an Issue-backed Project v2 item.
+func (h *HQ) Comments(ctx context.Context, id string) ([]Comment, error) {
+	item, err := h.getItem(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if item.Content == nil || item.Content.TypeName != "Issue" {
+		return nil, fmt.Errorf("%w: comments are only supported on repository issue items", ErrUnsupported)
+	}
+	return h.listIssueComments(ctx, id, item.Content.ID)
+}
+
+// GetMetadata returns ErrUnsupported.
+func (h *HQ) GetMetadata(context.Context, string, string) (string, error) {
+	return "", fmt.Errorf("%w: hq adapter does not support task metadata", ErrUnsupported)
+}
+
+// SetMetadata returns ErrUnsupported.
+func (h *HQ) SetMetadata(context.Context, string, string, string) error {
+	return fmt.Errorf("%w: hq adapter does not support task metadata", ErrUnsupported)
+}
+
+func (h *HQ) ensureProjectMeta(ctx context.Context) (*hqProjectMeta, error) {
+	h.mu.Lock()
+	cached := h.meta
+	h.mu.Unlock()
+	if cached != nil {
+		return cached, nil
+	}
+
+	meta, err := h.fetchProjectMeta(ctx, "user")
+	if err != nil && errors.Is(err, ErrNotFound) {
+		meta, err = h.fetchProjectMeta(ctx, "organization")
+	}
+	if err != nil {
+		return nil, err
+	}
+	h.mu.Lock()
+	h.meta = meta
+	h.mu.Unlock()
+	return meta, nil
+}
+
+func (h *HQ) fetchProjectMeta(ctx context.Context, ownerKind string) (*hqProjectMeta, error) {
+	query := fmt.Sprintf(`query($owner: String!, $number: Int!) {
+		%s(login: $owner) {
+			projectV2(number: $number) {
+				id
+				fields(first: 50) {
+					nodes {
+						__typename
+						... on ProjectV2SingleSelectField {
+							id
+							name
+							options { id name }
+						}
+					}
+				}
+			}
+		}
+	}`, ownerKind)
+	var respData map[string]*struct {
+		ProjectV2 *struct {
+			ID     string `json:"id"`
+			Fields struct {
+				Nodes []struct {
+					TypeName string          `json:"__typename"`
+					ID       string          `json:"id"`
+					Name     string          `json:"name"`
+					Options  []hqFieldOption `json:"options"`
+				} `json:"nodes"`
+			} `json:"fields"`
+		} `json:"projectV2"`
+	}
+	if err := h.graphql(ctx, query, map[string]any{
+		"owner":  h.owner,
+		"number": h.projectNumber,
+	}, &respData); err != nil {
+		return nil, err
+	}
+	ownerNode := respData[ownerKind]
+	if ownerNode == nil || ownerNode.ProjectV2 == nil {
+		return nil, fmt.Errorf("%w: github project %s/#%d not found", ErrNotFound, h.owner, h.projectNumber)
+	}
+	proj := ownerNode.ProjectV2
+	meta := &hqProjectMeta{
+		ProjectID:       proj.ID,
+		StatusOptions:   make(map[string]hqFieldOption),
+		PriorityOptions: make(map[string]hqFieldOption),
+	}
+	for _, f := range proj.Fields.Nodes {
+		switch {
+		case strings.EqualFold(f.Name, h.statusField):
+			meta.StatusFieldID = f.ID
+			for _, opt := range f.Options {
+				meta.StatusOptions[strings.ToLower(strings.TrimSpace(opt.Name))] = opt
+			}
+		case strings.EqualFold(f.Name, h.priorityField):
+			meta.PriorityFieldID = f.ID
+			for _, opt := range f.Options {
+				meta.PriorityOptions[strings.ToLower(strings.TrimSpace(opt.Name))] = opt
+			}
+		}
+	}
+	return meta, nil
+}
+
+func (h *HQ) listItems(ctx context.Context) ([]hqItem, error) {
+	meta, err := h.ensureProjectMeta(ctx)
+	if err != nil {
+		return nil, err
+	}
+	const query = `query($projectId: ID!, $first: Int!, $after: String) {
+		node(id: $projectId) {
+			... on ProjectV2 {
+				items(first: $first, after: $after) {
+					pageInfo { hasNextPage endCursor }
+					nodes {
+						id
+						type
+						createdAt
+						updatedAt
+						fieldValues(first: 20) {
+							nodes {
+								... on ProjectV2ItemFieldSingleSelectValue {
+									name
+									optionId
+									field { ... on ProjectV2FieldCommon { id name } }
+								}
+							}
+						}
+						content {
+							__typename
+							... on Issue {
+								id
+								number
+								title
+								body
+								state
+								createdAt
+								updatedAt
+								closedAt
+								repository { nameWithOwner }
+								assignees(first: 10) { nodes { login } }
+								labels(first: 20) { nodes { id name } }
+								comments { totalCount }
+							}
+							... on DraftIssue {
+								id
+								title
+								body
+								createdAt
+								updatedAt
+								assignees(first: 10) { nodes { login } }
+							}
+						}
+					}
+				}
+			}
+		}
+	}`
+	var (
+		out   []hqItem
+		after *string
+	)
+	for pageNum := 0; pageNum < maxHQPages; pageNum++ {
+		vars := map[string]any{
+			"projectId": meta.ProjectID,
+			"first":     hqPageLimit,
+		}
+		if after != nil {
+			vars["after"] = *after
+		}
+		var resp struct {
+			Node *struct {
+				Items struct {
+					PageInfo struct {
+						HasNextPage bool   `json:"hasNextPage"`
+						EndCursor   string `json:"endCursor"`
+					} `json:"pageInfo"`
+					Nodes []hqItem `json:"nodes"`
+				} `json:"items"`
+			} `json:"node"`
+		}
+		if err := h.graphql(ctx, query, vars, &resp); err != nil {
+			return nil, err
+		}
+		if resp.Node == nil {
+			return nil, fmt.Errorf("%w: github project %s not found", ErrNotFound, meta.ProjectID)
+		}
+		out = append(out, resp.Node.Items.Nodes...)
+		if !resp.Node.Items.PageInfo.HasNextPage || resp.Node.Items.PageInfo.EndCursor == "" {
+			return out, nil
+		}
+		cursor := resp.Node.Items.PageInfo.EndCursor
+		after = &cursor
+	}
+	return nil, &AdapterError{
+		Category: "hq_api",
+		Cause:    fmt.Errorf("hq list exceeded maximum page count (%d)", maxHQPages),
+	}
+}
+
+func (h *HQ) getItem(ctx context.Context, id string) (hqItem, error) {
+	if strings.TrimSpace(id) == "" {
+		return hqItem{}, fmt.Errorf("%w: task id is required", ErrInvalidConfig)
+	}
+	const query = `query($id: ID!) {
+		node(id: $id) {
+			... on ProjectV2Item {
+				id
+				type
+				createdAt
+				updatedAt
+				fieldValues(first: 20) {
+					nodes {
+						... on ProjectV2ItemFieldSingleSelectValue {
+							name
+							optionId
+							field { ... on ProjectV2FieldCommon { id name } }
+						}
+					}
+				}
+				content {
+					__typename
+					... on Issue {
+						id
+						number
+						title
+						body
+						state
+						createdAt
+						updatedAt
+						closedAt
+						repository { nameWithOwner }
+						assignees(first: 10) { nodes { login } }
+						labels(first: 20) { nodes { id name } }
+						comments { totalCount }
+					}
+					... on DraftIssue {
+						id
+						title
+						body
+						createdAt
+						updatedAt
+						assignees(first: 10) { nodes { login } }
+					}
+				}
+			}
+		}
+	}`
+	var resp struct {
+		Node *hqItem `json:"node"`
+	}
+	if err := h.graphql(ctx, query, map[string]any{"id": id}, &resp); err != nil {
+		return hqItem{}, err
+	}
+	if resp.Node == nil || resp.Node.ID == "" {
+		return hqItem{}, fmt.Errorf("%w: project item %s not found", ErrNotFound, id)
+	}
+	return *resp.Node, nil
+}
+
+func (h *HQ) createRepoIssueItem(ctx context.Context, projectID string, input CreateInput) (string, error) {
+	endpoint := fmt.Sprintf("repos/%s/issues", h.repo)
+	payload := map[string]any{
+		"title": input.Title,
+	}
+	if input.Description != "" {
+		payload["body"] = input.Description
+	}
+	if len(input.Labels) > 0 {
+		payload["labels"] = input.Labels
+	}
+	if strings.TrimSpace(input.Assignee) != "" {
+		payload["assignees"] = []string{strings.TrimSpace(input.Assignee)}
+	}
+	body, _ := json.Marshal(payload)
+	out, err := h.runGH(ctx, []string{"api", endpoint, "--method", "POST", "--input", "-"}, body)
+	if err != nil {
+		return "", err
+	}
+	var created struct {
+		NodeID string `json:"node_id"`
+	}
+	if err := json.Unmarshal(out, &created); err != nil {
+		return "", &AdapterError{Category: "hq_response", Cause: err}
+	}
+	if created.NodeID == "" {
+		return "", &AdapterError{Category: "hq_response", Cause: errors.New("created issue missing node_id")}
+	}
+	const addMutation = `mutation($projectId: ID!, $contentId: ID!) {
+		addProjectV2ItemById(input: {projectId: $projectId, contentId: $contentId}) {
+			item { id }
+		}
+	}`
+	var addResp struct {
+		AddProjectV2ItemByID struct {
+			Item struct {
+				ID string `json:"id"`
+			} `json:"item"`
+		} `json:"addProjectV2ItemById"`
+	}
+	if err := h.graphql(ctx, addMutation, map[string]any{
+		"projectId": projectID,
+		"contentId": created.NodeID,
+	}, &addResp); err != nil {
+		return "", err
+	}
+	return addResp.AddProjectV2ItemByID.Item.ID, nil
+}
+
+func (h *HQ) createDraftIssueItem(ctx context.Context, projectID string, input CreateInput) (string, error) {
+	const mutation = `mutation($projectId: ID!, $title: String!, $body: String) {
+		addProjectV2DraftIssue(input: {projectId: $projectId, title: $title, body: $body}) {
+			projectItem { id }
+		}
+	}`
+	vars := map[string]any{
+		"projectId": projectID,
+		"title":     input.Title,
+	}
+	if input.Description != "" {
+		vars["body"] = input.Description
+	}
+	var resp struct {
+		AddProjectV2DraftIssue struct {
+			ProjectItem struct {
+				ID string `json:"id"`
+			} `json:"projectItem"`
+		} `json:"addProjectV2DraftIssue"`
+	}
+	if err := h.graphql(ctx, mutation, vars, &resp); err != nil {
+		return "", err
+	}
+	return resp.AddProjectV2DraftIssue.ProjectItem.ID, nil
+}
+
+func (h *HQ) updateItemContent(ctx context.Context, item hqItem, input UpdateInput) error {
+	if item.Content == nil {
+		return nil
+	}
+	switch item.Content.TypeName {
+	case "Issue":
+		if input.Title != nil || input.Description != nil {
+			const mutation = `mutation($id: ID!, $title: String, $body: String) {
+				updateIssue(input: {id: $id, title: $title, body: $body}) {
+					issue { id }
+				}
+			}`
+			vars := map[string]any{"id": item.Content.ID}
+			if input.Title != nil {
+				vars["title"] = *input.Title
+			}
+			if input.Description != nil {
+				vars["body"] = *input.Description
+			}
+			if err := h.graphql(ctx, mutation, vars, nil); err != nil {
+				return err
+			}
+		}
+		if input.Status != nil {
+			isClosed := strings.EqualFold(item.Content.State, "CLOSED")
+			if *input.Status == StatusClosed && !isClosed {
+				return h.closeIssue(ctx, item.Content.ID)
+			}
+			if *input.Status != StatusClosed && isClosed {
+				const reopen = `mutation($id: ID!) { reopenIssue(input: {issueId: $id}) { issue { id } } }`
+				return h.graphql(ctx, reopen, map[string]any{"id": item.Content.ID}, nil)
+			}
+		}
+	case "DraftIssue":
+		if input.Title != nil || input.Description != nil {
+			const mutation = `mutation($id: ID!, $title: String!, $body: String) {
+				updateProjectV2DraftIssue(input: {draftIssueId: $id, title: $title, body: $body}) {
+					draftIssue { id }
+				}
+			}`
+			title := item.Content.Title
+			if input.Title != nil {
+				title = *input.Title
+			}
+			body := item.Content.Body
+			if input.Description != nil {
+				body = *input.Description
+			}
+			return h.graphql(ctx, mutation, map[string]any{
+				"id":    item.Content.ID,
+				"title": title,
+				"body":  body,
+			}, nil)
+		}
+	}
+	return nil
+}
+
+func (h *HQ) updateIssueAssignees(ctx context.Context, item hqItem, assignee string) error {
+	if item.Content == nil || item.Content.TypeName != "Issue" || item.Content.Repository == nil {
+		return nil
+	}
+	endpoint := fmt.Sprintf("repos/%s/issues/%d", item.Content.Repository.NameWithOwner, item.Content.Number)
+	var assignees []string
+	if assignee != "" {
+		assignees = []string{assignee}
+	} else {
+		assignees = []string{}
+	}
+	body, _ := json.Marshal(map[string][]string{"assignees": assignees})
+	_, err := h.runGH(ctx, []string{"api", endpoint, "--method", "PATCH", "--input", "-"}, body)
+	return err
+}
+
+func (h *HQ) closeIssue(ctx context.Context, issueID string) error {
+	const mutation = `mutation($id: ID!) { closeIssue(input: {issueId: $id}) { issue { id } } }`
+	return h.graphql(ctx, mutation, map[string]any{"id": issueID}, nil)
+}
+
+func (h *HQ) setStatusOption(ctx context.Context, meta *hqProjectMeta, itemID string, status Status) error {
+	if meta.StatusFieldID == "" {
+		return nil
+	}
+	opt, ok := h.resolveStatusOption(meta, status)
+	if !ok {
+		return fmt.Errorf("%w: no project status option for %q", ErrInvalidConfig, status)
+	}
+	return h.setSingleSelectField(ctx, meta.ProjectID, itemID, meta.StatusFieldID, opt.ID)
+}
+
+func (h *HQ) setPriorityOption(ctx context.Context, meta *hqProjectMeta, itemID string, priority int) error {
+	if meta.PriorityFieldID == "" {
+		return nil
+	}
+	key := strings.ToLower(formatPriority(priority))
+	opt, ok := meta.PriorityOptions[key]
+	if !ok {
+		return nil
+	}
+	return h.setSingleSelectField(ctx, meta.ProjectID, itemID, meta.PriorityFieldID, opt.ID)
+}
+
+func (h *HQ) setSingleSelectField(ctx context.Context, projectID, itemID, fieldID, optionID string) error {
+	const mutation = `mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
+		updateProjectV2ItemFieldValue(input: {
+			projectId: $projectId,
+			itemId: $itemId,
+			fieldId: $fieldId,
+			value: {singleSelectOptionId: $optionId}
+		}) {
+			projectV2Item { id }
+		}
+	}`
+	return h.graphql(ctx, mutation, map[string]any{
+		"projectId": projectID,
+		"itemId":    itemID,
+		"fieldId":   fieldID,
+		"optionId":  optionID,
+	}, nil)
+}
+
+func (h *HQ) resolveStatusOption(meta *hqProjectMeta, status Status) (hqFieldOption, bool) {
+	var candidates []string
+	switch status {
+	case StatusOpen:
+		candidates = []string{"ready", "todo", "open", "backlog"}
+	case StatusInProgress:
+		candidates = []string{"in progress", "in_progress", "working"}
+	case StatusNeedsHuman:
+		candidates = []string{"in review", "review", "needs human", "needs-human"}
+	case StatusBlocked:
+		candidates = []string{"blocked"}
+	case StatusDeferred:
+		candidates = []string{"backlog", "deferred"}
+	case StatusClosed:
+		candidates = []string{"done", "closed", "completed"}
+	}
+	for _, c := range candidates {
+		if opt, ok := meta.StatusOptions[c]; ok {
+			return opt, true
+		}
+	}
+	return hqFieldOption{}, false
+}
+
+func (h *HQ) addIssueComment(ctx context.Context, issueID, body string) error {
+	const mutation = `mutation($subjectId: ID!, $body: String!) {
+		addComment(input: {subjectId: $subjectId, body: $body}) {
+			commentEdge { node { id } }
+		}
+	}`
+	return h.graphql(ctx, mutation, map[string]any{
+		"subjectId": issueID,
+		"body":      body,
+	}, nil)
+}
+
+func (h *HQ) listIssueComments(ctx context.Context, itemID, issueID string) ([]Comment, error) {
+	const query = `query($id: ID!, $first: Int!, $after: String) {
+		node(id: $id) {
+			... on Issue {
+				comments(first: $first, after: $after) {
+					pageInfo { hasNextPage endCursor }
+					nodes {
+						id
+						body
+						createdAt
+						author { login }
+					}
+				}
+			}
+		}
+	}`
+	var (
+		out   []Comment
+		after *string
+	)
+	for pageNum := 0; pageNum < maxHQPages; pageNum++ {
+		vars := map[string]any{
+			"id":    issueID,
+			"first": hqPageLimit,
+		}
+		if after != nil {
+			vars["after"] = *after
+		}
+		var resp struct {
+			Node *struct {
+				Comments struct {
+					PageInfo struct {
+						HasNextPage bool   `json:"hasNextPage"`
+						EndCursor   string `json:"endCursor"`
+					} `json:"pageInfo"`
+					Nodes []struct {
+						ID        string `json:"id"`
+						Body      string `json:"body"`
+						CreatedAt string `json:"createdAt"`
+						Author    *struct {
+							Login string `json:"login"`
+						} `json:"author"`
+					} `json:"nodes"`
+				} `json:"comments"`
+			} `json:"node"`
+		}
+		if err := h.graphql(ctx, query, vars, &resp); err != nil {
+			return nil, err
+		}
+		if resp.Node == nil {
+			return out, nil
+		}
+		for _, c := range resp.Node.Comments.Nodes {
+			author := ""
+			if c.Author != nil {
+				author = c.Author.Login
+			}
+			out = append(out, Comment{
+				ID:        c.ID,
+				IssueID:   itemID,
+				Author:    author,
+				Body:      c.Body,
+				CreatedAt: parseFlexibleTime(c.CreatedAt),
+			})
+		}
+		if !resp.Node.Comments.PageInfo.HasNextPage || resp.Node.Comments.PageInfo.EndCursor == "" {
+			return out, nil
+		}
+		cursor := resp.Node.Comments.PageInfo.EndCursor
+		after = &cursor
+	}
+	return out, nil
+}
+
+func (h *HQ) hydrateComments(ctx context.Context, tasks []Task, commentCounts map[string]int) error {
+	for i := range tasks {
+		if commentCounts[tasks[i].ID] == 0 {
+			continue
+		}
+		comments, err := h.Comments(ctx, tasks[i].ID)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrUnsupported) {
+				continue
+			}
+			return err
+		}
+		tasks[i].Comments = comments
+	}
+	return nil
+}
+
+func (h *HQ) itemToTask(item hqItem) Task {
+	var (
+		rawStatus string
+		priority  int
+	)
+	for _, fv := range item.FieldValues.Nodes {
+		if fv.Field == nil {
+			continue
+		}
+		switch {
+		case strings.EqualFold(fv.Field.Name, h.statusField):
+			rawStatus = fv.Name
+		case strings.EqualFold(fv.Field.Name, h.priorityField):
+			if p, ok := parsePriorityValue(fv.Name); ok {
+				priority = p
+			}
+		}
+	}
+
+	status := h.mapHQStatus(rawStatus, item.Content)
+	t := Task{
+		ID:        item.ID,
+		Status:    status,
+		State:     rawStatus,
+		Priority:  priority,
+		CreatedAt: parseFlexibleTime(item.CreatedAt),
+		UpdatedAt: parseFlexibleTime(item.UpdatedAt),
+	}
+	if item.Content != nil {
+		t.Title = item.Content.Title
+		t.Description = item.Content.Body
+		if len(item.Content.Assignees.Nodes) > 0 {
+			t.Assignee = item.Content.Assignees.Nodes[0].Login
+		}
+		for _, lbl := range item.Content.Labels.Nodes {
+			t.Labels = append(t.Labels, lbl.Name)
+		}
+		if item.Content.ClosedAt != "" {
+			t.ClosedAt = parseFlexibleTime(item.Content.ClosedAt)
+		}
+		if item.Content.TypeName == "DraftIssue" {
+			t.Type = "draft"
+		} else {
+			t.Type = "issue"
+		}
+	}
+	return t
+}
+
+func (h *HQ) mapHQStatus(raw string, content *hqItemContent) Status {
+	if content != nil && strings.EqualFold(content.State, "CLOSED") {
+		return StatusClosed
+	}
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if st, ok := h.statusMap[norm]; ok {
+		return st
+	}
+	if norm == "" {
+		return StatusOpen
+	}
+	return StatusOpen
+}
+
+func (h *HQ) graphql(ctx context.Context, query string, vars map[string]any, dst any) error {
+	reqBody, err := json.Marshal(hqGraphQLRequest{
+		Query:     query,
+		Variables: vars,
+	})
+	if err != nil {
+		return &AdapterError{Category: "hq_request", Cause: err}
+	}
+	out, err := h.runGH(ctx, []string{"api", "graphql", "--input", "-"}, reqBody)
+	if err != nil {
+		return err
+	}
+	var gqlResp hqGraphQLResponse
+	if err := json.Unmarshal(out, &gqlResp); err != nil {
+		return &AdapterError{Category: "hq_response", Cause: err}
+	}
+	if len(gqlResp.Errors) > 0 {
+		msg := gqlResp.Errors[0].Message
+		if strings.Contains(strings.ToLower(msg), "not found") ||
+			strings.Contains(strings.ToLower(msg), "could not resolve") {
+			return fmt.Errorf("%w: %s", ErrNotFound, msg)
+		}
+		return &AdapterError{Category: "hq_api", Cause: errors.New(msg)}
+	}
+	if dst == nil || len(bytes.TrimSpace(gqlResp.Data)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(gqlResp.Data, dst); err != nil {
+		return &AdapterError{Category: "hq_response", Cause: err}
+	}
+	return nil
+}
+
+func (h *HQ) runGH(ctx context.Context, args []string, stdin []byte) ([]byte, error) {
+	stdout, stderr, code, err := h.runner.Run(ctx, args, stdin)
+	if err != nil {
+		return nil, &AdapterError{Category: "gh_cli", Cause: err}
+	}
+	if code != 0 {
+		msg := strings.TrimSpace(string(stderr))
+		if msg == "" {
+			msg = strings.TrimSpace(string(stdout))
+		}
+		if msg == "" {
+			msg = "gh exited with status " + strconv.Itoa(code)
+		}
+		lower := strings.ToLower(msg)
+		if strings.Contains(lower, "404") || strings.Contains(lower, "not found") {
+			return nil, fmt.Errorf("%w: %s", ErrNotFound, msg)
+		}
+		if strings.Contains(lower, "403") || strings.Contains(lower, "forbidden") {
+			return nil, fmt.Errorf("%w: %s", ErrNotOwner, msg)
+		}
+		return nil, &AdapterError{Category: "gh_cli", Cause: errors.New(msg)}
+	}
+	return stdout, nil
+}
+
+func defaultHQStatusMap() map[string]Status {
+	return map[string]Status{
+		"backlog":     StatusOpen,
+		"ready":       StatusOpen,
+		"todo":        StatusOpen,
+		"open":        StatusOpen,
+		"in progress": StatusInProgress,
+		"in_progress": StatusInProgress,
+		"working":     StatusInProgress,
+		"in review":   StatusNeedsHuman,
+		"review":      StatusNeedsHuman,
+		"needs human": StatusNeedsHuman,
+		"needs-human": StatusNeedsHuman,
+		"blocked":     StatusBlocked,
+		"deferred":    StatusDeferred,
+		"done":        StatusClosed,
+		"closed":      StatusClosed,
+		"completed":   StatusClosed,
+	}
+}
