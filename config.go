@@ -45,12 +45,12 @@ type Config struct {
 	Adapter AdapterKind `yaml:"adapter" json:"adapter"`
 	// Path is the working directory containing the task repository or workspace; an empty value defaults to ".".
 	Path string `yaml:"path" json:"path"`
-	// Binary overrides the executable path or name for CLI adapters (br, bd, or tk).
+	// Binary overrides the executable path or name for CLI adapters (br, bd, tk, or gh).
 	Binary string `yaml:"binary,omitempty" json:"binary,omitempty"`
 	// Command specifies the executable and arguments for AdapterCommand.
 	Command []string `yaml:"command,omitempty" json:"command,omitempty"`
 	// CLIArgs supplies extra arguments for the CLI adapters (br, bd, tk); it is
-	// ignored by AdapterCommand and AdapterBoard. Each element is passed
+	// ignored by every other adapter. Each element is passed
 	// verbatim to the tracker CLI as one argv element, placed after the
 	// subcommand and the adapter's own positional arguments and flags: for br
 	// and bd invocations that the adapter terminates with `--json` they go

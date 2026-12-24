@@ -112,9 +112,10 @@ The `command` adapter reports `rename_task`, `move_task`, `delete_task`,
 `atomic_claim`, `cross_host_claim`, and `revision` verbatim from the adapter's
 `capabilities` RPC (one subprocess per `Capabilities` call); `metadata` defaults
 to `true` when the adapter omits it, and `mutable_labels` defaults to
-`move_task` and is always clamped to `mutable_labels && move_task`. All four
-built-in adapters report `MoveTask` and `DeleteTask` as `false`; only `command`
-can report them, and `DeleteTask` is currently inert (protocol v1 defines no
+`move_task` and is always clamped to `mutable_labels && move_task`. `br-sqlite`,
+`bd-dolt`, `tk`, and `board` report `MoveTask` as `false`, `omnigent` and
+`gh-projects` report it as `true`, and `command` reports what its executable
+says. Only `command` can report `DeleteTask`, and `DeleteTask` is currently inert (protocol v1 defines no
 delete RPC and `TaskStore` has no delete method). Protocol v1 clamps
 `Capabilities.Dependencies`, `ListComments`, and `BulkComments` to `false`:
 `Dependencies(ctx, id)` still returns blockers read-only from `Task.BlockedBy`,
@@ -235,6 +236,16 @@ task_store:
   #   # Omit token / cf_access_* here and supply BOARD_TOKEN, CF_ACCESS_CLIENT_ID,
   #   # and CF_ACCESS_CLIENT_SECRET via environment variables (LoadConfig does not
   #   # expand ${VAR} placeholders).
+  # omnigent:
+  #   url: http://127.0.0.1:6767               # or OMNIGENT_URL; no query or fragment
+  #   project_id: proj-1                       # or OMNIGENT_PROJECT_ID (supply OMNIGENT_TOKEN via env)
+  # gh_projects:
+  #   owner: my-org                            # or GH_PROJECT_OWNER; auth comes from gh
+  #   project_number: 5
+  #   repo: my-org/my-repo                     # omit to create draft items
+  #   # status_field: Status
+  #   # priority_field: Priority
+  #   # status_map: {shipped: closed}          # extra status option names
 ```
 
 ```json
@@ -307,6 +318,11 @@ Adapters normalize backend failures into standard sentinel and typed errors:
 - `ErrOutputLimit` — subprocess `stdout` exceeded `Config.MaxOutputBytes` (default `DefaultMaxOutputBytes`, 16 MiB), subprocess `stderr` exceeded 1 MiB, or a board HTTP response exceeded its cap.
 - `*AdapterError{Category, Cause}` — CLI exit, transport, or protocol decoding
   failure.
+
+**`gh-projects` limits.** Defer timestamps, priorities without a matching
+project option, and labels or assignees on draft items fail with
+`ErrUnsupported` instead of being dropped. A status with no option that reads
+back as that status fails with `ErrInvalidConfig` before anything is written.
 
 **Status writes.** `br-sqlite`, `bd-dolt`, and `tk` validate
 `UpdateInput.Status` before spawning a tracker CLI and fail with

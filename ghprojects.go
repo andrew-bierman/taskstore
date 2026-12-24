@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -305,9 +307,23 @@ func (h *GHProjects) Create(ctx context.Context, input CreateInput) (Task, error
 		return Task{}, fmt.Errorf("%w: gh-projects adapter does not support task metadata", ErrUnsupported)
 	}
 
+	if h.repo == "" && (len(input.Labels) > 0 || strings.TrimSpace(input.Assignee) != "") {
+		return Task{}, fmt.Errorf("%w: draft items do not support labels or assignees (set gh_projects.repo)", ErrUnsupported)
+	}
+
 	meta, err := h.ensureProjectMeta(ctx)
 	if err != nil {
 		return Task{}, err
+	}
+	// Resolve field options before creating anything, so a bad request
+	// cannot leave a half-configured item behind.
+	if err := h.checkStatusOption(meta, StatusOpen); err != nil {
+		return Task{}, err
+	}
+	if input.Priority != nil {
+		if _, err := priorityOption(meta, *input.Priority); err != nil {
+			return Task{}, err
+		}
 	}
 
 	var itemID string
@@ -339,8 +355,11 @@ func (h *GHProjects) Update(ctx context.Context, id string, input UpdateInput) (
 	if strings.TrimSpace(id) == "" {
 		return Task{}, fmt.Errorf("%w: task id is required", ErrInvalidConfig)
 	}
+	if input.DeferUntil != nil || input.ClearDefer {
+		return Task{}, fmt.Errorf("%w: gh-projects adapter does not support defer timestamps", ErrUnsupported)
+	}
 	if input.Title == nil && input.Description == nil && input.Status == nil &&
-		input.Priority == nil && input.Assignee == nil && input.DeferUntil == nil && !input.ClearDefer {
+		input.Priority == nil && input.Assignee == nil {
 		return h.Get(ctx, id)
 	}
 	if input.Title != nil && strings.TrimSpace(*input.Title) == "" {
@@ -354,6 +373,25 @@ func (h *GHProjects) Update(ctx context.Context, id string, input UpdateInput) (
 	item, err := h.getItem(ctx, id)
 	if err != nil {
 		return Task{}, err
+	}
+
+	// Validate every requested field before the first mutation.
+	if input.Status != nil {
+		if meta.StatusFieldID == "" {
+			return Task{}, fmt.Errorf("%w: project has no %q field", ErrInvalidConfig, h.statusField)
+		}
+		if err := h.checkStatusOption(meta, *input.Status); err != nil {
+			return Task{}, err
+		}
+	}
+	if input.Priority != nil {
+		if _, err := priorityOption(meta, *input.Priority); err != nil {
+			return Task{}, err
+		}
+	}
+	if input.Assignee != nil && !strings.EqualFold(h.itemToTask(item).Assignee, strings.TrimSpace(*input.Assignee)) &&
+		(item.Content == nil || item.Content.TypeName != "Issue" || item.Content.Repository == nil) {
+		return Task{}, fmt.Errorf("%w: assignees can only be changed on repository issue items", ErrUnsupported)
 	}
 
 	if input.Title != nil || input.Description != nil || input.Status != nil {
@@ -394,18 +432,26 @@ func (h *GHProjects) Claim(ctx context.Context, id string) (Task, error) {
 	if cur.Status == StatusClosed {
 		return Task{}, &LostRaceError{ID: id}
 	}
-	if cur.Assignee != "" && cur.Assignee != h.actor {
+	if cur.Assignee != "" && !strings.EqualFold(cur.Assignee, h.actor) {
 		return Task{}, &LostRaceError{ID: id, Owner: cur.Assignee}
 	}
-	if cur.Status == StatusInProgress && cur.Assignee == h.actor {
+	if cur.Status == StatusInProgress && strings.EqualFold(cur.Assignee, h.actor) {
 		return cur, nil
 	}
 	status := StatusInProgress
 	assignee := h.actor
-	return h.Update(ctx, id, UpdateInput{
+	claimed, err := h.Update(ctx, id, UpdateInput{
 		Status:   &status,
 		Assignee: &assignee,
 	})
+	if err != nil {
+		return Task{}, err
+	}
+	// GitHub silently ignores logins that cannot be assigned.
+	if !strings.EqualFold(claimed.Assignee, h.actor) {
+		return Task{}, &LostRaceError{ID: id, Owner: claimed.Assignee}
+	}
+	return claimed, nil
 }
 
 // Release transitions a claimed item back to open.
@@ -420,7 +466,7 @@ func (h *GHProjects) Release(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if cur.Assignee != h.actor {
+	if !strings.EqualFold(cur.Assignee, h.actor) {
 		return fmt.Errorf("%w: task %s is assigned to %q", ErrNotOwner, id, cur.Assignee)
 	}
 	status := StatusOpen
@@ -444,7 +490,7 @@ func (h *GHProjects) Heartbeat(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if cur.Status != StatusInProgress || cur.Assignee != h.actor {
+	if cur.Status != StatusInProgress || !strings.EqualFold(cur.Assignee, h.actor) {
 		return fmt.Errorf("%w: task %s is not actively claimed by %q", ErrNotOwner, id, h.actor)
 	}
 	return nil
@@ -460,11 +506,14 @@ func (h *GHProjects) Close(ctx context.Context, id string, input CloseInput) err
 		return err
 	}
 	cur := h.itemToTask(item)
-	if strings.TrimSpace(input.IfAssignee) != "" && cur.Assignee != strings.TrimSpace(input.IfAssignee) {
+	if strings.TrimSpace(input.IfAssignee) != "" && !strings.EqualFold(cur.Assignee, strings.TrimSpace(input.IfAssignee)) {
 		return fmt.Errorf("%w: task %s assignee is %q, expected %q", ErrLostRace, id, cur.Assignee, input.IfAssignee)
 	}
 	meta, err := h.ensureProjectMeta(ctx)
 	if err != nil {
+		return err
+	}
+	if err := h.checkStatusOption(meta, StatusClosed); err != nil {
 		return err
 	}
 	if reason := strings.TrimSpace(input.Reason); reason != "" && item.Content != nil && item.Content.TypeName == "Issue" {
@@ -535,8 +584,12 @@ func (h *GHProjects) RemoveLabel(ctx context.Context, id, label string) error {
 		return fmt.Errorf("%w: labels are only supported on repository issue items", ErrUnsupported)
 	}
 	endpoint := fmt.Sprintf("repos/%s/issues/%d/labels/%s",
-		item.Content.Repository.NameWithOwner, item.Content.Number, name)
+		item.Content.Repository.NameWithOwner, item.Content.Number, url.PathEscape(name))
 	_, err = h.runGH(ctx, []string{"api", endpoint, "--method", "DELETE"}, nil)
+	// Removing a label the issue does not carry is a no-op.
+	if errors.Is(err, ErrNotFound) && strings.Contains(strings.ToLower(err.Error()), "label does not exist") {
+		return nil
+	}
 	return err
 }
 
@@ -975,25 +1028,45 @@ func (h *GHProjects) closeIssue(ctx context.Context, issueID string) error {
 	return h.graphql(ctx, mutation, map[string]any{"id": issueID}, nil)
 }
 
+// checkStatusOption reports whether status can be written. A project without
+// the status field passes; setStatusOption skips the write there.
+func (h *GHProjects) checkStatusOption(meta *ghProjectsMeta, status Status) error {
+	if meta.StatusFieldID == "" {
+		return nil
+	}
+	if _, ok := h.resolveStatusOption(meta, status); !ok {
+		return fmt.Errorf("%w: no project status option for %q", ErrInvalidConfig, status)
+	}
+	return nil
+}
+
 func (h *GHProjects) setStatusOption(ctx context.Context, meta *ghProjectsMeta, itemID string, status Status) error {
 	if meta.StatusFieldID == "" {
 		return nil
 	}
-	opt, ok := h.resolveStatusOption(meta, status)
-	if !ok {
-		return fmt.Errorf("%w: no project status option for %q", ErrInvalidConfig, status)
+	if err := h.checkStatusOption(meta, status); err != nil {
+		return err
 	}
+	opt, _ := h.resolveStatusOption(meta, status)
 	return h.setSingleSelectField(ctx, meta.ProjectID, itemID, meta.StatusFieldID, opt.ID)
 }
 
-func (h *GHProjects) setPriorityOption(ctx context.Context, meta *ghProjectsMeta, itemID string, priority int) error {
-	if meta.PriorityFieldID == "" {
-		return nil
+// priorityOption matches options the same way reads parse them ("1" or "P1").
+func priorityOption(meta *ghProjectsMeta, priority int) (ghProjectsFieldOption, error) {
+	if meta.PriorityFieldID != "" {
+		for name, opt := range meta.PriorityOptions {
+			if p, ok := parsePriorityValue(name); ok && p == priority {
+				return opt, nil
+			}
+		}
 	}
-	key := strings.ToLower(formatPriority(priority))
-	opt, ok := meta.PriorityOptions[key]
-	if !ok {
-		return nil
+	return ghProjectsFieldOption{}, fmt.Errorf("%w: no project priority option for %d", ErrUnsupported, priority)
+}
+
+func (h *GHProjects) setPriorityOption(ctx context.Context, meta *ghProjectsMeta, itemID string, priority int) error {
+	opt, err := priorityOption(meta, priority)
+	if err != nil {
+		return err
 	}
 	return h.setSingleSelectField(ctx, meta.ProjectID, itemID, meta.PriorityFieldID, opt.ID)
 }
@@ -1017,6 +1090,9 @@ func (h *GHProjects) setSingleSelectField(ctx context.Context, projectID, itemID
 	}, nil)
 }
 
+// resolveStatusOption picks the option to write for status. Only options that
+// read back as status are eligible: well-known names first, then any other
+// option (for example one named by StatusMap) in name order.
 func (h *GHProjects) resolveStatusOption(meta *ghProjectsMeta, status Status) (ghProjectsFieldOption, bool) {
 	var candidates []string
 	switch status {
@@ -1029,12 +1105,17 @@ func (h *GHProjects) resolveStatusOption(meta *ghProjectsMeta, status Status) (g
 	case StatusBlocked:
 		candidates = []string{"blocked"}
 	case StatusDeferred:
-		candidates = []string{"backlog", "deferred"}
+		candidates = []string{"deferred", "backlog"}
 	case StatusClosed:
 		candidates = []string{"done", "closed", "completed"}
 	}
-	for _, c := range candidates {
-		if opt, ok := meta.StatusOptions[c]; ok {
+	names := make([]string, 0, len(meta.StatusOptions))
+	for name := range meta.StatusOptions {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, c := range append(candidates, names...) {
+		if opt, ok := meta.StatusOptions[c]; ok && h.statusMap[c] == status {
 			return opt, true
 		}
 	}
@@ -1201,9 +1282,6 @@ func (h *GHProjects) mapGHProjectsStatus(raw string, content *ghProjectsItemCont
 	if st, ok := h.statusMap[norm]; ok {
 		return st
 	}
-	if norm == "" {
-		return StatusOpen
-	}
 	return StatusOpen
 }
 
@@ -1224,12 +1302,8 @@ func (h *GHProjects) graphql(ctx context.Context, query string, vars map[string]
 		return &AdapterError{Category: "gh_projects_response", Cause: err}
 	}
 	if len(gqlResp.Errors) > 0 {
-		msg := gqlResp.Errors[0].Message
-		if strings.Contains(strings.ToLower(msg), "not found") ||
-			strings.Contains(strings.ToLower(msg), "could not resolve") {
-			return fmt.Errorf("%w: %s", ErrNotFound, msg)
-		}
-		return &AdapterError{Category: "gh_projects_api", Cause: errors.New(msg)}
+		first := gqlResp.Errors[0]
+		return mapGHError("gh_projects_api", first.Type, first.Message)
 	}
 	if dst == nil || len(bytes.TrimSpace(gqlResp.Data)) == 0 {
 		return nil
@@ -1253,16 +1327,27 @@ func (h *GHProjects) runGH(ctx context.Context, args []string, stdin []byte) ([]
 		if msg == "" {
 			msg = "gh exited with status " + strconv.Itoa(code)
 		}
-		lower := strings.ToLower(msg)
-		if strings.Contains(lower, "404") || strings.Contains(lower, "not found") {
-			return nil, fmt.Errorf("%w: %s", ErrNotFound, msg)
-		}
-		if strings.Contains(lower, "403") || strings.Contains(lower, "forbidden") {
-			return nil, fmt.Errorf("%w: %s", ErrNotOwner, msg)
-		}
-		return nil, &AdapterError{Category: "gh_cli", Cause: errors.New(msg)}
+		return nil, mapGHError("gh_cli", "", msg)
 	}
 	return stdout, nil
+}
+
+// mapGHError classifies a gh failure from its GraphQL error type (when known)
+// and message. gh api exits non-zero on GraphQL errors, so the message alone
+// must be enough.
+func mapGHError(category, errType, msg string) error {
+	lower := strings.ToLower(msg)
+	switch {
+	case errType == "RATE_LIMITED" || strings.Contains(lower, "rate limit"):
+		// GitHub reports rate limiting as HTTP 403; it is not an ownership failure.
+	case errType == "NOT_FOUND" || strings.Contains(lower, "http 404") ||
+		strings.Contains(lower, "not found") || strings.Contains(lower, "could not resolve to"):
+		return fmt.Errorf("%w: %s", ErrNotFound, msg)
+	case errType == "FORBIDDEN" || strings.Contains(lower, "http 403") ||
+		strings.Contains(lower, "forbidden") || strings.Contains(lower, "resource not accessible"):
+		return fmt.Errorf("%w: %s", ErrNotOwner, msg)
+	}
+	return &AdapterError{Category: category, Cause: errors.New(msg)}
 }
 
 func defaultGHProjectsStatusMap() map[string]Status {

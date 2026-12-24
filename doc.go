@@ -4,7 +4,7 @@
 // # Interface and Built-in Adapters
 //
 // Callers interact with tasks through the [TaskStore] interface, opened from a
-// [Config] via [Open] (or loaded from YAML/JSON via [LoadConfig]). Five
+// [Config] via [Open] (or loaded from YAML/JSON via [LoadConfig]). Seven
 // adapters are built in:
 //
 //   - [AdapterBRSQLite] ([BRSQLite], default): shells out to the beads_rust (br) CLI.
@@ -20,6 +20,12 @@
 //     over HTTP or via direct [BoardBackend] injection. It also reaches the
 //     hosted Vercel Board mount (BoardConfig.Name / Team / API) when no board
 //     URL is configured.
+//   - [AdapterOmnigent] ([Omnigent]): talks to the Omnigent Factory HTTP
+//     tickets API.
+//   - [AdapterGHProjects] ([GHProjects]): manages a GitHub Projects v2 board
+//     through the gh CLI. It has no dependencies, metadata, or defer
+//     timestamps, and draft items (no GHProjectsConfig.Repo) have no labels,
+//     assignees, or comments.
 //
 // # Pure-Go CLI, Stdio, and HTTP Model
 //
@@ -27,7 +33,8 @@
 // backend database engines or mutating storage files directly, CLI and command
 // adapters delegate reads and mutations to subprocesses with bounded timeouts
 // and process-group cleanup, while [Board] communicates over HTTP or an
-// injected [BoardBackend]. Built-in CLI adapters still read tracker files
+// injected [BoardBackend] ([Omnigent] also uses HTTP, and [GHProjects] runs
+// gh). Built-in tracker CLI adapters still read tracker files
 // directly and read-only, and never write them: [Revisioner] fingerprints the
 // SQLite database header plus its -wal / -shm / -wal-cert sidecars, the Dolt
 // noms/manifest contents and chunk-journal sizes, .beads/metadata.json, and

@@ -69,8 +69,8 @@ func NewOmnigent(cfg Config) (*Omnigent, error) {
 
 	rawURL := firstNonEmpty(oc.URL, env.getenv("OMNIGENT_URL"), defaultOmnigentURL)
 	parsed, err := url.Parse(rawURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, fmt.Errorf("%w: invalid omnigent url %q (expected http or https URL with host)", ErrInvalidConfig, rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, fmt.Errorf("%w: invalid omnigent url %q (expected http or https URL with host and no query or fragment)", ErrInvalidConfig, rawURL)
 	}
 	baseURL := strings.TrimRight(parsed.String(), "/")
 
@@ -434,6 +434,9 @@ func (o *Omnigent) Close(ctx context.Context, id string, input CloseInput) error
 	if o.readOnly {
 		return fmt.Errorf("%w: Close", ErrReadOnly)
 	}
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("%w: ticket id is required", ErrInvalidConfig)
+	}
 	if strings.TrimSpace(input.IfAssignee) != "" {
 		cur, err := o.Get(ctx, id)
 		if err != nil {
@@ -519,6 +522,9 @@ func (o *Omnigent) AddLabel(ctx context.Context, id, label string) error {
 	if o.readOnly {
 		return fmt.Errorf("%w: AddLabel", ErrReadOnly)
 	}
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("%w: ticket id is required", ErrInvalidConfig)
+	}
 	lbl, ok := parseOmnigentLabel(label)
 	if !ok {
 		return fmt.Errorf("%w: label must not be empty", ErrInvalidConfig)
@@ -533,6 +539,9 @@ func (o *Omnigent) AddLabel(ctx context.Context, id, label string) error {
 func (o *Omnigent) RemoveLabel(ctx context.Context, id, label string) error {
 	if o.readOnly {
 		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
+	}
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("%w: ticket id is required", ErrInvalidConfig)
 	}
 	lbl, ok := parseOmnigentLabel(label)
 	if !ok {
@@ -549,6 +558,9 @@ func (o *Omnigent) AddComment(ctx context.Context, id, body string) error {
 	if o.readOnly {
 		return fmt.Errorf("%w: AddComment", ErrReadOnly)
 	}
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("%w: ticket id is required", ErrInvalidConfig)
+	}
 	if strings.TrimSpace(body) == "" {
 		return fmt.Errorf("%w: comment body must not be empty", ErrInvalidConfig)
 	}
@@ -558,6 +570,9 @@ func (o *Omnigent) AddComment(ctx context.Context, id, body string) error {
 
 // Comments returns comment events from the ticket's /events stream.
 func (o *Omnigent) Comments(ctx context.Context, id string) ([]Comment, error) {
+	if strings.TrimSpace(id) == "" {
+		return nil, fmt.Errorf("%w: ticket id is required", ErrInvalidConfig)
+	}
 	var (
 		comments []Comment
 		after    string
