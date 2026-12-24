@@ -319,6 +319,13 @@ Adapters normalize backend failures into standard sentinel and typed errors:
 - `*AdapterError{Category, Cause}` — CLI exit, transport, or protocol decoding
   failure.
 
+**`omnigent` limits.** Ticket and project IDs that would change the request
+path, the label keys the adapter stores task fields in (`kind`, `assignee`,
+`priority`, `deferred`, `blocked`, `needs-human`), and the `Content-Type` and
+`Accept` entries of `omnigent.headers` (plus `Authorization` when a token is
+set) fail with `ErrInvalidConfig`. Redirects are never followed, and a 2xx
+`Get` or `Create` response without a ticket `id` is an `*AdapterError`.
+
 **`gh-projects` limits.** Defer timestamps, priorities without a matching
 project option, and labels or assignees on draft items fail with
 `ErrUnsupported` instead of being dropped. A status with no option that reads
@@ -550,6 +557,52 @@ Hosted caveats (the adapter does not retry on its own):
 - Vercel rate-limits per caller and answers `429` with `Retry-After`.
 - Some reads answer `501 not_supported`.
 - A hosted board may omit channel message/thread counts.
+
+## Syncing Two Stores (`Sync`)
+
+`Sync` reconciles the tasks of any two `TaskStore` values, for example a GitHub
+Projects board and an Omnigent project:
+
+```go
+var state taskstore.SyncState // load the state saved by the previous run
+
+res, err := taskstore.Sync(ctx, board, omnigent, taskstore.SyncOptions{State: state})
+if err != nil {
+	return err // nothing could be synced; res.State is still safe to save
+}
+save(res.State)      // plain JSON-serializable data
+if err := res.Err(); err != nil {
+	log.Print(err)   // per-task failures; they are retried on the next run
+}
+```
+
+- **Pairing lives in `SyncState`, not in the stores,** so neither adapter needs
+  metadata support. Save `SyncResult.State` after every run. If it is lost, pass
+  `SyncOptions.Match` (for example `SyncMatchTitle`) on the next run so existing
+  pairs are adopted instead of duplicated; `MaxCreates` caps the damage either
+  way.
+- **Fields.** Title, description, and status are synced by default; add
+  `SyncPriority` through `SyncOptions.Fields` when both stores can hold the same
+  priorities. Assignees, claims, labels, comments, and dependencies are not
+  synced.
+- **Merging.** Each field is compared with the value that side held after the
+  previous run. A change on one side is written to the other. A field changed on
+  both sides to different values is a conflict, resolved by
+  `SyncOptions.Conflict`: `SyncPreferA` (default), `SyncPreferB`,
+  `SyncPreferNewer` (by `UpdatedAt`), or `SyncSkipConflicts`.
+- **Lossy backends do not flap.** The state records what each store reported
+  after a write, so a status one board cannot represent is not copied back. A
+  status a store rejects outright (`ErrUnsupported` or `ErrInvalidConfig`) is
+  reported once and does not hold back the other fields.
+- **New and deleted tasks.** An unlinked task that is not closed is created in
+  the other store (override with `SyncOptions.Select`). A task deleted on one
+  side leaves its counterpart alone and is not created again.
+- `SyncOptions.Direction` (`SyncAToB`, `SyncBToA`) makes the sync one-way, and
+  `DryRun` reports the planned `SyncResult.Actions` without writing.
+
+Sync is not transactional: it lists both stores, then issues ordinary
+`Create`, `Update`, and `Close` calls. Run one sync per pair of stores at a
+time.
 
 ## Custom Adapters
 

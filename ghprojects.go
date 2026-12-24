@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +21,10 @@ const (
 	ghProjectsPageLimit            = 100
 	maxGHProjectsPages             = 100
 )
+
+// ghRepoPart matches one half of an owner/repo slug. Anything else could
+// redirect the REST path, and gh expands {owner}/{repo} placeholders itself.
+var ghRepoPart = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 // ghProjectsRunner abstracts subprocess execution for the GitHub Projects v2 adapter.
 type ghProjectsRunner interface {
@@ -106,7 +111,11 @@ func NewGHProjects(cfg Config) (*GHProjects, error) {
 	repo := strings.TrimSpace(hc.Repo)
 	if repo != "" {
 		parts := strings.Split(repo, "/")
-		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+		valid := len(parts) == 2
+		for _, part := range parts {
+			valid = valid && ghRepoPart.MatchString(part) && part != "." && part != ".."
+		}
+		if !valid {
 			return nil, fmt.Errorf("%w: invalid gh-projects repo %q (expected owner/repo)", ErrInvalidConfig, repo)
 		}
 	}
@@ -116,7 +125,17 @@ func NewGHProjects(cfg Config) (*GHProjects, error) {
 
 	statusMap := defaultGHProjectsStatusMap()
 	for k, v := range hc.StatusMap {
-		statusMap[strings.ToLower(strings.TrimSpace(k))] = v
+		name := strings.ToLower(strings.TrimSpace(k))
+		switch v {
+		case StatusOpen, StatusInProgress, StatusBlocked, StatusDeferred, StatusClosed, StatusNeedsHuman:
+		default:
+			// An unknown status matches no filter and is never treated as closed.
+			return nil, fmt.Errorf("%w: gh-projects status_map %q has unknown status %q", ErrInvalidConfig, k, v)
+		}
+		if name == "" {
+			return nil, fmt.Errorf("%w: gh-projects status_map has an empty option name", ErrInvalidConfig)
+		}
+		statusMap[name] = v
 	}
 
 	runner := hc.Runner
@@ -175,10 +194,13 @@ type ghProjectsGraphQLResponse struct {
 }
 
 type ghProjectsItem struct {
-	ID          string `json:"id"`
-	Type        string `json:"type"`
-	CreatedAt   string `json:"createdAt"`
-	UpdatedAt   string `json:"updatedAt"`
+	ID        string `json:"id"`
+	Type      string `json:"type"`
+	CreatedAt string `json:"createdAt"`
+	UpdatedAt string `json:"updatedAt"`
+	Project   *struct {
+		ID string `json:"id"`
+	} `json:"project"`
 	FieldValues struct {
 		Nodes []struct {
 			Name     string `json:"name"`
@@ -243,6 +265,9 @@ func (h *GHProjects) List(ctx context.Context, query ListQuery) ([]Task, error) 
 	tasks := make([]Task, 0, len(items))
 	commentCounts := make(map[string]int, len(items))
 	for _, item := range items {
+		if ghProjectsRedacted(item) {
+			continue
+		}
 		t := h.itemToTask(item)
 		tasks = append(tasks, t)
 		if item.Content != nil {
@@ -267,6 +292,9 @@ func (h *GHProjects) Ready(ctx context.Context, query ListQuery) ([]Task, error)
 	ready := make([]Task, 0, len(items))
 	commentCounts := make(map[string]int, len(items))
 	for _, item := range items {
+		if ghProjectsRedacted(item) {
+			continue
+		}
 		t := h.itemToTask(item)
 		if t.Status != StatusOpen || strings.TrimSpace(t.Assignee) != "" {
 			continue
@@ -334,6 +362,9 @@ func (h *GHProjects) Create(ctx context.Context, input CreateInput) (Task, error
 	}
 	if err != nil {
 		return Task{}, err
+	}
+	if itemID == "" {
+		return Task{}, &AdapterError{Category: "gh_projects_response", Cause: errors.New("created project item has no id")}
 	}
 
 	if err := h.setStatusOption(ctx, meta, itemID, StatusOpen); err != nil {
@@ -438,20 +469,33 @@ func (h *GHProjects) Claim(ctx context.Context, id string) (Task, error) {
 	if cur.Status == StatusInProgress && strings.EqualFold(cur.Assignee, h.actor) {
 		return cur, nil
 	}
-	status := StatusInProgress
-	assignee := h.actor
-	claimed, err := h.Update(ctx, id, UpdateInput{
-		Status:   &status,
-		Assignee: &assignee,
-	})
+	// Check the card can be moved before assigning anyone, so a board with
+	// no in-progress option does not end up with an assigned, unmoved card.
+	meta, err := h.ensureProjectMeta(ctx)
 	if err != nil {
 		return Task{}, err
 	}
-	// GitHub silently ignores logins that cannot be assigned.
-	if !strings.EqualFold(claimed.Assignee, h.actor) {
-		return Task{}, &LostRaceError{ID: id, Owner: claimed.Assignee}
+	if meta.StatusFieldID == "" {
+		return Task{}, fmt.Errorf("%w: project has no %q field", ErrInvalidConfig, h.statusField)
 	}
-	return claimed, nil
+	if err := h.checkStatusOption(meta, StatusInProgress); err != nil {
+		return Task{}, err
+	}
+	// Assign before moving the card: GitHub silently ignores logins that
+	// cannot be assigned, and a card moved first would be left in progress
+	// with no owner, hidden from Ready.
+	if !strings.EqualFold(cur.Assignee, h.actor) {
+		assignee := h.actor
+		assigned, err := h.Update(ctx, id, UpdateInput{Assignee: &assignee})
+		if err != nil {
+			return Task{}, err
+		}
+		if !strings.EqualFold(assigned.Assignee, h.actor) {
+			return Task{}, &LostRaceError{ID: id, Owner: assigned.Assignee}
+		}
+	}
+	status := StatusInProgress
+	return h.Update(ctx, id, UpdateInput{Status: &status})
 }
 
 // Release transitions a claimed item back to open.
@@ -468,6 +512,10 @@ func (h *GHProjects) Release(ctx context.Context, id string) error {
 	}
 	if !strings.EqualFold(cur.Assignee, h.actor) {
 		return fmt.Errorf("%w: task %s is assigned to %q", ErrNotOwner, id, cur.Assignee)
+	}
+	// Close keeps the assignee; releasing would reopen the issue.
+	if cur.Status == StatusClosed {
+		return fmt.Errorf("%w: task %s is closed and has no active claim", ErrNotOwner, id)
 	}
 	status := StatusOpen
 	empty := ""
@@ -516,17 +564,21 @@ func (h *GHProjects) Close(ctx context.Context, id string, input CloseInput) err
 	if err := h.checkStatusOption(meta, StatusClosed); err != nil {
 		return err
 	}
-	if reason := strings.TrimSpace(input.Reason); reason != "" && item.Content != nil && item.Content.TypeName == "Issue" {
-		if err := h.addIssueComment(ctx, item.Content.ID, reason); err != nil {
-			return err
-		}
-	}
-	if item.Content != nil && item.Content.TypeName == "Issue" && strings.ToUpper(item.Content.State) != "CLOSED" {
+	isIssue := item.Content != nil && item.Content.TypeName == "Issue"
+	if isIssue && strings.ToUpper(item.Content.State) != "CLOSED" {
 		if err := h.closeIssue(ctx, item.Content.ID); err != nil {
 			return err
 		}
 	}
-	return h.setStatusOption(ctx, meta, id, StatusClosed)
+	if err := h.setStatusOption(ctx, meta, id, StatusClosed); err != nil {
+		return err
+	}
+	// The comment goes last: closing and moving the card are idempotent, so a
+	// retry after a failure above does not post the reason twice.
+	if reason := strings.TrimSpace(input.Reason); reason != "" && isIssue {
+		return h.addIssueComment(ctx, item.Content.ID, reason)
+	}
+	return nil
 }
 
 // AddDependency returns ErrUnsupported because GitHub Projects v2 does not expose
@@ -642,8 +694,14 @@ func (h *GHProjects) ensureProjectMeta(ctx context.Context) (*ghProjectsMeta, er
 	}
 
 	meta, err := h.fetchProjectMeta(ctx, "user")
-	if err != nil && errors.Is(err, ErrNotFound) {
-		meta, err = h.fetchProjectMeta(ctx, "organization")
+	if errors.Is(err, ErrNotFound) {
+		userErr := err
+		if meta, err = h.fetchProjectMeta(ctx, "organization"); errors.Is(err, ErrNotFound) {
+			// Report both lookups; the organization error alone misleads
+			// when the owner is a user with a wrong project number.
+			err = fmt.Errorf("%w: github project %s/#%d (as user: %v; as organization: %v)",
+				ErrNotFound, h.owner, h.projectNumber, userErr, err)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -733,7 +791,8 @@ func (h *GHProjects) listItems(ctx context.Context) ([]ghProjectsItem, error) {
 						type
 						createdAt
 						updatedAt
-						fieldValues(first: 20) {
+						project { id }
+						fieldValues(first: 50) {
 							nodes {
 								... on ProjectV2ItemFieldSingleSelectValue {
 									name
@@ -755,7 +814,7 @@ func (h *GHProjects) listItems(ctx context.Context) ([]ghProjectsItem, error) {
 								closedAt
 								repository { nameWithOwner }
 								assignees(first: 10) { nodes { login } }
-								labels(first: 20) { nodes { id name } }
+								labels(first: 100) { nodes { id name } }
 								comments { totalCount }
 							}
 							... on DraftIssue {
@@ -765,6 +824,19 @@ func (h *GHProjects) listItems(ctx context.Context) ([]ghProjectsItem, error) {
 								createdAt
 								updatedAt
 								assignees(first: 10) { nodes { login } }
+							}
+							... on PullRequest {
+								id
+								number
+								title
+								body
+								state
+								createdAt
+								updatedAt
+								closedAt
+								repository { nameWithOwner }
+								assignees(first: 10) { nodes { login } }
+								labels(first: 100) { nodes { id name } }
 							}
 						}
 					}
@@ -825,7 +897,8 @@ func (h *GHProjects) getItem(ctx context.Context, id string) (ghProjectsItem, er
 				type
 				createdAt
 				updatedAt
-				fieldValues(first: 20) {
+				project { id }
+				fieldValues(first: 50) {
 					nodes {
 						... on ProjectV2ItemFieldSingleSelectValue {
 							name
@@ -847,7 +920,7 @@ func (h *GHProjects) getItem(ctx context.Context, id string) (ghProjectsItem, er
 						closedAt
 						repository { nameWithOwner }
 						assignees(first: 10) { nodes { login } }
-						labels(first: 20) { nodes { id name } }
+						labels(first: 100) { nodes { id name } }
 						comments { totalCount }
 					}
 					... on DraftIssue {
@@ -857,6 +930,19 @@ func (h *GHProjects) getItem(ctx context.Context, id string) (ghProjectsItem, er
 						createdAt
 						updatedAt
 						assignees(first: 10) { nodes { login } }
+					}
+					... on PullRequest {
+						id
+						number
+						title
+						body
+						state
+						createdAt
+						updatedAt
+						closedAt
+						repository { nameWithOwner }
+						assignees(first: 10) { nodes { login } }
+						labels(first: 100) { nodes { id name } }
 					}
 				}
 			}
@@ -870,6 +956,16 @@ func (h *GHProjects) getItem(ctx context.Context, id string) (ghProjectsItem, er
 	}
 	if resp.Node == nil || resp.Node.ID == "" {
 		return ghProjectsItem{}, fmt.Errorf("%w: project item %s not found", ErrNotFound, id)
+	}
+	// An item ID from another board must not be read or, worse, closed here.
+	if resp.Node.Project != nil && resp.Node.Project.ID != "" {
+		meta, err := h.ensureProjectMeta(ctx)
+		if err != nil {
+			return ghProjectsItem{}, err
+		}
+		if resp.Node.Project.ID != meta.ProjectID {
+			return ghProjectsItem{}, fmt.Errorf("%w: project item %s belongs to another project", ErrNotFound, id)
+		}
 	}
 	return *resp.Node, nil
 }
@@ -894,7 +990,8 @@ func (h *GHProjects) createRepoIssueItem(ctx context.Context, projectID string, 
 		return "", err
 	}
 	var created struct {
-		NodeID string `json:"node_id"`
+		NodeID  string `json:"node_id"`
+		HTMLURL string `json:"html_url"`
 	}
 	if err := json.Unmarshal(out, &created); err != nil {
 		return "", &AdapterError{Category: "gh_projects_response", Cause: err}
@@ -918,7 +1015,10 @@ func (h *GHProjects) createRepoIssueItem(ctx context.Context, projectID string, 
 		"projectId": projectID,
 		"contentId": created.NodeID,
 	}, &addResp); err != nil {
-		return "", err
+		// The issue exists but is not on the board; say so, because a blind
+		// retry files a duplicate.
+		return "", fmt.Errorf("created issue %s but could not add it to the project: %w",
+			firstNonEmpty(created.HTMLURL, created.NodeID), err)
 	}
 	return addResp.AddProjectV2ItemByID.Item.ID, nil
 }
@@ -1205,7 +1305,10 @@ func (h *GHProjects) listIssueComments(ctx context.Context, itemID, issueID stri
 		cursor := resp.Node.Comments.PageInfo.EndCursor
 		after = &cursor
 	}
-	return out, nil
+	return nil, &AdapterError{
+		Category: "gh_projects_api",
+		Cause:    fmt.Errorf("gh-projects comments exceeded maximum page count (%d)", maxGHProjectsPages),
+	}
 }
 
 func (h *GHProjects) hydrateComments(ctx context.Context, tasks []Task, commentCounts map[string]int) error {
@@ -1265,17 +1368,26 @@ func (h *GHProjects) itemToTask(item ghProjectsItem) Task {
 		if item.Content.ClosedAt != "" {
 			t.ClosedAt = parseFlexibleTime(item.Content.ClosedAt)
 		}
-		if item.Content.TypeName == "DraftIssue" {
+		switch item.Content.TypeName {
+		case "DraftIssue":
 			t.Type = "draft"
-		} else {
+		case "PullRequest":
+			t.Type = "pull_request"
+		default:
 			t.Type = "issue"
 		}
 	}
 	return t
 }
 
+// ghProjectsRedacted reports whether the caller cannot see the item's
+// content. Such an item has no title and cannot be worked on.
+func ghProjectsRedacted(item ghProjectsItem) bool {
+	return item.Content == nil || strings.EqualFold(item.Type, "REDACTED")
+}
+
 func (h *GHProjects) mapGHProjectsStatus(raw string, content *ghProjectsItemContent) Status {
-	if content != nil && strings.EqualFold(content.State, "CLOSED") {
+	if content != nil && (strings.EqualFold(content.State, "CLOSED") || strings.EqualFold(content.State, "MERGED")) {
 		return StatusClosed
 	}
 	norm := strings.ToLower(strings.TrimSpace(raw))

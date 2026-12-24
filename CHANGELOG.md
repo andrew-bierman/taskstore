@@ -10,6 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`Sync` reconciles two `TaskStore` values in both directions,** for example a
+  GitHub Projects board and an Omnigent project. The pairing and the last
+  synced values live in a caller-persisted `SyncState`, so neither store needs
+  metadata support. Each field (title, description, and status by default;
+  priority opt-in) is merged against the value that side held after the
+  previous run; conflicts follow `SyncOptions.Conflict` (`SyncPreferA`,
+  `SyncPreferB`, `SyncPreferNewer`, `SyncSkipConflicts`). `SyncOptions` also
+  offers `Direction` for one-way sync, `Match` / `SyncMatchTitle` to adopt
+  existing pairs, `Select`, `MaxCreates`, and `DryRun`. Per-task failures are
+  reported on `SyncResult.Actions` (`SyncResult.Err`) and retried on the next
+  run.
 - **`omnigent` adapter** (`AdapterOmnigent`, `Config.Omnigent`) for the Omnigent
   Factory HTTP tickets API.
 - **`gh-projects` adapter** (`AdapterGHProjects`, `Config.GHProjects`) for
@@ -74,6 +85,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`omnigent` adapter hardening:**
+  - Redirects are never followed (a followed redirect turned a write into a
+    body-less GET that reported success), and an injected `HTTPClient` without
+    a timeout now gets `Config.Timeout`.
+  - `NewOmnigent` rejects a URL carrying credentials (and no longer echoes the
+    URL in the error), a `project_id` of `.` or `..`, and `Content-Type`, `Accept`,
+    or blank keys in `Headers` (plus `Authorization` when a token is set).
+  - Ticket IDs that would change the request path (`.`, `..`, `/`, `\`, `?`,
+    `#`, control characters) fail with `ErrInvalidConfig` before any request.
+  - A 2xx `Get` or `Create` response with no ticket `id` is an `*AdapterError`
+    instead of an open, unclaimed task.
+  - A pagination cursor that loops back to an earlier page is an error instead
+    of up to 1000 requests.
+  - `AddLabel`, `RemoveLabel`, and `CreateInput.Labels` reject the label keys
+    the adapter stores task fields in (`kind`, `assignee`, `priority`,
+    `deferred`, `blocked`, `needs-human`), which could steal or drop a claim;
+    a malformed create label is an error instead of being dropped.
+  - `Release` on a closed ticket returns `ErrNotOwner` instead of reopening it,
+    and `Claim` returns `ErrLostRace` (after moving the ticket back) when the
+    server did not apply the assignee.
+  - A `deferred` label whose timestamp has passed no longer keeps the ticket
+    deferred. `Update` sends one `deferred` operation when `DeferUntil` is
+    combined with a status, and rejects `ClearDefer` with `Status: deferred`.
+  - Non-JSON error bodies are truncated to 256 bytes in error messages.
+- **`gh-projects` adapter hardening:**
+  - An item ID that belongs to another project is `ErrNotFound`; it could
+    previously be retitled, commented on, or closed.
+  - `Claim` checks the board has an in-progress option, then assigns the actor
+    before moving the card, so a login GitHub refuses to assign no longer
+    leaves the card in progress with no owner.
+  - `Release` on a closed item returns `ErrNotOwner` instead of reopening the
+    issue.
+  - `Close` posts the reason comment last, so a retry after a failed close does
+    not post it twice.
+  - `List` and `Ready` skip redacted items; pull-request items are read with
+    their title and state (`Type: "pull_request"`, merged reads as closed).
+  - `Create` fails with an `*AdapterError` when GitHub returns no item ID, and
+    names the created issue when adding it to the project fails.
+  - `NewGHProjects` rejects `repo` values outside `owner/repo` with plain name
+    characters (including `gh`'s `{owner}/{repo}` placeholders) and
+    `status_map` entries with a blank option name or an unknown status.
+  - When neither the user nor the organization lookup finds the project, the
+    error reports both. Comment listing errors at the page cap instead of
+    returning a partial list. Items read up to 100 labels and 50 field values.
 - **`UpdateInput.Status` is validated before any tracker CLI is spawned**
   (`br-sqlite`, `bd-dolt`, `tk`): `validateStatusInput` rejects a status that is
   empty or whitespace-only, contains whitespace or a control character, starts
