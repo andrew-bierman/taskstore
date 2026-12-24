@@ -197,7 +197,7 @@ type CloseInput struct {
 	Force bool `json:"force,omitempty"`
 }
 
-// TaskStore is the backend-neutral interface for task management across beads, br, tk, and custom command adapters.
+// TaskStore is the backend-neutral interface for task management across every built-in and custom command adapter.
 type TaskStore interface {
 	// Capabilities reports the optional features supported by this adapter.
 	Capabilities(ctx context.Context) (Capabilities, error)

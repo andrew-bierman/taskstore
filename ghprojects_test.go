@@ -23,6 +23,7 @@ func TestGHProjectsAdapterLifecycle(t *testing.T) {
 	itemState := "OPEN"
 	itemTitle := "Ship gh-projects adapter"
 	var comments []map[string]any
+	var wrotePriority string
 
 	runner := &fakeGHProjectsRunner{}
 	runner.fn = func(args []string, stdin []byte) ([]byte, []byte, int, error) {
@@ -174,6 +175,9 @@ func TestGHProjectsAdapterLifecycle(t *testing.T) {
 				return []byte(`{"data":{"addProjectV2ItemById":{"item":{"id":"PVTI_1"}}}}`), nil, 0, nil
 
 			case strings.Contains(req.Query, "updateProjectV2ItemFieldValue"):
+				if req.Variables["fieldId"] == "FLD_PRIO" {
+					wrotePriority, _ = req.Variables["optionId"].(string)
+				}
 				if opt, ok := req.Variables["optionId"].(string); ok {
 					switch opt {
 					case "OPT_INPROG":
@@ -273,6 +277,10 @@ func TestGHProjectsAdapterLifecycle(t *testing.T) {
 	}
 	if created.ID != "PVTI_1" {
 		t.Fatalf("created.ID = %q, want PVTI_1", created.ID)
+	}
+
+	if wrotePriority != "OPT_P0" {
+		t.Fatalf("priority option written = %q, want OPT_P0", wrotePriority)
 	}
 
 	claimed, err := store.Claim(ctx, "PVTI_1")

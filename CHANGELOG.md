@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`omnigent` adapter** (`AdapterOmnigent`, `Config.Omnigent`) for the Omnigent
+  Factory HTTP tickets API.
+- **`gh-projects` adapter** (`AdapterGHProjects`, `Config.GHProjects`) for
+  GitHub Projects v2 through the `gh` CLI.
 - **Hosted Vercel Board support in the `board` adapter:**
   - `BoardConfig.Name`, `BoardConfig.Team`, and `BoardConfig.API` resolve the
     hosted mount `https://api.vercel.com/v1/messageboard/boards/<board>` (plus
