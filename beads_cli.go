@@ -32,7 +32,7 @@ type rawBeadsIssue struct {
 	Assignee           string            `json:"assignee"`
 	Owner              string            `json:"owner"`
 	Labels             []string          `json:"labels"`
-	Metadata           map[string]string `json:"metadata"`
+	Metadata           rawBeadsMetadata  `json:"metadata"`
 	Revision           string            `json:"revision"`
 	CloseReason        string            `json:"close_reason"`
 	CreatedAt          string            `json:"created_at"`
@@ -43,6 +43,38 @@ type rawBeadsIssue struct {
 	Deps               []rawBeadsDep     `json:"dependencies"`
 	DependencyCount    int               `json:"dependency_count"`
 	Comments           []rawBeadsComment `json:"comments"`
+}
+
+// rawBeadsMetadata decodes a metadata object whose values may be any JSON type:
+// bd stores `--set-metadata n=5` as a number, and one such value must not fail
+// the decoding of every task in the same response. Non-string values keep their
+// JSON text.
+type rawBeadsMetadata map[string]string
+
+// UnmarshalJSON implements [json.Unmarshaler].
+func (m *rawBeadsMetadata) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw == nil {
+		*m = nil
+		return nil
+	}
+	out := make(rawBeadsMetadata, len(raw))
+	for k, v := range raw {
+		var s string
+		if err := json.Unmarshal(v, &s); err != nil { // null decodes to ""
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, v); err != nil {
+				return err
+			}
+			s = compact.String()
+		}
+		out[k] = s
+	}
+	*m = out
+	return nil
 }
 
 type rawBeadsDep struct {
@@ -269,6 +301,47 @@ func validateCLIArgs(cfg Config) error {
 		}
 	}
 	return nil
+}
+
+// validateTaskID rejects an ID the tracker CLI would parse as a flag:
+// `br show --help` prints usage and exits 0, for example.
+func validateTaskID(ids ...string) error {
+	for _, id := range ids {
+		if strings.HasPrefix(id, "-") {
+			return fmt.Errorf("%w: task id %q must not start with '-'", ErrInvalidConfig, id)
+		}
+	}
+	return nil
+}
+
+// validateBeadsLabels rejects labels containing a comma, which br and bd both
+// treat as a separator, so "a,b" would add (or remove) two other labels.
+func validateBeadsLabels(labels ...string) error {
+	for _, l := range labels {
+		if strings.Contains(l, ",") {
+			return fmt.Errorf("%w: label %q must not contain ','", ErrInvalidConfig, l)
+		}
+	}
+	return nil
+}
+
+// appendFlag appends flag and value to args. A value starting with "-" is
+// joined to the flag's long form, because the CLI could otherwise parse the
+// value as another flag.
+func appendFlag(args []string, flag, long, value string) []string {
+	if strings.HasPrefix(value, "-") {
+		return append(args, long+"="+value)
+	}
+	return append(args, flag, value)
+}
+
+// createTitleArg returns the title as the create command's positional argument,
+// or as --title=VALUE when it starts with "-".
+func createTitleArg(title string) string {
+	if strings.HasPrefix(title, "-") {
+		return "--title=" + title
+	}
+	return title
 }
 
 func normalizeLabels(labels []string) []string {

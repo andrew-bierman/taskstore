@@ -3,9 +3,11 @@ package taskstore
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -100,7 +102,7 @@ func (b *BDDolt) runRaw(ctx context.Context, args ...string) ([]byte, error) {
 // and still read bd's list of built-in statuses.
 func mapBDError(msg string, err error, exitCode int) error {
 	switch {
-	case exitCode == 13 || strings.Contains(msg, "already claimed") || strings.Contains(msg, "precondition"):
+	case exitCode == 13 || strings.Contains(msg, "already claimed") || strings.Contains(msg, "not claimable") || strings.Contains(msg, "precondition"):
 		return fmt.Errorf("%w: %s", ErrLostRace, msg)
 	case strings.Contains(msg, "not found") || strings.Contains(msg, "no issue"):
 		return fmt.Errorf("%w: %s", ErrNotFound, msg)
@@ -139,6 +141,11 @@ func (b *BDDolt) invoke(ctx context.Context, args []string, appendJSON bool) ([]
 	if b.readOnly && (len(args) == 0 || args[0] != "--readonly") {
 		fullArgs = append(fullArgs, "--readonly")
 	}
+	// Flags must precede the "--" that withPositional adds.
+	var positional []string
+	if i := slices.Index(args, "--"); i >= 0 {
+		args, positional = args[:i], args[i:]
+	}
 	fullArgs = append(fullArgs, args...)
 	if appendJSON {
 		fullArgs = append(fullArgs, b.cliArgs...)
@@ -150,6 +157,8 @@ func (b *BDDolt) invoke(ctx context.Context, args []string, appendJSON bool) ([]
 	if !appendJSON {
 		fullArgs = append(fullArgs, b.cliArgs...)
 	}
+
+	fullArgs = append(fullArgs, positional...)
 
 	stdout, stderr, exitCode, err := runSubprocessWithOptions(ctx, b.subprocOpts(), b.bin, fullArgs, nil)
 	if err == nil {
@@ -163,6 +172,26 @@ func (b *BDDolt) invoke(ctx context.Context, args []string, appendJSON bool) ([]
 	}
 	msg := strings.ToLower(strings.TrimSpace(string(stderr) + " " + string(stdout) + " " + err.Error()))
 	return nil, mapBDError(msg, err, exitCode)
+}
+
+// withPositional appends value as the last positional argument, after "--" when
+// it starts with "-" and bd would parse it as a flag.
+func withPositional(args []string, value string) []string {
+	if strings.HasPrefix(value, "-") {
+		args = append(args, "--")
+	}
+	return append(args, value)
+}
+
+// encodeBDLabels joins labels for bd's --labels flag, which is parsed as CSV.
+func encodeBDLabels(labels []string) (string, error) {
+	var sb strings.Builder
+	w := csv.NewWriter(&sb)
+	if err := w.Write(labels); err != nil {
+		return "", err
+	}
+	w.Flush()
+	return strings.TrimSuffix(sb.String(), "\n"), w.Error()
 }
 
 // Capabilities reports supported optional operations for bd-dolt.
@@ -236,7 +265,7 @@ func (b *BDDolt) List(ctx context.Context, query ListQuery) ([]Task, error) {
 
 // Ready returns unblocked open tasks from bd ready --json.
 func (b *BDDolt) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
-	out, err := b.run(ctx, "ready")
+	out, err := b.run(ctx, "ready", "--limit", "0")
 	if err != nil {
 		return nil, err
 	}
@@ -271,6 +300,9 @@ func (b *BDDolt) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 
 // Get retrieves a single task by ID via bd show --json.
 func (b *BDDolt) Get(ctx context.Context, id string) (Task, error) {
+	if err := validateTaskID(id); err != nil {
+		return Task{}, err
+	}
 	out, err := b.run(ctx, "show", id)
 	if err != nil {
 		return Task{}, err
@@ -293,21 +325,28 @@ func (b *BDDolt) Create(ctx context.Context, input CreateInput) (Task, error) {
 	if strings.TrimSpace(input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
 	}
-	args := []string{"create", input.Title}
+	if err := validateBeadsLabels(input.Labels...); err != nil {
+		return Task{}, err
+	}
+	args := []string{"create", createTitleArg(input.Title)}
 	if input.Description != "" {
-		args = append(args, "-d", input.Description)
+		args = appendFlag(args, "-d", "--description", input.Description)
 	}
 	if input.Type != "" {
-		args = append(args, "-t", input.Type)
+		args = appendFlag(args, "-t", "--type", input.Type)
 	}
 	if input.Priority != nil {
-		args = append(args, "-p", formatPriority(*input.Priority))
+		args = appendFlag(args, "-p", "--priority", formatPriority(*input.Priority))
 	}
 	if input.Assignee != "" {
-		args = append(args, "-a", input.Assignee)
+		args = appendFlag(args, "-a", "--assignee", input.Assignee)
 	}
 	if len(input.Labels) > 0 {
-		args = append(args, "-l", strings.Join(input.Labels, ","))
+		labels, err := encodeBDLabels(input.Labels)
+		if err != nil {
+			return Task{}, err
+		}
+		args = append(args, "-l", labels)
 	}
 	if len(input.Metadata) > 0 {
 		metaJSON, err := json.Marshal(input.Metadata)
@@ -341,21 +380,24 @@ func (b *BDDolt) Update(ctx context.Context, id string, input UpdateInput) (Task
 			return Task{}, err
 		}
 	}
+	if err := validateTaskID(id); err != nil {
+		return Task{}, err
+	}
 	args := []string{"update", id}
 	if input.Title != nil {
-		args = append(args, "--title", *input.Title)
+		args = appendFlag(args, "--title", "--title", *input.Title)
 	}
 	if input.Description != nil {
-		args = append(args, "-d", *input.Description)
+		args = appendFlag(args, "-d", "--description", *input.Description)
 	}
 	if input.Status != nil {
 		args = append(args, "-s", string(*input.Status))
 	}
 	if input.Priority != nil {
-		args = append(args, "-p", formatPriority(*input.Priority))
+		args = appendFlag(args, "-p", "--priority", formatPriority(*input.Priority))
 	}
 	if input.Assignee != nil {
-		args = append(args, "-a", *input.Assignee)
+		args = appendFlag(args, "-a", "--assignee", *input.Assignee)
 	}
 	if input.ClearDefer {
 		args = append(args, "--defer", "")
@@ -414,6 +456,9 @@ func (b *BDDolt) Release(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	if cur.Status == StatusClosed {
+		return fmt.Errorf("%w: task %s is closed", ErrNotOwner, id)
+	}
 	if b.actor != "" && cur.Assignee != "" && cur.Assignee != b.actor {
 		return fmt.Errorf("%w: task %s owned by %q", ErrNotOwner, id, cur.Assignee)
 	}
@@ -444,6 +489,9 @@ func (b *BDDolt) Close(ctx context.Context, id string, input CloseInput) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: Close", ErrReadOnly)
 	}
+	if err := validateTaskID(id); err != nil {
+		return err
+	}
 	if input.IfAssignee != "" {
 		cur, err := b.Get(ctx, id)
 		if err != nil {
@@ -455,7 +503,7 @@ func (b *BDDolt) Close(ctx context.Context, id string, input CloseInput) error {
 	}
 	args := []string{"close", id}
 	if input.Reason != "" {
-		args = append(args, "--reason", input.Reason)
+		args = appendFlag(args, "--reason", "--reason", input.Reason)
 	}
 	if input.Force {
 		args = append(args, "--force")
@@ -469,6 +517,9 @@ func (b *BDDolt) AddDependency(ctx context.Context, id, dependsOnID string) erro
 	if b.readOnly {
 		return fmt.Errorf("%w: AddDependency", ErrReadOnly)
 	}
+	if err := validateTaskID(id, dependsOnID); err != nil {
+		return err
+	}
 	_, err := b.run(ctx, "dep", "add", id, dependsOnID)
 	return err
 }
@@ -478,12 +529,18 @@ func (b *BDDolt) RemoveDependency(ctx context.Context, id, dependsOnID string) e
 	if b.readOnly {
 		return fmt.Errorf("%w: RemoveDependency", ErrReadOnly)
 	}
+	if err := validateTaskID(id, dependsOnID); err != nil {
+		return err
+	}
 	_, err := b.run(ctx, "dep", "remove", id, dependsOnID)
 	return err
 }
 
 // Dependencies lists dependencies for id.
 func (b *BDDolt) Dependencies(ctx context.Context, id string) ([]DependencyRef, error) {
+	if err := validateTaskID(id); err != nil {
+		return nil, err
+	}
 	out, err := b.run(ctx, "dep", "list", id)
 	if err != nil {
 		return nil, err
@@ -519,7 +576,13 @@ func (b *BDDolt) AddLabel(ctx context.Context, id, label string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: AddLabel", ErrReadOnly)
 	}
-	_, err := b.run(ctx, "label", "add", id, label)
+	if err := validateTaskID(id); err != nil {
+		return err
+	}
+	if err := validateBeadsLabels(label); err != nil {
+		return err
+	}
+	_, err := b.run(ctx, withPositional([]string{"label", "add", id}, label)...)
 	return err
 }
 
@@ -528,7 +591,13 @@ func (b *BDDolt) RemoveLabel(ctx context.Context, id, label string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
 	}
-	_, err := b.run(ctx, "label", "remove", id, label)
+	if err := validateTaskID(id); err != nil {
+		return err
+	}
+	if err := validateBeadsLabels(label); err != nil {
+		return err
+	}
+	_, err := b.run(ctx, withPositional([]string{"label", "remove", id}, label)...)
 	return err
 }
 
@@ -537,12 +606,18 @@ func (b *BDDolt) AddComment(ctx context.Context, id, body string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: AddComment", ErrReadOnly)
 	}
-	_, err := b.run(ctx, "comments", "add", id, body)
+	if err := validateTaskID(id); err != nil {
+		return err
+	}
+	_, err := b.run(ctx, withPositional([]string{"comments", "add", id}, body)...)
 	return err
 }
 
 // Comments lists comments on a task.
 func (b *BDDolt) Comments(ctx context.Context, id string) ([]Comment, error) {
+	if err := validateTaskID(id); err != nil {
+		return nil, err
+	}
 	out, err := b.run(ctx, "comments", id)
 	if err != nil {
 		return nil, err
@@ -583,6 +658,19 @@ func (b *BDDolt) SetMetadata(ctx context.Context, id, key, value string) error {
 	if strings.TrimSpace(key) == "" || strings.Contains(key, "=") {
 		return fmt.Errorf("%w: metadata key must be non-empty and must not contain '='", ErrInvalidConfig)
 	}
-	_, err := b.run(ctx, "update", id, "--set-metadata", key+"="+value)
+	if err := validateTaskID(id); err != nil {
+		return err
+	}
+	args := []string{"update", id, "--set-metadata", key + "=" + value}
+	if json.Valid([]byte(value)) {
+		// --set-metadata turns 5.0 into the number 5 and null into nothing.
+		// --metadata merges an object and keeps the string as it is.
+		obj, err := json.Marshal(map[string]string{key: value})
+		if err != nil {
+			return err
+		}
+		args = []string{"update", id, "--metadata", string(obj)}
+	}
+	_, err := b.run(ctx, args...)
 	return err
 }
