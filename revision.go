@@ -195,6 +195,13 @@ func followBeadsRedirect(beadsDir, boundary string) string {
 	return beadsDir
 }
 
+// hasForeignRedirect reports whether beadsDir still redirects to another
+// directory after followBeadsRedirect, because the target is out of bounds. The
+// CLI follows such a redirect, so beadsDir's own files would never change.
+func hasForeignRedirect(beadsDir string) bool {
+	return followBeadsRedirect(beadsDir, "") != beadsDir
+}
+
 // beadsWalkBound returns the effective .beads parent-walk bound from an
 // optional argument list; callers that omit it get the repository-anchored
 // default (0).
@@ -293,7 +300,7 @@ func resolveBRRevisionPathsWithEnv(dir string, env envPolicy, maxParentWalk ...i
 	}
 
 	beadsDir, ok := findBeadsDirWithEnv(baseDir, env, beadsWalkBound(maxParentWalk))
-	if !ok {
+	if !ok || hasForeignRedirect(beadsDir) {
 		return brRevisionPaths{}, false
 	}
 	meta := readBeadsMetadata(beadsDir)
@@ -370,6 +377,9 @@ func resolveBDDoltManifestsWithEnv(dir string, env envPolicy, maxParentWalk ...i
 	beadsDir, ok := findBeadsDirWithEnv(dir, env, beadsWalkBound(maxParentWalk))
 	if !ok {
 		return nil, "bd-dolt local manifest not found", false
+	}
+	if hasForeignRedirect(beadsDir) {
+		return nil, "bd-dolt .beads/redirect points outside the searched directories", false
 	}
 	meta := readBeadsMetadata(beadsDir)
 	if host := strings.TrimSpace(meta.DoltServerHost); host != "" && !isLoopbackHost(host) {

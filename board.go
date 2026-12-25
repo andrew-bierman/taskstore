@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -201,6 +202,10 @@ type Board struct {
 	// pendingClaims holds the token of a claim whose outcome is unknown,
 	// by task ID. See claimTask.
 	pendingClaims map[string]string
+
+	// claimMu keeps a renewed expiry from being written back over a claim that
+	// was removed after refreshClaimUntil read it.
+	claimMu sync.Mutex
 }
 
 var _ TaskStore = (*Board)(nil)
@@ -564,6 +569,8 @@ func (b *Board) storeClaim(ctx context.Context, id string, claim BoardClaim) err
 
 // removeClaim deletes the claim stored for id when its epoch still matches.
 func (b *Board) removeClaim(ctx context.Context, id string, epoch int) error {
+	b.claimMu.Lock()
+	defer b.claimMu.Unlock()
 	if err := b.claimStore.DeleteClaim(ctx, id, epoch); err != nil {
 		return fmt.Errorf("delete board claim for task %s: %w", id, err)
 	}
@@ -574,6 +581,8 @@ func (b *Board) removeClaim(ctx context.Context, id string, epoch int) error {
 // claim untouched when it is missing, carries another epoch, or already
 // expires later than until.
 func (b *Board) refreshClaimUntil(ctx context.Context, id string, epoch int, until string) error {
+	b.claimMu.Lock()
+	defer b.claimMu.Unlock()
 	cur, ok, err := b.loadClaim(ctx, id)
 	if err != nil {
 		return err
@@ -1253,6 +1262,8 @@ func isBoardTerminalClaimReleaseError(err error) bool {
 //   - With an active local claim, Close completes the task; if that claim was
 //     lost, it returns an error matching [ErrLostRace] unless
 //     [CloseInput.Force] is set, in which case it cancels the task instead.
+//     A claim that already completed the task (an earlier Close whose response
+//     was lost) is not lost: Close returns nil.
 //   - With no local claim, Close claims the task first and then completes it,
 //     persisting nothing in the claim store on success. A claim rejected with
 //     task_finished returns nil, so closing an already-finished task is
@@ -1276,6 +1287,12 @@ func (b *Board) Close(ctx context.Context, id string, input CloseInput) error {
 			return err
 		}
 		if !matched {
+			// A completed task has no holder left to match.
+			if claim, held, err := b.loadClaim(ctx, id); err != nil {
+				return err
+			} else if held && b.completedByClaim(ctx, id, claim) {
+				return b.removeClaim(ctx, id, claim.Epoch)
+			}
 			return fmt.Errorf("%w: assignee %q != %q", ErrLostRace, cur.Assignee, input.IfAssignee)
 		}
 	}
@@ -1296,6 +1313,9 @@ func (b *Board) Close(ctx context.Context, id string, input CloseInput) error {
 			return b.removeClaim(ctx, id, claim.Epoch)
 		}
 		if lost, mapped := b.handleClaimError(ctx, id, claim.Epoch, err); lost {
+			if b.completedByClaim(ctx, id, claim) {
+				return nil
+			}
 			if !input.Force {
 				return b.lostRaceError(ctx, id)
 			}
@@ -1345,6 +1365,14 @@ func (b *Board) Close(ctx context.Context, id string, input CloseInput) error {
 		}
 	}
 	return mapBoardError(id, err)
+}
+
+// completedByClaim reports whether claim is the one that completed task id.
+// Every claim raises the task's epoch and only the claim holding a task can
+// complete it, so a completed task still at claim's epoch was completed by it.
+func (b *Board) completedByClaim(ctx context.Context, id string, claim BoardClaim) bool {
+	msg, err := b.taskMessage(ctx, id)
+	return err == nil && claim.Epoch > 0 && msg.Task.State == "completed" && msg.Task.Epoch == claim.Epoch
 }
 
 func (b *Board) cancelTask(ctx context.Context, id, reason string) error {
@@ -1726,11 +1754,24 @@ var boardTitleBreaks = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
 
 func formatBoardTaskText(title, description string) string {
 	title = boardTitleBreaks.Replace(strings.TrimSpace(title))
-	description = strings.TrimSpace(description)
+	description = trimBoardDescription(description)
 	if description == "" {
 		return title
 	}
 	return title + "\n\n" + description
+}
+
+// trimBoardDescription drops blank lines around a description but keeps the
+// first line's indentation, which is meaningful in Markdown.
+func trimBoardDescription(s string) string {
+	s = strings.TrimRightFunc(s, unicode.IsSpace)
+	for {
+		line, rest, more := strings.Cut(s, "\n")
+		if !more || strings.TrimSpace(line) != "" {
+			return s
+		}
+		s = rest
+	}
 }
 
 func splitBoardTaskText(text string) (string, string) {
@@ -1739,7 +1780,7 @@ func splitBoardTaskText(text string) (string, string) {
 		return "", ""
 	}
 	if idx := strings.IndexByte(normalized, '\n'); idx != -1 {
-		return strings.TrimSpace(normalized[:idx]), strings.TrimSpace(normalized[idx+1:])
+		return strings.TrimSpace(normalized[:idx]), trimBoardDescription(normalized[idx+1:])
 	}
 	return normalized, ""
 }
@@ -1924,8 +1965,17 @@ func isValidBoardLabelKey(key string) bool {
 	return true
 }
 
+// isValidBoardLabelValue applies the board's limit of 256 characters, which it
+// counts in UTF-16 units. Invalid UTF-8 cannot be sent as JSON unchanged.
 func isValidBoardLabelValue(value string) bool {
-	if len(value) > 256 {
+	if !utf8.ValidString(value) {
+		return false
+	}
+	units := 0
+	for _, r := range value {
+		units += utf16.RuneLen(r)
+	}
+	if units > 256 {
 		return false
 	}
 	for i := 0; i < len(value); i++ {

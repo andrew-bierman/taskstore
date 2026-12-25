@@ -25,6 +25,13 @@ func clearTrackerEnv(t *testing.T) {
 	}
 }
 
+// isolateFakeTK keeps the tk adapter's own directory scan away from a .tickets
+// in a parent of the temp dir, so a test with a fake tk sees only its output.
+func isolateFakeTK(t *testing.T) {
+	t.Helper()
+	t.Setenv("TICKETS_DIR", filepath.Join(t.TempDir(), "missing"))
+}
+
 func TestBRSQLiteRevisionZeroSubprocessAndEdgeCases(t *testing.T) {
 	clearTrackerEnv(t)
 	ctx := context.Background()

@@ -440,6 +440,18 @@ func disallowBoardRedirect(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
+// isTrustedBoardRedirect reports whether a redirect the caller's client follows
+// may carry the board's credentials. net/http applies the same host rule to
+// Authorization, but forwards every other header, Cloudflare Access secrets
+// included, to any host, and all of them from https to http.
+func isTrustedBoardRedirect(from, to *url.URL) bool {
+	if from.Scheme == "https" && to.Scheme != "https" {
+		return false
+	}
+	fromHost, toHost := strings.ToLower(from.Hostname()), strings.ToLower(to.Hostname())
+	return toHost == fromHost || strings.HasSuffix(toHost, "."+fromHost)
+}
+
 // NewBoardHTTPBackend validates cfg and constructs an HTTP [BoardBackend].
 func NewBoardHTTPBackend(cfg BoardHTTPConfig) (*BoardHTTPBackend, error) {
 	rawURL := strings.TrimSpace(cfg.URL)
@@ -511,8 +523,18 @@ func NewBoardHTTPBackend(cfg BoardHTTPConfig) (*BoardHTTPBackend, error) {
 		client = &http.Client{CheckRedirect: disallowBoardRedirect}
 	} else {
 		cp := *cfg.HTTPClient
-		if cp.CheckRedirect == nil {
+		if follow := cp.CheckRedirect; follow == nil {
 			cp.CheckRedirect = disallowBoardRedirect
+		} else {
+			cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+				if len(via) > 0 && !isTrustedBoardRedirect(via[0].URL, req.URL) {
+					req.Header.Del("Authorization")
+					for k := range hdrs {
+						req.Header.Del(k)
+					}
+				}
+				return follow(req, via)
+			}
 		}
 		client = &cp
 	}

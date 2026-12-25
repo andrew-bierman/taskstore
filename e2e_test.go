@@ -26,6 +26,30 @@ func runSetupCmd(t *testing.T, dir, bin string, args ...string) {
 	}
 }
 
+// initTracker runs `<bin> init` for br or bd so that neither the init nor any
+// later command in the test can reach a store outside dir, such as a real
+// ~/.beads when TMPDIR is under the home directory:
+//
+//   - Both CLIs walk up from the working directory looking for .beads, and init
+//     does so before creating one: bd init adopts or refuses the ancestor store,
+//     and br init takes its write locks. br also ignores .git boundaries. Naming
+//     the store with BEADS_DIR stops the walk; afterwards dir/.beads exists and
+//     is found first.
+//   - bd writes usage events to ~/.beads, so the home directory is a temp dir.
+func initTracker(t *testing.T, dir, bin string, args ...string) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	cmd := exec.Command(bin, append([]string{"init"}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "BEADS_DIR="+filepath.Join(dir, ".beads"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%s init %v failed: %v\n%s", bin, args, err, out)
+	}
+}
+
 func requireBinary(t *testing.T, name string) string {
 	t.Helper()
 	p, err := exec.LookPath(name)
@@ -43,7 +67,7 @@ func TestE2EBRSQLiteRoundTripAndConcurrency(t *testing.T) {
 	clearTrackerEnv(t)
 	brBin := requireBinary(t, "br")
 	dir := t.TempDir()
-	runSetupCmd(t, dir, brBin, "init")
+	initTracker(t, dir, brBin)
 
 	// Verify unset adapter resolves to br-sqlite via Open.
 	store, err := Open(Config{Path: dir, Actor: "worker-a", Timeout: 15 * time.Second})
@@ -253,7 +277,7 @@ func TestE2EBRSQLiteListDependencies(t *testing.T) {
 
 	t.Run("auto_flushed_types_and_closed_blockers", func(t *testing.T) {
 		dir := t.TempDir()
-		runSetupCmd(t, dir, brBin, "init", "--prefix", "dep")
+		initTracker(t, dir, brBin, "--prefix", "dep")
 
 		store, err := Open(Config{Adapter: AdapterBRSQLite, Path: dir, Actor: "worker-dep", Timeout: 15 * time.Second})
 		if err != nil {
@@ -312,7 +336,7 @@ func TestE2EBRSQLiteListDependencies(t *testing.T) {
 
 	t.Run("bulk_import_fresh_jsonl_fast_path", func(t *testing.T) {
 		dir := t.TempDir()
-		runSetupCmd(t, dir, brBin, "init", "--prefix", "bulk")
+		initTracker(t, dir, brBin, "--prefix", "bulk")
 
 		const totalIssues = 50
 		const withDeps = 35
@@ -510,7 +534,7 @@ func TestE2EBRSQLiteListDependencies(t *testing.T) {
 
 	t.Run("dirty_unflushed_db_falls_back_to_show", func(t *testing.T) {
 		dir := t.TempDir()
-		runSetupCmd(t, dir, brBin, "init", "--prefix", "dirty")
+		initTracker(t, dir, brBin, "--prefix", "dirty")
 
 		store, err := Open(Config{Adapter: AdapterBRSQLite, Path: dir, Actor: "worker-dirty", Timeout: 20 * time.Second})
 		if err != nil {
@@ -579,7 +603,7 @@ func TestE2EBDDoltRoundTrip(t *testing.T) {
 	clearTrackerEnv(t)
 	bdBin := requireBinary(t, "bd")
 	dir := t.TempDir()
-	runSetupCmd(t, dir, bdBin, "init", "--non-interactive", "--prefix", "e2e")
+	initTracker(t, dir, bdBin, "--non-interactive", "--prefix", "e2e")
 
 	store, err := Open(Config{
 		Adapter: AdapterBDDolt,
@@ -700,7 +724,7 @@ func TestE2EBRSQLiteRevisionNoAutoFlush(t *testing.T) {
 	clearTrackerEnv(t)
 	brBin := requireBinary(t, "br")
 	dir := t.TempDir()
-	runSetupCmd(t, dir, brBin, "init", "--prefix", "rev")
+	initTracker(t, dir, brBin, "--prefix", "rev")
 
 	store, err := Open(Config{Adapter: AdapterBRSQLite, Path: dir, Actor: "worker-rev", Timeout: 15 * time.Second})
 	if err != nil {
@@ -748,7 +772,7 @@ func TestE2EBRSQLiteBulkReadAndComments(t *testing.T) {
 
 	t.Run("fresh_jsonl_fast_path_hydrates_comments_and_text_fields", func(t *testing.T) {
 		dir := t.TempDir()
-		runSetupCmd(t, dir, brBin, "init", "--prefix", "blk")
+		initTracker(t, dir, brBin, "--prefix", "blk")
 
 		const totalIssues = 20
 		now := "2026-06-01T12:00:00Z"
@@ -896,7 +920,7 @@ func TestE2EBRSQLiteBulkReadAndComments(t *testing.T) {
 
 	t.Run("dirty_unflushed_comments_fall_back_to_batched_show_readonly", func(t *testing.T) {
 		dir := t.TempDir()
-		runSetupCmd(t, dir, brBin, "init", "--prefix", "drc")
+		initTracker(t, dir, brBin, "--prefix", "drc")
 
 		store, err := Open(Config{Adapter: AdapterBRSQLite, Path: dir, Actor: "worker-drc", Timeout: 20 * time.Second})
 		if err != nil {
@@ -981,6 +1005,8 @@ func TestE2ETKRoundTrip(t *testing.T) {
 	clearTrackerEnv(t)
 	requireBinary(t, "tk")
 	dir := t.TempDir()
+	// Without its own .tickets, tk create would use one in a parent directory.
+	mustMkdirAll(t, filepath.Join(dir, ".tickets"))
 
 	store, err := Open(Config{
 		Adapter: AdapterTK,
@@ -1082,7 +1108,7 @@ func TestE2EBRSQLiteReadOnlyAndEnvScrub(t *testing.T) {
 	clearTrackerEnv(t)
 	brBin := requireBinary(t, "br")
 	dir := t.TempDir()
-	runSetupCmd(t, dir, brBin, "init", "--prefix", "ro")
+	initTracker(t, dir, brBin, "--prefix", "ro")
 
 	// Stat DB + WAL right after br init BEFORE any read. With ReadOnly: true
 	// (--no-auto-import), even the very first List must not write to beads.db!
@@ -1172,7 +1198,7 @@ func TestE2EBDDoltReadOnlyAndEnvScrub(t *testing.T) {
 	clearTrackerEnv(t)
 	bdBin := requireBinary(t, "bd")
 	dir := t.TempDir()
-	runSetupCmd(t, dir, bdBin, "init", "--non-interactive", "--prefix", "ro")
+	initTracker(t, dir, bdBin, "--non-interactive", "--prefix", "ro")
 
 	rwStore, err := Open(Config{
 		Adapter: AdapterBDDolt,

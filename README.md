@@ -53,8 +53,8 @@ Two core invariants keep adapters predictable:
    over `@vercel/board`'s HTTP API or an injected `BoardBackend`. CLI adapters
    still read tracker files directly and read-only: `Revisioner` fingerprints
    local metadata and headers, and `br-sqlite` reads and parses the
-   verified-fresh JSONL export to hydrate dependencies and comments in bulk. No
-   adapter opens a database engine or takes a backend write lock, so each
+   verified-fresh JSONL export to hydrate dependencies and comments in bulk, and
+   `tk` reads `.tickets/*.md` to list closed tickets. No adapter opens a database engine or takes a backend write lock, so each
    backend retains full control over write locks, schema migrations, and crash
    recovery.
 2. **Runtime capability discovery.** Trackers differ in what they support

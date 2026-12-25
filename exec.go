@@ -226,7 +226,16 @@ func runSubprocessWithOptions(ctx context.Context, opts subprocessOptions, bin s
 	err := cmd.Run()
 	killProcessGroup(cmd)
 
-	if runCtx.Err() != nil {
+	// Wait reports ErrWaitDelay only when the command itself exited 0 but a
+	// background process still held its output pipes. The command's work is
+	// done and its own output has been read, so that is a success.
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
+
+	// A command that finished successfully stays successful even if the context
+	// ended while its output was being drained.
+	if err != nil && runCtx.Err() != nil {
 		err = runCtx.Err()
 	} else if stdout.overflowErr != nil {
 		err = stdout.overflowErr

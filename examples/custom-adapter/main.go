@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -221,7 +222,7 @@ func handle(path string, req request) (any, *rpcError) {
 			return nil, err
 		}
 		t.Title = p.Title
-		t.UpdatedAt = now
+		touch(t, now)
 		if err := saveState(path, state); err != nil {
 			return nil, &rpcError{Code: "storage_error", Message: err.Error()}
 		}
@@ -248,7 +249,7 @@ func handle(path string, req request) (any, *rpcError) {
 		if p.Until != "" {
 			t.Metadata["defer_until"] = p.Until
 		}
-		t.UpdatedAt = now
+		touch(t, now)
 		if err := saveState(path, state); err != nil {
 			return nil, &rpcError{Code: "storage_error", Message: err.Error()}
 		}
@@ -271,7 +272,7 @@ func handle(path string, req request) (any, *rpcError) {
 		t.Status = "in_progress"
 		t.State = "in_progress"
 		t.Assignee = req.Actor
-		t.UpdatedAt = now
+		touch(t, now)
 		if err := saveState(path, state); err != nil {
 			return nil, &rpcError{Code: "storage_error", Message: err.Error()}
 		}
@@ -294,7 +295,7 @@ func handle(path string, req request) (any, *rpcError) {
 		t.Status = "open"
 		t.State = "open"
 		t.Assignee = ""
-		t.UpdatedAt = now
+		touch(t, now)
 		if err := saveState(path, state); err != nil {
 			return nil, &rpcError{Code: "storage_error", Message: err.Error()}
 		}
@@ -314,7 +315,7 @@ func handle(path string, req request) (any, *rpcError) {
 		if t.Status != "in_progress" || (t.Assignee != "" && t.Assignee != req.Actor) {
 			return nil, &rpcError{Code: "not_owner", Message: fmt.Sprintf("task %s is %s (assignee %q)", t.ID, t.Status, t.Assignee)}
 		}
-		t.UpdatedAt = now
+		touch(t, now)
 		if err := saveState(path, state); err != nil {
 			return nil, &rpcError{Code: "storage_error", Message: err.Error()}
 		}
@@ -344,7 +345,7 @@ func handle(path string, req request) (any, *rpcError) {
 			}
 			t.Metadata["close_reason"] = p.Reason
 		}
-		t.UpdatedAt = now
+		touch(t, now)
 		if err := saveState(path, state); err != nil {
 			return nil, &rpcError{Code: "storage_error", Message: err.Error()}
 		}
@@ -378,7 +379,7 @@ func handle(path string, req request) (any, *rpcError) {
 			next = append(next, add)
 		}
 		t.Labels = next
-		t.UpdatedAt = now
+		touch(t, now)
 		if err := saveState(path, state); err != nil {
 			return nil, &rpcError{Code: "storage_error", Message: err.Error()}
 		}
@@ -404,7 +405,7 @@ func handle(path string, req request) (any, *rpcError) {
 			Body:      p.Body,
 			CreatedAt: now,
 		})
-		t.UpdatedAt = now
+		touch(t, now)
 		if err := saveState(path, state); err != nil {
 			return nil, &rpcError{Code: "storage_error", Message: err.Error()}
 		}
@@ -444,7 +445,7 @@ func handle(path string, req request) (any, *rpcError) {
 			t.Metadata = map[string]string{}
 		}
 		t.Metadata[p.Key] = p.Value
-		t.UpdatedAt = now
+		touch(t, now)
 		if err := saveState(path, state); err != nil {
 			return nil, &rpcError{Code: "storage_error", Message: err.Error()}
 		}
@@ -453,6 +454,14 @@ func handle(path string, req request) (any, *rpcError) {
 	default:
 		return nil, &rpcError{Code: "unsupported", Message: fmt.Sprintf("unknown method %q", req.Method)}
 	}
+}
+
+// touch records a mutation: it stamps UpdatedAt and bumps the revision token so
+// callers comparing Issue.Revision see the change.
+func touch(t *issue, now string) {
+	t.UpdatedAt = now
+	rev, _ := strconv.Atoi(t.Revision)
+	t.Revision = strconv.Itoa(rev + 1)
 }
 
 func decodeParams(raw json.RawMessage, dst any) *rpcError {

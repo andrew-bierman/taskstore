@@ -21,6 +21,8 @@ const (
 	omnigentPageLimit        = 100
 	maxOmnigentPages         = 1000
 	omnigentMaxResponseBytes = DefaultMaxOutputBytes
+	// omnigentLeadIdentity is the fixed identity id of a project's Lead role.
+	omnigentLeadIdentity = "00000000000000000000000000000001"
 )
 
 // OmnigentConfig configures the Omnigent Factory HTTP tickets adapter.
@@ -158,6 +160,10 @@ type omnigentTicket struct {
 	UpdatedAt    int64           `json:"updated_at"`
 	CompletedAt  *int64          `json:"completed_at,omitempty"`
 	Ask          json.RawMessage `json:"ask,omitempty"`
+
+	// ended is set by markEnded: the ticket is in one of the project's own
+	// end stages, whose id says nothing to mapOmnigentStage.
+	ended bool
 }
 
 type omnigentTicketList struct {
@@ -323,26 +329,38 @@ func (o *Omnigent) Create(ctx context.Context, input CreateInput) (Task, error) 
 	if err := o.checkTicket(created); err != nil {
 		return Task{}, err
 	}
-	return omnigentTicketToTask(created), nil
+	tickets := []omnigentTicket{created}
+	if err := o.markEnded(ctx, tickets); err != nil {
+		return Task{}, fmt.Errorf("created ticket %s but could not read its stage: %w", created.ID, err)
+	}
+	return omnigentTicketToTask(tickets[0]), nil
 }
 
 // Update modifies mutable ticket fields via PATCH.
 func (o *Omnigent) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
+	tk, err := o.updateRaw(ctx, id, input)
+	if err != nil {
+		return Task{}, err
+	}
+	return omnigentTicketToTask(tk), nil
+}
+
+func (o *Omnigent) updateRaw(ctx context.Context, id string, input UpdateInput) (omnigentTicket, error) {
 	if o.readOnly {
-		return Task{}, fmt.Errorf("%w: Update", ErrReadOnly)
+		return omnigentTicket{}, fmt.Errorf("%w: Update", ErrReadOnly)
 	}
 	if err := validateOmnigentID("ticket", id); err != nil {
-		return Task{}, err
+		return omnigentTicket{}, err
 	}
 	if input.Title == nil && input.Description == nil && input.Status == nil &&
 		input.Priority == nil && input.Assignee == nil && input.DeferUntil == nil && !input.ClearDefer {
-		return o.Get(ctx, id)
+		return o.getRaw(ctx, id)
 	}
 	if input.Title != nil && strings.TrimSpace(*input.Title) == "" {
-		return Task{}, fmt.Errorf("%w: title must not be empty", ErrInvalidConfig)
+		return omnigentTicket{}, fmt.Errorf("%w: title must not be empty", ErrInvalidConfig)
 	}
 	if input.ClearDefer && input.Status != nil && *input.Status == StatusDeferred {
-		return Task{}, fmt.Errorf("%w: cannot clear the defer and set status deferred together", ErrInvalidConfig)
+		return omnigentTicket{}, fmt.Errorf("%w: cannot clear the defer and set status deferred together", ErrInvalidConfig)
 	}
 
 	req := omnigentEditRequest{
@@ -352,7 +370,7 @@ func (o *Omnigent) Update(ctx context.Context, id string, input UpdateInput) (Ta
 	if input.Status != nil {
 		stage, addLabels, removeLabels, err := omnigentStatusMutation(*input.Status)
 		if err != nil {
-			return Task{}, err
+			return omnigentTicket{}, err
 		}
 		req.StageID = &stage
 		req.AddLabels = append(req.AddLabels, addLabels...)
@@ -390,13 +408,15 @@ func (o *Omnigent) Update(ctx context.Context, id string, input UpdateInput) (Ta
 	var updated omnigentTicket
 	path := fmt.Sprintf("/v1/projects/%s/tickets/%s", url.PathEscape(o.projectID), url.PathEscape(id))
 	if err := o.doJSON(ctx, http.MethodPatch, path, req, &updated); err != nil {
-		return Task{}, err
+		return omnigentTicket{}, err
 	}
 	if updated.ID == "" {
 		// The write landed but the server sent no ticket back (204, say).
-		return o.Get(ctx, id)
+		return o.getRaw(ctx, id)
 	}
-	return omnigentTicketToTask(updated), nil
+	tickets := []omnigentTicket{updated}
+	err := o.markEnded(ctx, tickets)
+	return tickets[0], err
 }
 
 // Claim assigns and moves a ticket to in_progress for the configured actor.
@@ -415,10 +435,11 @@ func (o *Omnigent) Claim(ctx context.Context, id string) (Task, error) {
 	if cur.Status == StatusClosed {
 		return Task{}, &LostRaceError{ID: id}
 	}
-	if cur.Assignee != "" && cur.Assignee != o.actor {
+	mine := omnigentAssignedTo(raw, o.actor)
+	if cur.Assignee != "" && !mine {
 		return Task{}, &LostRaceError{ID: id, Owner: cur.Assignee}
 	}
-	if cur.Status == StatusInProgress && cur.Assignee == o.actor {
+	if cur.Status == StatusInProgress && mine {
 		return cur, nil
 	}
 	// An unanswered question keeps the ticket at needs-human whatever stage it
@@ -428,14 +449,15 @@ func (o *Omnigent) Claim(ctx context.Context, id string) (Task, error) {
 	}
 	status := StatusInProgress
 	assignee := o.actor
-	claimed, err := o.Update(ctx, id, UpdateInput{
+	updated, err := o.updateRaw(ctx, id, UpdateInput{
 		Status:   &status,
 		Assignee: &assignee,
 	})
 	if err != nil {
 		return Task{}, err
 	}
-	if claimed.Assignee != o.actor {
+	claimed := omnigentTicketToTask(updated)
+	if !omnigentAssignedTo(updated, o.actor) {
 		// Best effort: do not leave the ticket in progress with no owner.
 		if claimed.Assignee == "" && cur.Status != StatusInProgress {
 			_, _ = o.Update(ctx, id, UpdateInput{Status: &cur.Status})
@@ -453,11 +475,12 @@ func (o *Omnigent) Release(ctx context.Context, id string) error {
 	if o.actor == "" {
 		return fmt.Errorf("%w: actor is required for Release", ErrInvalidConfig)
 	}
-	cur, err := o.Get(ctx, id)
+	raw, err := o.getRaw(ctx, id)
 	if err != nil {
 		return err
 	}
-	if cur.Assignee != o.actor {
+	cur := omnigentTicketToTask(raw)
+	if !omnigentAssignedTo(raw, o.actor) {
 		return fmt.Errorf("%w: ticket %s is assigned to %q", ErrNotOwner, id, cur.Assignee)
 	}
 	// Close keeps the assignee label; releasing would reopen the ticket.
@@ -481,11 +504,12 @@ func (o *Omnigent) Heartbeat(ctx context.Context, id string) error {
 	if o.actor == "" {
 		return fmt.Errorf("%w: actor is required for Heartbeat", ErrInvalidConfig)
 	}
-	cur, err := o.Get(ctx, id)
+	raw, err := o.getRaw(ctx, id)
 	if err != nil {
 		return err
 	}
-	if cur.Status != StatusInProgress || cur.Assignee != o.actor {
+	cur := omnigentTicketToTask(raw)
+	if cur.Status != StatusInProgress || !omnigentAssignedTo(raw, o.actor) {
 		return fmt.Errorf("%w: ticket %s is not actively claimed by %q", ErrNotOwner, id, o.actor)
 	}
 	return nil
@@ -500,12 +524,12 @@ func (o *Omnigent) Close(ctx context.Context, id string, input CloseInput) error
 		return err
 	}
 	if strings.TrimSpace(input.IfAssignee) != "" {
-		cur, err := o.Get(ctx, id)
+		raw, err := o.getRaw(ctx, id)
 		if err != nil {
 			return err
 		}
-		if cur.Assignee != strings.TrimSpace(input.IfAssignee) {
-			return fmt.Errorf("%w: ticket %s assignee is %q, expected %q", ErrLostRace, id, cur.Assignee, input.IfAssignee)
+		if !omnigentAssignedTo(raw, input.IfAssignee) {
+			return fmt.Errorf("%w: ticket %s assignee is %q, expected %q", ErrLostRace, id, omnigentTicketToTask(raw).Assignee, input.IfAssignee)
 		}
 	}
 	doneStage := "done"
@@ -517,7 +541,16 @@ func (o *Omnigent) Close(ctx context.Context, id string, input CloseInput) error
 		req.Final = true
 	}
 	path := fmt.Sprintf("/v1/projects/%s/tickets/%s", url.PathEscape(o.projectID), url.PathEscape(id))
-	return o.doJSON(ctx, http.MethodPatch, path, req, nil)
+	err := o.doJSON(ctx, http.MethodPatch, path, req, nil)
+	var refused *omnigentHTTPError
+	if req.Final && errors.As(err, &refused) && refused.status == http.StatusBadRequest {
+		// Omnigent refuses the whole edit when a final update does not read as
+		// a full summary, which a short reason never does. Nothing was written,
+		// so close with the reason as an ordinary comment.
+		req.Final = false
+		err = o.doJSON(ctx, http.MethodPatch, path, req, nil)
+	}
+	return err
 }
 
 // AddDependency records dependsOnID in the ticket's related_ids list.
@@ -717,7 +750,44 @@ func (o *Omnigent) getRaw(ctx context.Context, id string) (omnigentTicket, error
 	if err := o.doJSON(ctx, http.MethodGet, path, nil, &tk); err != nil {
 		return omnigentTicket{}, err
 	}
-	return tk, o.checkTicket(tk)
+	if err := o.checkTicket(tk); err != nil {
+		return omnigentTicket{}, err
+	}
+	tickets := []omnigentTicket{tk}
+	err := o.markEnded(ctx, tickets)
+	return tickets[0], err
+}
+
+// markEnded sets ended on the tickets in an end stage the project named
+// itself. The project's stages are read only when a ticket is in a stage
+// mapOmnigentStage does not know.
+func (o *Omnigent) markEnded(ctx context.Context, tickets []omnigentTicket) error {
+	var endStages map[string]bool
+	for i, tk := range tickets {
+		if omnigentKnownStage(tk.StageID) {
+			continue
+		}
+		if endStages == nil {
+			var summary struct {
+				Stages []struct {
+					ID         string `json:"id"`
+					IsComplete bool   `json:"is_complete"`
+				} `json:"stages"`
+			}
+			path := fmt.Sprintf("/v1/projects/%s/tickets/summary", url.PathEscape(o.projectID))
+			// The tickets exist, so a missing summary must not read as
+			// ErrNotFound for them.
+			if err := o.doJSON(ctx, http.MethodGet, path, nil, &summary); err != nil && !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			endStages = make(map[string]bool, len(summary.Stages))
+			for _, stage := range summary.Stages {
+				endStages[stage.ID] = stage.IsComplete
+			}
+		}
+		tickets[i].ended = endStages[tk.StageID]
+	}
+	return nil
 }
 
 func (o *Omnigent) listTickets(ctx context.Context) ([]omnigentTicket, error) {
@@ -749,6 +819,9 @@ func (o *Omnigent) listTickets(ctx context.Context) ([]omnigentTicket, error) {
 			out = append(out, tk)
 		}
 		if page.NextCursor == nil || *page.NextCursor == "" || *page.NextCursor == after {
+			if err := o.markEnded(ctx, out); err != nil {
+				return nil, err
+			}
 			return out, nil
 		}
 		if after = *page.NextCursor; cursors[after] {
@@ -857,6 +930,14 @@ func (o *Omnigent) doJSON(ctx context.Context, method, path string, reqBody any,
 	return nil
 }
 
+// omnigentHTTPError is the cause of an [AdapterError] for a refused request.
+type omnigentHTTPError struct {
+	status int
+	msg    string
+}
+
+func (e *omnigentHTTPError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.status, e.msg) }
+
 func mapOmnigentHTTPError(status int, body []byte) error {
 	var errResp omnigentErrorResponse
 	_ = json.Unmarshal(body, &errResp)
@@ -888,14 +969,17 @@ func mapOmnigentHTTPError(status int, body []byte) error {
 		if code == "not_found" {
 			return fmt.Errorf("%w: %s", ErrNotFound, msg)
 		}
-		return &AdapterError{Category: "omnigent_api", Cause: fmt.Errorf("HTTP %d: %s", status, msg)}
+		return &AdapterError{Category: "omnigent_api", Cause: &omnigentHTTPError{status: status, msg: msg}}
 	default:
-		return &AdapterError{Category: "omnigent_api", Cause: fmt.Errorf("HTTP %d: %s", status, msg)}
+		return &AdapterError{Category: "omnigent_api", Cause: &omnigentHTTPError{status: status, msg: msg}}
 	}
 }
 
 func omnigentTicketToTask(tk omnigentTicket) Task {
 	status := mapOmnigentStage(tk.StageID, tk.Labels, hasOmnigentAsk(tk.Ask))
+	if tk.ended {
+		status = StatusClosed
+	}
 	var (
 		taskType string
 		assignee string
@@ -982,6 +1066,36 @@ func mapOmnigentStage(stageID string, labels []omnigentLabel, hasAsk bool) Statu
 		}
 		return StatusOpen
 	}
+}
+
+// omnigentKnownStage reports whether a stage id has a meaning of its own.
+// Every other id reads as open unless the project marks it as an end stage.
+func omnigentKnownStage(stageID string) bool {
+	norm := strings.ToLower(strings.TrimSpace(stageID))
+	return norm == "" || norm == "open" || mapOmnigentStage(norm, nil, false) != StatusOpen
+}
+
+// omnigentAssignedTo reports whether who names the ticket's assignee. Omnigent
+// accepts a role's name in any case, its id, or "orchestrator" for the Lead,
+// and shows the role's current name, so the text need not match what was sent.
+func omnigentAssignedTo(tk omnigentTicket, who string) bool {
+	who = strings.Join(strings.Fields(who), " ")
+	i := slices.IndexFunc(tk.Labels, func(l omnigentLabel) bool { return l.Key == "assignee" })
+	if i < 0 || who == "" {
+		return false
+	}
+	assignee := tk.Labels[i]
+	if strings.EqualFold(who, strings.Join(strings.Fields(assignee.Value), " ")) {
+		return true
+	}
+	if assignee.IdentityID == "" {
+		return false
+	}
+	if strings.EqualFold(who, "lead") || strings.EqualFold(who, "orchestrator") {
+		return assignee.IdentityID == omnigentLeadIdentity
+	}
+	id := strings.ReplaceAll(strings.TrimPrefix(who, "identity:"), "-", "")
+	return strings.EqualFold(id, assignee.IdentityID)
 }
 
 func omnigentStatusMutation(status Status) (stageID string, addLabels []omnigentLabel, removeLabels []string, err error) {

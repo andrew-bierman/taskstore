@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +31,8 @@ const (
 	// brMinLockTimeout is br's --lock-timeout granularity: the flag takes whole
 	// milliseconds, so a positive value below 1ms cannot be expressed.
 	brMinLockTimeout = time.Millisecond
+	// brStatusTombstone is the status br gives a deleted issue.
+	brStatusTombstone Status = "tombstone"
 )
 
 // BRSQLite implements TaskStore by shelling out to the beads_rust (br) CLI.
@@ -202,17 +205,42 @@ func isTransientBRLock(msg string) bool {
 		strings.Contains(msg, "temporarily unavailable")
 }
 
+// brErrorCodePattern extracts the code of br's structured error from a
+// lowercased failure message, skipping any log lines around it.
+var brErrorCodePattern = regexp.MustCompile(`"error"\s*:\s*\{\s*"code"\s*:\s*"([a-z_]+)"`)
+
 func mapBRError(msg string, err error) error {
+	code := ""
+	if m := brErrorCodePattern.FindStringSubmatch(msg); m != nil {
+		code = m[1]
+	}
+	// Without a structured code, fall back to the message. With one, "not
+	// found" may only be hint text or describe the workspace, not the task.
+	notFound := strings.Contains(msg, "not found") || strings.Contains(msg, "no issue")
+	if code != "" {
+		notFound = code == "issue_not_found" || code == "invalid_id" ||
+			(code == "validation_failed" && strings.Contains(msg, " tombstone issue: ")) ||
+			(code == "nothing_to_do" && strings.Contains(msg, "already tombstone"))
+	}
 	switch {
-	case strings.Contains(msg, "not found") || strings.Contains(msg, "no issue"):
+	case notFound:
 		return fmt.Errorf("%w: %s", ErrNotFound, msg)
-	case strings.Contains(msg, "already claimed") || strings.Contains(msg, "lost_race"):
+	case strings.Contains(msg, "already claimed") || strings.Contains(msg, "already assigned to") || strings.Contains(msg, "lost_race"):
 		return fmt.Errorf("%w: %s", ErrLostRace, msg)
 	case strings.Contains(msg, "not owner") || (strings.Contains(msg, "cannot close") && strings.Contains(msg, "assignee")):
 		return fmt.Errorf("%w: %s", ErrNotOwner, msg)
 	default:
 		return &AdapterError{Category: "br_cli", Cause: fmt.Errorf("%w: %s", err, strings.TrimSpace(msg))}
 	}
+}
+
+// appendPositionalFlag appends value as a positional argument, or as
+// flag=value when it starts with "-" and br would parse it as a flag.
+func appendPositionalFlag(args []string, flag, value string) []string {
+	if strings.HasPrefix(value, "-") {
+		return append(args, flag+"="+value)
+	}
+	return append(args, value)
 }
 
 // Capabilities reports supported optional operations for br-sqlite.
@@ -598,6 +626,9 @@ func (b *BRSQLite) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 
 // Get retrieves a single task by ID via br show --json.
 func (b *BRSQLite) Get(ctx context.Context, id string) (Task, error) {
+	if err := validateTaskID(id); err != nil {
+		return Task{}, err
+	}
 	out, err := b.run(ctx, "show", id)
 	if err != nil {
 		return Task{}, err
@@ -608,6 +639,10 @@ func (b *BRSQLite) Get(ctx context.Context, id string) (Task, error) {
 	}
 	if len(tasks) == 0 {
 		return Task{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	// br keeps a deleted issue as a tombstone that br show still returns.
+	if tasks[0].Status == brStatusTombstone {
+		return Task{}, fmt.Errorf("%w: %s is deleted", ErrNotFound, id)
 	}
 	return tasks[0], nil
 }
@@ -624,21 +659,24 @@ func (b *BRSQLite) Create(ctx context.Context, input CreateInput) (Task, error) 
 	if len(input.Metadata) > 0 {
 		return Task{}, fmt.Errorf("%w: br-sqlite CLI does not support task metadata", ErrUnsupported)
 	}
-	args := []string{"create", input.Title}
+	if err := validateBeadsLabels(input.Labels...); err != nil {
+		return Task{}, err
+	}
+	args := []string{"create", createTitleArg(input.Title)}
 	if input.Description != "" {
-		args = append(args, "-d", input.Description)
+		args = appendFlag(args, "-d", "--description", input.Description)
 	}
 	if input.Type != "" {
-		args = append(args, "-t", input.Type)
+		args = appendFlag(args, "-t", "--type", input.Type)
 	}
 	if input.Priority != nil {
-		args = append(args, "-p", formatPriority(*input.Priority))
+		args = appendFlag(args, "-p", "--priority", formatPriority(*input.Priority))
 	}
 	if input.Assignee != "" {
-		args = append(args, "-a", input.Assignee)
+		args = appendFlag(args, "-a", "--assignee", input.Assignee)
 	}
 	if len(input.Labels) > 0 {
-		args = append(args, "-l", strings.Join(input.Labels, ","))
+		args = appendFlag(args, "-l", "--labels", strings.Join(input.Labels, ","))
 	}
 	out, err := b.run(ctx, args...)
 	if err != nil {
@@ -665,42 +703,99 @@ func (b *BRSQLite) Update(ctx context.Context, id string, input UpdateInput) (Ta
 			return Task{}, err
 		}
 	}
+	if err := validateTaskID(id); err != nil {
+		return Task{}, err
+	}
+	args := brUpdateArgs(id, input)
+	if len(args) == 2 {
+		return b.Get(ctx, id)
+	}
+	out, err := b.run(ctx, args...)
+	if err != nil && input.Description != nil && isBRDescriptionGuard(err) {
+		out, err = b.replaceDescription(ctx, id, input)
+	}
+	if err != nil {
+		return Task{}, err
+	}
+	written, err := parseSingleOrSliceIssues(out)
+	if err != nil {
+		return Task{}, fmt.Errorf("parse br update: %w", err)
+	}
+	// br update reports only a few fields, so read the rest back.
+	task, err := b.Get(ctx, id)
+	if err != nil {
+		return Task{}, fmt.Errorf("br update applied, but reading %s back failed: %w", id, err)
+	}
+	if len(written) > 0 {
+		task = overlayBRUpdate(task, written[0])
+	}
+	return task, nil
+}
+
+func brUpdateArgs(id string, input UpdateInput) []string {
 	args := []string{"update", id}
 	if input.Title != nil {
-		args = append(args, "--title", *input.Title)
+		args = appendFlag(args, "--title", "--title", *input.Title)
 	}
 	if input.Description != nil {
-		args = append(args, "-d", *input.Description)
+		args = appendFlag(args, "-d", "--description", *input.Description)
 	}
 	if input.Status != nil {
 		args = append(args, "-s", string(*input.Status))
 	}
 	if input.Priority != nil {
-		args = append(args, "-p", formatPriority(*input.Priority))
+		args = appendFlag(args, "-p", "--priority", formatPriority(*input.Priority))
 	}
 	if input.Assignee != nil {
-		args = append(args, "--assignee", *input.Assignee)
+		args = appendFlag(args, "--assignee", "--assignee", *input.Assignee)
 	}
 	if input.ClearDefer {
 		args = append(args, "--defer", "")
 	} else if input.DeferUntil != nil {
 		args = append(args, "--defer", input.DeferUntil.UTC().Format(time.RFC3339))
 	}
-	if len(args) == 2 {
-		return b.Get(ctx, id)
+	return args
+}
+
+// isBRDescriptionGuard reports whether br refused an update because it clears
+// the description or keeps less than half of it. br checks this before writing
+// anything.
+func isBRDescriptionGuard(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "refusing to overwrite") && strings.Contains(msg, "'description'")
+}
+
+// replaceDescription applies input after br's description guard refused it. The
+// other fields go first and without --force, which would also let a blocked
+// task start; only then is the description alone forced.
+func (b *BRSQLite) replaceDescription(ctx context.Context, id string, input UpdateInput) ([]byte, error) {
+	rest := input
+	rest.Description = nil
+	restArgs := brUpdateArgs(id, rest)
+	if len(restArgs) > 2 {
+		if _, err := b.run(ctx, restArgs...); err != nil {
+			return nil, err
+		}
 	}
+	args := append(brUpdateArgs(id, UpdateInput{Description: input.Description}), "--force")
 	out, err := b.run(ctx, args...)
-	if err != nil {
-		return Task{}, err
+	if err != nil && len(restArgs) > 2 {
+		return nil, fmt.Errorf("br updated the other fields of %s but not its description: %w", id, err)
 	}
-	tasks, err := parseSingleOrSliceIssues(out)
-	if err != nil {
-		return Task{}, fmt.Errorf("parse br update: %w", err)
+	return out, err
+}
+
+// overlayBRUpdate returns base with the fields that br update reports.
+func overlayBRUpdate(base, written Task) Task {
+	base.Title = written.Title
+	base.Status = written.Status
+	base.State = written.State
+	base.Priority = written.Priority
+	base.Assignee = written.Assignee
+	if written.UpdatedAt != nil {
+		base.UpdatedAt = written.UpdatedAt
 	}
-	if len(tasks) == 0 {
-		return b.Get(ctx, id)
-	}
-	return tasks[0], nil
+	return base
 }
 
 // Claim atomically claims a task for the configured actor.
@@ -717,6 +812,10 @@ func (b *BRSQLite) Claim(ctx context.Context, id string) (Task, error) {
 	}
 	out, err := b.run(ctx, "update", id, "--claim")
 	if err != nil {
+		// The task was closed or blocked: not claimable, like the check above.
+		if strings.Contains(err.Error(), "cannot claim ") {
+			return Task{}, fmt.Errorf("%w: %w", ErrLostRace, err)
+		}
 		return Task{}, err
 	}
 	tasks, err := parseSingleOrSliceIssues(out)
@@ -726,7 +825,8 @@ func (b *BRSQLite) Claim(ctx context.Context, id string) (Task, error) {
 	if len(tasks) == 0 {
 		return b.Get(ctx, id)
 	}
-	return tasks[0], nil
+	// br update reports only a few fields; the rest were just read.
+	return overlayBRUpdate(cur, tasks[0]), nil
 }
 
 // Release releases a claimed task back to open if owned by the configured actor.
@@ -737,6 +837,9 @@ func (b *BRSQLite) Release(ctx context.Context, id string) error {
 	cur, err := b.Get(ctx, id)
 	if err != nil {
 		return err
+	}
+	if cur.Status == StatusClosed {
+		return fmt.Errorf("%w: task %s is closed", ErrNotOwner, id)
 	}
 	if b.actor != "" && cur.Assignee != "" && cur.Assignee != b.actor {
 		return fmt.Errorf("%w: task %s owned by %q", ErrNotOwner, id, cur.Assignee)
@@ -768,6 +871,9 @@ func (b *BRSQLite) Close(ctx context.Context, id string, input CloseInput) error
 	if b.readOnly {
 		return fmt.Errorf("%w: Close", ErrReadOnly)
 	}
+	if err := validateTaskID(id); err != nil {
+		return err
+	}
 	if input.IfAssignee != "" {
 		cur, err := b.Get(ctx, id)
 		if err != nil {
@@ -779,12 +885,15 @@ func (b *BRSQLite) Close(ctx context.Context, id string, input CloseInput) error
 	}
 	args := []string{"close", id}
 	if input.Reason != "" {
-		args = append(args, "--reason", input.Reason)
+		args = appendFlag(args, "--reason", "--reason", input.Reason)
 	}
 	if input.Force {
 		args = append(args, "--force")
 	}
 	_, err := b.run(ctx, args...)
+	if err != nil && !errors.Is(err, ErrNotFound) && strings.Contains(err.Error(), ": already closed") {
+		return nil // closing a closed task is a no-op, as with bd
+	}
 	return err
 }
 
@@ -792,6 +901,9 @@ func (b *BRSQLite) Close(ctx context.Context, id string, input CloseInput) error
 func (b *BRSQLite) AddDependency(ctx context.Context, id, dependsOnID string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: AddDependency", ErrReadOnly)
+	}
+	if err := validateTaskID(id, dependsOnID); err != nil {
+		return err
 	}
 	_, err := b.run(ctx, "dep", "add", id, dependsOnID)
 	return err
@@ -802,12 +914,18 @@ func (b *BRSQLite) RemoveDependency(ctx context.Context, id, dependsOnID string)
 	if b.readOnly {
 		return fmt.Errorf("%w: RemoveDependency", ErrReadOnly)
 	}
+	if err := validateTaskID(id, dependsOnID); err != nil {
+		return err
+	}
 	_, err := b.run(ctx, "dep", "remove", id, dependsOnID)
 	return err
 }
 
 // Dependencies lists dependencies for id.
 func (b *BRSQLite) Dependencies(ctx context.Context, id string) ([]DependencyRef, error) {
+	if err := validateTaskID(id); err != nil {
+		return nil, err
+	}
 	out, err := b.run(ctx, "dep", "list", id)
 	if err != nil {
 		return nil, err
@@ -828,7 +946,13 @@ func (b *BRSQLite) AddLabel(ctx context.Context, id, label string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: AddLabel", ErrReadOnly)
 	}
-	_, err := b.run(ctx, "label", "add", id, label)
+	if err := validateTaskID(id); err != nil {
+		return err
+	}
+	if err := validateBeadsLabels(label); err != nil {
+		return err
+	}
+	_, err := b.run(ctx, appendPositionalFlag([]string{"label", "add", id}, "--label", label)...)
 	return err
 }
 
@@ -837,7 +961,13 @@ func (b *BRSQLite) RemoveLabel(ctx context.Context, id, label string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
 	}
-	_, err := b.run(ctx, "label", "remove", id, label)
+	if err := validateTaskID(id); err != nil {
+		return err
+	}
+	if err := validateBeadsLabels(label); err != nil {
+		return err
+	}
+	_, err := b.run(ctx, appendPositionalFlag([]string{"label", "remove", id}, "--label", label)...)
 	return err
 }
 
@@ -846,13 +976,18 @@ func (b *BRSQLite) AddComment(ctx context.Context, id, body string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: AddComment", ErrReadOnly)
 	}
-	args := []string{"comments", "add", id, body}
-	_, err := b.run(ctx, args...)
+	if err := validateTaskID(id); err != nil {
+		return err
+	}
+	_, err := b.run(ctx, appendPositionalFlag([]string{"comments", "add", id}, "--message", body)...)
 	return err
 }
 
 // Comments lists comments on a task.
 func (b *BRSQLite) Comments(ctx context.Context, id string) ([]Comment, error) {
+	if err := validateTaskID(id); err != nil {
+		return nil, err
+	}
 	out, err := b.run(ctx, "comments", "list", id)
 	if err != nil {
 		return nil, err

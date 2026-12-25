@@ -148,6 +148,8 @@ func NewGHProjects(cfg Config) (*GHProjects, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Either variable makes gh color its JSON even when stdout is a pipe.
+		env.scrub = append(slices.Clone(env.scrub), "CLICOLOR_FORCE", "GH_FORCE_TTY")
 		runner = &ghCLIRunner{
 			bin: bin,
 			opts: subprocessOptions{
@@ -519,10 +521,11 @@ func (h *GHProjects) Release(ctx context.Context, id string) error {
 	if h.actor == "" {
 		return fmt.Errorf("%w: actor is required for Release", ErrInvalidConfig)
 	}
-	cur, err := h.Get(ctx, id)
+	item, err := h.getItem(ctx, id)
 	if err != nil {
 		return err
 	}
+	cur := h.itemToTask(item)
 	if !strings.EqualFold(cur.Assignee, h.actor) {
 		return fmt.Errorf("%w: task %s is assigned to %q", ErrNotOwner, id, cur.Assignee)
 	}
@@ -530,12 +533,18 @@ func (h *GHProjects) Release(ctx context.Context, id string) error {
 	if cur.Status == StatusClosed {
 		return fmt.Errorf("%w: task %s is closed and has no active claim", ErrNotOwner, id)
 	}
+	if item.Content == nil || item.Content.TypeName != "Issue" || item.Content.Repository == nil {
+		return fmt.Errorf("%w: assignees can only be changed on repository issue items", ErrUnsupported)
+	}
 	status := StatusOpen
-	empty := ""
-	_, err = h.Update(ctx, id, UpdateInput{
-		Status:   &status,
-		Assignee: &empty,
-	})
+	if _, err := h.Update(ctx, id, UpdateInput{Status: &status}); err != nil {
+		return err
+	}
+	// Remove only this actor: an issue can have other assignees, and writing
+	// an empty list would drop them too.
+	endpoint := fmt.Sprintf("repos/%s/issues/%d/assignees", item.Content.Repository.NameWithOwner, item.Content.Number)
+	body, _ := json.Marshal(map[string][]string{"assignees": {cur.Assignee}})
+	_, err = h.runGH(ctx, []string{"api", endpoint, "--method", "DELETE", "--input", "-"}, body)
 	return err
 }
 
@@ -719,7 +728,12 @@ func (h *GHProjects) ensureProjectMeta(ctx context.Context) (*ghProjectsMeta, er
 	if cached != nil {
 		return cached, nil
 	}
+	return h.refreshProjectMeta(ctx)
+}
 
+// refreshProjectMeta fetches the project metadata and replaces the cache,
+// which it leaves alone when the fetch fails.
+func (h *GHProjects) refreshProjectMeta(ctx context.Context) (*ghProjectsMeta, error) {
 	meta, err := h.fetchProjectMeta(ctx, "user")
 	if errors.Is(err, ErrNotFound) {
 		userErr := err
@@ -770,10 +784,7 @@ func (h *GHProjects) metaFor(ctx context.Context, status *Status, priority *int)
 	if !cached {
 		return nil, missing
 	}
-	h.mu.Lock()
-	h.meta = nil
-	h.mu.Unlock()
-	if meta, err = h.ensureProjectMeta(ctx); err != nil {
+	if meta, err = h.refreshProjectMeta(ctx); err != nil {
 		return nil, err
 	}
 	if err := check(meta); err != nil {
@@ -791,7 +802,7 @@ func (h *GHProjects) fetchProjectMeta(ctx context.Context, ownerKind string) (*g
 		%s(login: $owner) {
 			projectV2(number: $number) {
 				id
-				fields(first: 50) {
+				fields(first: 100) {
 					nodes {
 						__typename
 						... on ProjectV2SingleSelectField {
@@ -866,7 +877,7 @@ func (h *GHProjects) listItems(ctx context.Context) ([]ghProjectsItem, error) {
 						createdAt
 						updatedAt
 						project { id }
-						fieldValues(first: 50) {
+						fieldValues(first: 100) {
 							nodes {
 								... on ProjectV2ItemFieldSingleSelectValue {
 									name
@@ -920,6 +931,7 @@ func (h *GHProjects) listItems(ctx context.Context) ([]ghProjectsItem, error) {
 	}`
 	var (
 		out   []ghProjectsItem
+		seen  = make(map[string]bool)
 		after *string
 	)
 	for pageNum := 0; pageNum < maxGHProjectsPages; pageNum++ {
@@ -947,7 +959,14 @@ func (h *GHProjects) listItems(ctx context.Context) ([]ghProjectsItem, error) {
 		if resp.Node == nil {
 			return nil, fmt.Errorf("%w: github project %s not found", ErrNotFound, meta.ProjectID)
 		}
-		out = append(out, resp.Node.Items.Nodes...)
+		for _, item := range resp.Node.Items.Nodes {
+			// A card moved down the board between pages is served again.
+			if item.ID != "" && seen[item.ID] {
+				continue
+			}
+			seen[item.ID] = true
+			out = append(out, item)
+		}
 		if !resp.Node.Items.PageInfo.HasNextPage || resp.Node.Items.PageInfo.EndCursor == "" {
 			return out, nil
 		}
@@ -972,7 +991,7 @@ func (h *GHProjects) getItem(ctx context.Context, id string) (ghProjectsItem, er
 				createdAt
 				updatedAt
 				project { id }
-				fieldValues(first: 50) {
+				fieldValues(first: 100) {
 					nodes {
 						... on ProjectV2ItemFieldSingleSelectValue {
 							name
@@ -1172,24 +1191,21 @@ func (h *GHProjects) updateItemContent(ctx context.Context, item ghProjectsItem,
 		}
 	case "DraftIssue":
 		if input.Title != nil || input.Description != nil {
-			const mutation = `mutation($id: ID!, $title: String!, $body: String) {
+			// Send only what changes: writing back the title or body read
+			// earlier would undo an edit made since.
+			const mutation = `mutation($id: ID!, $title: String, $body: String) {
 				updateProjectV2DraftIssue(input: {draftIssueId: $id, title: $title, body: $body}) {
 					draftIssue { id }
 				}
 			}`
-			title := item.Content.Title
+			vars := map[string]any{"id": item.Content.ID}
 			if input.Title != nil {
-				title = *input.Title
+				vars["title"] = *input.Title
 			}
-			body := item.Content.Body
 			if input.Description != nil {
-				body = *input.Description
+				vars["body"] = *input.Description
 			}
-			return h.graphql(ctx, mutation, map[string]any{
-				"id":    item.Content.ID,
-				"title": title,
-				"body":  body,
-			}, nil)
+			return h.graphql(ctx, mutation, vars, nil)
 		}
 	}
 	return nil
@@ -1232,11 +1248,44 @@ func (h *GHProjects) setStatusOption(ctx context.Context, meta *ghProjectsMeta, 
 	if meta.StatusFieldID == "" {
 		return nil
 	}
-	if err := h.checkStatusOption(meta, status); err != nil {
+	return h.setOption(ctx, meta, itemID, func(meta *ghProjectsMeta) (string, string, error) {
+		if meta.StatusFieldID == "" {
+			return "", "", h.errNoStatusField()
+		}
+		if err := h.checkStatusOption(meta, status); err != nil {
+			return "", "", err
+		}
+		opt, _ := h.resolveStatusOption(meta, status)
+		return meta.StatusFieldID, opt.ID, nil
+	})
+}
+
+// setOption writes the field option that pick selects from meta. Editing a
+// field's options can give them new IDs while the names stay the same, which
+// the cached metadata does not show. So a failed write is tried once more, but
+// only when fresh metadata selects a different option.
+func (h *GHProjects) setOption(ctx context.Context, meta *ghProjectsMeta, itemID string,
+	pick func(*ghProjectsMeta) (fieldID, optionID string, err error)) error {
+	fieldID, optionID, err := pick(meta)
+	if err != nil {
 		return err
 	}
-	opt, _ := h.resolveStatusOption(meta, status)
-	return h.setSingleSelectField(ctx, meta.ProjectID, itemID, meta.StatusFieldID, opt.ID)
+	writeErr := h.setSingleSelectField(ctx, meta.ProjectID, itemID, fieldID, optionID)
+	if writeErr == nil || ctx.Err() != nil || errors.Is(writeErr, context.DeadlineExceeded) {
+		return writeErr
+	}
+	fresh, err := h.refreshProjectMeta(ctx)
+	if err != nil {
+		return writeErr
+	}
+	newFieldID, newOptionID, err := pick(fresh)
+	if err != nil {
+		return err
+	}
+	if newFieldID == fieldID && newOptionID == optionID {
+		return writeErr
+	}
+	return h.setSingleSelectField(ctx, fresh.ProjectID, itemID, newFieldID, newOptionID)
 }
 
 // parseGHPriority reads "1", "P1", and descriptive names such as "P1 - High".
@@ -1268,11 +1317,10 @@ func priorityOption(meta *ghProjectsMeta, priority int) (ghProjectsFieldOption, 
 }
 
 func (h *GHProjects) setPriorityOption(ctx context.Context, meta *ghProjectsMeta, itemID string, priority int) error {
-	opt, err := priorityOption(meta, priority)
-	if err != nil {
-		return err
-	}
-	return h.setSingleSelectField(ctx, meta.ProjectID, itemID, meta.PriorityFieldID, opt.ID)
+	return h.setOption(ctx, meta, itemID, func(meta *ghProjectsMeta) (string, string, error) {
+		opt, err := priorityOption(meta, priority)
+		return meta.PriorityFieldID, opt.ID, err
+	})
 }
 
 func (h *GHProjects) setSingleSelectField(ctx context.Context, projectID, itemID, fieldID, optionID string) error {
@@ -1558,14 +1606,21 @@ func (h *GHProjects) runGH(ctx context.Context, args []string, stdin []byte) ([]
 		if msg == "" {
 			msg = "gh exited with status " + strconv.Itoa(code)
 		}
-		return nil, mapGHError("gh_cli", "", msg)
+		// gh prints the messages of GraphQL errors to stderr, without their
+		// types, and still writes the response to stdout.
+		var resp ghProjectsGraphQLResponse
+		errType := ""
+		if json.Unmarshal(stdout, &resp) == nil && len(resp.Errors) > 0 {
+			errType = resp.Errors[0].Type
+		}
+		return nil, mapGHError("gh_cli", errType, msg)
 	}
 	return stdout, nil
 }
 
 // mapGHError classifies a gh failure from its GraphQL error type (when known)
-// and message. gh api exits non-zero on GraphQL errors, so the message alone
-// must be enough.
+// and message. REST failures carry no type, so there the message alone must be
+// enough.
 func mapGHError(category, errType, msg string) error {
 	lower := strings.ToLower(msg)
 	switch {

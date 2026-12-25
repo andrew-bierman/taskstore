@@ -166,6 +166,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fingerprinted, so `Revision()` reports `ErrUnsupported` there. Set
   `max_parent_walk: -1` to restore the previous behaviour. The bound is wired
   through `NewBRSQLite` and `NewBDDolt`.
+- **`br-sqlite` and `bd-dolt` reject values the CLIs would misread:** labels
+  containing a comma and task IDs starting with `-` return `ErrInvalidConfig`.
+  Claiming a blocked `br` task returns `ErrLostRace`.
+- **`Release` on a closed `br` or `bd` task returns `ErrNotOwner`** instead of
+  reopening the task.
+- **`tk` task IDs must match exactly:** partial IDs, globs, and paths return
+  `ErrNotFound`. `Create` rejects values a ticket file cannot store with
+  `ErrInvalidConfig`, and an unstorable status returns `ErrUnsupported`.
+- **`Revision` returns `ErrUnsupported`** when `.beads/redirect` points outside
+  the searched directories.
+- **`gh-projects` maps GitHub's `FORBIDDEN` errors to `ErrNotOwner`,** and
+  `Release` removes only the actor, leaving other assignees in place.
+- **`board` label and metadata values are limited to 256 characters,** not
+  bytes, and invalid UTF-8 is rejected with `ErrInvalidConfig`.
 
 ### Fixed
 
@@ -193,6 +207,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text is now the path-neutral `output limit exceeded`, because the `board`
   adapter's HTTP backend reports the same sentinel when a board response
   exceeds its byte cap. Matching with `errors.Is` is unchanged.
+- **`Sync`:**
+  - Tombstoned tasks are treated as deleted, and a restored task resumes
+    syncing.
+  - Titles that differ only in surrounding space no longer create duplicates.
+  - A create that failed halfway has its missing description and priority filled
+    in on the next run.
+  - One field a store rejects no longer blocks the task's other fields.
+  - A retry under `SyncPreferNewer` keeps the side that originally won.
+- **`br-sqlite` and `bd-dolt`:**
+  - Values starting with `-` are stored as text. A `br` comment such as `--help`
+    was lost, and `-f<path>` posted that file's contents.
+  - `br`: descriptions can be shortened or cleared, `Claim` and `Update` return
+    the full task, a lost claim race is `ErrLostRace`, a deleted task is
+    `ErrNotFound`, closing twice succeeds, and a missing workspace is no longer
+    `ErrNotFound`.
+  - `bd`: `Ready` is no longer capped at 100 tasks, non-string metadata no
+    longer breaks reads, labels containing quotes work, and a "not claimable"
+    refusal is `ErrLostRace`.
+- **`tk`:**
+  - `List` returns every closed ticket instead of only those among the 100 most
+    recent files.
+  - Descriptions no longer include sections that `tk show` appends, and each
+    note is its own comment with `CreatedAt`.
+  - Removing a dependency no longer corrupts IDs that contain it. Empty
+    `.tickets` directories, titles starting with `-`, and frontmatter that is
+    not valid YAML are handled.
+- **`command`:** a program that exits 0 but leaves a background process running
+  counts as successful, and responses missing the task `id` or `result` are
+  `tracker_response` errors. A missing shell tool is no longer `ErrNotFound`.
+- **`gh-projects`:** forced-color and forced-TTY variables no longer corrupt
+  `gh` output, draft edits send only changed fields, items repeated across pages
+  are listed once, up to 100 fields are read, and status option IDs are
+  refreshed when GitHub reports them as unknown.
+- **`omnigent`:** `Close` works with a reason the server rejects as too short,
+  claims match assignees returned as role names or IDs, and custom end stages
+  read as closed.
+- **`board`:**
+  - Retrying `Close` after its response was lost returns nil when that claim
+    completed the task, instead of `ErrLostRace`.
+  - A `Heartbeat` racing `Release` or `Close` on the same `Board` no longer
+    restores the finished claim.
+  - Credentials and configured headers are no longer forwarded to another host,
+    or from https to http, when a custom `HTTPClient` follows redirects.
+  - Descriptions keep the indentation of their first line.
 
 ## [0.1.0] - 2026-12-20
 
