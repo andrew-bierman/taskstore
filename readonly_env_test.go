@@ -652,6 +652,7 @@ func TestMaxOutputBytesConfigAndErrOutputLimit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearTrackerEnv(t)
+			isolateFakeTK(t)
 			t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
 			t.Setenv("TASKSTORE_FAKE_CLI_MODE", "big-stdout")
 

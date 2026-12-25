@@ -41,7 +41,7 @@ func syncE2EBR(t *testing.T) (TaskStore, string) {
 	t.Helper()
 	bin := requireBinary(t, "br")
 	dir := syncE2EDir(t)
-	runSetupCmd(t, dir, bin, "init")
+	initTracker(t, dir, bin)
 	if _, err := os.Stat(filepath.Join(dir, ".beads")); err != nil {
 		t.Fatalf("br init left no workspace in %s: %v", dir, err)
 	}
@@ -90,6 +90,8 @@ func TestE2EBRSQLiteSyncWithTK(t *testing.T) {
 	tkBin := requireBinary(t, "tk")
 	br, _ := syncE2EBR(t)
 	tkDir := syncE2EDir(t)
+	// Without its own .tickets, tk would use one in a parent directory.
+	mustMkdirAll(t, filepath.Join(tkDir, ".tickets"))
 	// A tk that fails the next "show" once, after the ticket was created.
 	flag := filepath.Join(tkDir, "fail-show")
 	wrapper := filepath.Join(tkDir, "tk-flaky")

@@ -518,6 +518,7 @@ func TestBDDoltEdgeCases(t *testing.T) {
 
 func TestTKEdgeCases(t *testing.T) {
 	clearTrackerEnv(t)
+	isolateFakeTK(t)
 	logPath := filepath.Join(t.TempDir(), "tk.log")
 	t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
 	t.Setenv("TASKSTORE_FAKE_CLI_MODE", "tk")
@@ -937,6 +938,7 @@ func TestDefaultListExcludesClosedAcrossAdapters(t *testing.T) {
 	})
 
 	t.Run("tk_skips_closed_subcommand", func(t *testing.T) {
+		isolateFakeTK(t)
 		dir := t.TempDir()
 		logPath := filepath.Join(dir, "tk.log")
 		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
