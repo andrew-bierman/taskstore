@@ -227,7 +227,7 @@ func Sync(ctx context.Context, a, b TaskStore, opts SyncOptions) (SyncResult, er
 		}
 		tasks[i] = make(map[string]Task, len(listed))
 		for _, t := range listed {
-			if _, dup := tasks[i][t.ID]; dup || t.ID == "" {
+			if _, dup := tasks[i][t.ID]; dup || t.ID == "" || t.Status == syncTombstone {
 				continue
 			}
 			tasks[i][t.ID] = t
@@ -319,6 +319,10 @@ func Sync(ctx context.Context, a, b TaskStore, opts SyncOptions) (SyncResult, er
 // stop with the caller's context.
 const syncLeftoverTimeout = 30 * time.Second
 
+// syncTombstone is the raw status beads trackers give a deleted task. br still
+// serves such a task from Get, so Sync has to read it as not found.
+const syncTombstone Status = "tombstone"
+
 type syncRun struct {
 	ctx     context.Context
 	stores  [2]TaskStore
@@ -340,22 +344,35 @@ func (r *syncRun) selected(side SyncSide, t Task) bool {
 	return t.Status != StatusClosed
 }
 
+// get reads one task from store i, reporting a deleted one as ErrNotFound.
+func (r *syncRun) get(i int, id string) (Task, error) {
+	t, err := r.stores[i].Get(r.ctx, id)
+	if err == nil && t.Status == syncTombstone {
+		return Task{}, fmt.Errorf("%w: %s is deleted", ErrNotFound, id)
+	}
+	return t, err
+}
+
 // syncLink brings one known pair up to date. It reports false when the link
 // should be dropped because both tasks are gone.
 func (r *syncRun) syncLink(link SyncLink, tasks [2]map[string]Task) (SyncLink, bool) {
 	ids := [2]string{link.A, link.B}
+	survivor := 0
+	if link.Missing == SyncSideA {
+		survivor = 1
+	}
+	if _, restored := tasks[1-survivor][ids[1-survivor]]; restored {
+		// The deleted task is back (undeleted, unarchived): sync it again.
+		link.Missing = ""
+	}
 	if link.Missing != "" {
 		// Keep the tombstone only while the surviving task still exists.
-		survivor := 0
-		if link.Missing == SyncSideA {
-			survivor = 1
-		}
 		if _, listed := tasks[survivor][ids[survivor]]; listed {
 			return link, true
 		}
 		// As below, only a NotFound proves the survivor is gone; dropping
 		// the tombstone early would mirror it again.
-		_, err := r.stores[survivor].Get(r.ctx, ids[survivor])
+		_, err := r.get(survivor, ids[survivor])
 		return link, !errors.Is(err, ErrNotFound)
 	}
 	var pair [2]Task
@@ -365,7 +382,7 @@ func (r *syncRun) syncLink(link SyncLink, tasks [2]map[string]Task) (SyncLink, b
 		if !ok {
 			// List may lag or page; only a NotFound from Get proves deletion.
 			var err error
-			t, err = r.stores[i].Get(r.ctx, ids[i])
+			t, err = r.get(i, ids[i])
 			if errors.Is(err, ErrNotFound) {
 				gone[i] = true
 				continue
@@ -419,10 +436,12 @@ func (r *syncRun) reconcile(link SyncLink, ta, tb Task, fresh bool) SyncLink {
 	var conflicts []SyncField
 	// retry leaves field f unsettled after a failed write to side loser, so
 	// the next run sees the winner as changed and writes again. A fresh link
-	// has no bases to keep: both become the loser's current value.
+	// has no bases to keep: both become the loser's current value. So do those
+	// of a conflict, which is decided already: deciding it again could pick the
+	// other side, since this run's own writes make the loser look newer.
 	retry := func(f SyncField, loser int) {
 		for i := range next {
-			if fresh {
+			if fresh || slices.Contains(conflicts, f) {
 				next[i].set(f, cur[loser].get(f))
 			} else {
 				next[i].set(f, base[i].get(f))
@@ -573,12 +592,10 @@ func (r *syncRun) mirror(src int, t Task) (SyncLink, bool) {
 			err = nil
 		}
 	}
-	if err != nil {
-		if !found {
-			act.Err = err
-			r.record(act)
-			return SyncLink{}, false
-		}
+	if err != nil && !found {
+		act.Err = err
+		r.record(act)
+		return SyncLink{}, false
 	}
 	r.known[dst][created.ID] = true
 	ids[dst] = created.ID
@@ -599,6 +616,16 @@ func (r *syncRun) mirror(src int, t Task) (SyncLink, bool) {
 		}
 	}
 	bases[dst] = snapshotTask(created)
+	if err != nil {
+		// Create failed halfway, so a value missing from the copy was never
+		// written rather than normalized: have the next run write it.
+		for _, f := range []SyncField{SyncDescription, SyncPriority} {
+			got := bases[dst].get(f)
+			if slices.Contains(r.fields, f) && strings.TrimSpace(got) != strings.TrimSpace(bases[src].get(f)) {
+				bases[src].set(f, got)
+			}
+		}
+	}
 	r.record(act)
 	return SyncLink{A: ids[0], B: ids[1], BaseA: bases[0], BaseB: bases[1]}, true
 }
@@ -619,7 +646,8 @@ func (r *syncRun) create(dst int, input CreateInput) (Task, bool, error) {
 }
 
 // findLeftover looks in store dst for a task with the given title that
-// appeared during this run without Sync having linked it. It still runs when
+// appeared during this run without Sync having linked it. Surrounding space is
+// ignored because some backends trim titles. It still runs when
 // the caller's context is done, since that is a way for Create to fail halfway.
 func (r *syncRun) findLeftover(dst int, title string) (Task, bool) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), syncLeftoverTimeout)
@@ -629,7 +657,8 @@ func (r *syncRun) findLeftover(dst int, title string) (Task, bool) {
 		return Task{}, false
 	}
 	for _, t := range listed {
-		if t.ID != "" && !r.known[dst][t.ID] && t.Title == title {
+		if t.ID != "" && t.Status != syncTombstone && !r.known[dst][t.ID] &&
+			strings.TrimSpace(t.Title) == strings.TrimSpace(title) {
 			return t, true
 		}
 	}
@@ -659,8 +688,10 @@ func (f syncFailures) err() error {
 // applySyncFields writes the wanted field values to one task. It returns the
 // task as the store reports it afterwards, the fields that were written, and
 // the error for each field that was not. Priority and status are written on
-// their own, so a value the store rejects does not hold back the other fields.
-// Any other failure stops the writes; the remaining fields fail with it.
+// their own, and title and description are split when writing both fails, so a
+// value the store rejects does not hold back the other fields. A done context,
+// a timeout, or a missing task stops the writes; the remaining fields fail
+// with it.
 func applySyncFields(ctx context.Context, store TaskStore, id string, want map[SyncField]string) (Task, []SyncField, syncFailures) {
 	var (
 		out     Task
@@ -668,6 +699,24 @@ func applySyncFields(ctx context.Context, store TaskStore, id string, want map[S
 		failed  = syncFailures{}
 		stopped error
 	)
+	write := func(fields ...SyncField) bool {
+		err := stopped
+		if err == nil {
+			var updated Task
+			if updated, err = writeSyncFields(ctx, store, id, fields, want); err == nil {
+				out = updated
+				applied = append(applied, fields...)
+				return true
+			}
+			if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrNotFound) {
+				stopped = err
+			}
+		}
+		for _, f := range fields {
+			failed[f] = err
+		}
+		return false
+	}
 	for _, group := range [][]SyncField{{SyncTitle, SyncDescription}, {SyncPriority}, {SyncStatus}} {
 		var fields []SyncField
 		for _, f := range group {
@@ -675,23 +724,13 @@ func applySyncFields(ctx context.Context, store TaskStore, id string, want map[S
 				fields = append(fields, f)
 			}
 		}
-		if len(fields) == 0 {
+		if len(fields) == 0 || write(fields...) || len(fields) == 1 {
 			continue
 		}
-		err := stopped
-		if err == nil {
-			var updated Task
-			if updated, err = writeSyncFields(ctx, store, id, fields, want); err == nil {
-				out = updated
-				applied = append(applied, fields...)
-				continue
-			}
-			if !syncUnwritable(err) {
-				stopped = err
-			}
-		}
 		for _, f := range fields {
-			failed[f] = err
+			if write(f) {
+				delete(failed, f)
+			}
 		}
 	}
 	return out, applied, failed
