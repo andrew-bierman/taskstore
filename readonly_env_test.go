@@ -183,6 +183,26 @@ func TestReadOnlyBlocksAllMutationsAcrossAllAdapters(t *testing.T) {
 		}
 	})
 
+	t.Run("omnigent", func(t *testing.T) {
+		store, err := NewOmnigent(Config{ReadOnly: true, Actor: "reader", Omnigent: &OmnigentConfig{URL: "http://127.0.0.1:1", ProjectID: "p"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertAllMutationsReadOnly(t, store)
+	})
+
+	t.Run("gh-projects", func(t *testing.T) {
+		runner := &fakeGHProjectsRunner{}
+		store, err := NewGHProjects(Config{ReadOnly: true, Actor: "reader", GHProjects: &GHProjectsConfig{Owner: "acme", ProjectNumber: 1, Runner: runner}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertAllMutationsReadOnly(t, store)
+		if len(runner.calls) != 0 {
+			t.Fatalf("ReadOnly mutations ran gh: %q", runner.calls)
+		}
+	})
+
 	t.Run("board", func(t *testing.T) {
 		mem := newMemBoardBackend()
 		store, err := NewBoardWithBackend(mem.forActor("reader"), Config{

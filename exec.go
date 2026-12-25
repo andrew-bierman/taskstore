@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"runtime"
@@ -14,6 +15,15 @@ import (
 )
 
 const maxOutputBytes = DefaultMaxOutputBytes
+
+// readLimit returns how many bytes to read to tell a response of exactly
+// maxBytes from a longer one, without overflowing for a huge maxBytes.
+func readLimit(maxBytes int64) int64 {
+	if maxBytes == math.MaxInt64 {
+		return maxBytes
+	}
+	return maxBytes + 1
+}
 
 type limitedBuffer struct {
 	buf         bytes.Buffer

@@ -54,7 +54,7 @@ func TestGHProjectsOrganizationFallback(t *testing.T) {
 
 func TestGHProjectsStatusOptionResolution(t *testing.T) {
 	store, err := NewGHProjects(Config{GHProjects: &GHProjectsConfig{
-		Owner: "acme", ProjectNumber: 1, StatusMap: map[string]Status{"Shipped": StatusClosed},
+		Owner: "acme", ProjectNumber: 1, Runner: &fakeGHProjectsRunner{}, StatusMap: map[string]Status{"Shipped": StatusClosed},
 	}})
 	if err != nil {
 		t.Fatal(err)

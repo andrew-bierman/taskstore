@@ -322,12 +322,12 @@ func newHardeningGH(t *testing.T, board *ghHardeningBoard, actor, repo string) *
 
 func TestGHProjectsConfigHardening(t *testing.T) {
 	for _, repo := range []string{"a/b?x=1", "{owner}/{repo}", "../user", "a/..", "a/b c", "a/b/c"} {
-		_, err := NewGHProjects(Config{GHProjects: &GHProjectsConfig{Owner: "acme", ProjectNumber: 1, Repo: repo}})
+		_, err := NewGHProjects(Config{GHProjects: &GHProjectsConfig{Owner: "acme", ProjectNumber: 1, Repo: repo, Runner: &fakeGHProjectsRunner{}}})
 		if !errors.Is(err, ErrInvalidConfig) {
 			t.Errorf("repo %q: err = %v, want ErrInvalidConfig", repo, err)
 		}
 	}
-	if _, err := NewGHProjects(Config{GHProjects: &GHProjectsConfig{Owner: "acme", ProjectNumber: 1, Repo: "andrew-bierman/task.store_v2"}}); err != nil {
+	if _, err := NewGHProjects(Config{GHProjects: &GHProjectsConfig{Owner: "acme", ProjectNumber: 1, Repo: "andrew-bierman/task.store_v2", Runner: &fakeGHProjectsRunner{}}}); err != nil {
 		t.Errorf("valid repo rejected: %v", err)
 	}
 	for name, statusMap := range map[string]map[string]Status{

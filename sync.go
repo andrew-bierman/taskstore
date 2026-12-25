@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // SyncField names a task field that [Sync] reconciles.
@@ -314,6 +315,10 @@ func Sync(ctx context.Context, a, b TaskStore, opts SyncOptions) (SyncResult, er
 	return res, abort
 }
 
+// syncLeftoverTimeout bounds the lookup after a failed Create, which does not
+// stop with the caller's context.
+const syncLeftoverTimeout = 30 * time.Second
+
 type syncRun struct {
 	ctx     context.Context
 	stores  [2]TaskStore
@@ -400,6 +405,15 @@ func (r *syncRun) syncLink(link SyncLink, tasks [2]map[string]Task) (SyncLink, b
 func (r *syncRun) reconcile(link SyncLink, ta, tb Task, fresh bool) SyncLink {
 	cur := [2]SyncSnapshot{snapshotTask(ta), snapshotTask(tb)}
 	base := [2]SyncSnapshot{link.BaseA, link.BaseB}
+	for i, t := range [2]Task{ta, tb} {
+		// A leased claim that ran out reads as open while the backend still
+		// calls it claimed. Nobody reopened the task, so do not reopen the
+		// other side; if that side is open too, they already agree.
+		if !fresh && t.State == "claimed" && t.Status == StatusOpen &&
+			base[i].Status == StatusInProgress && cur[1-i].Status != StatusOpen {
+			cur[i].Status = StatusInProgress
+		}
+	}
 	next := cur
 	var want [2]map[SyncField]string
 	var conflicts []SyncField
@@ -483,15 +497,15 @@ func (r *syncRun) reconcile(link SyncLink, ta, tb Task, fresh bool) SyncLink {
 			}
 		}
 		if !r.opts.DryRun {
-			updated, applied, err := applySyncFields(r.ctx, r.stores[i], ids[i], want[i])
-			act.Err = err
+			updated, applied, failed := applySyncFields(r.ctx, r.stores[i], ids[i], want[i])
+			act.Err = failed.err()
 			readBack := snapshotTask(updated)
 			for _, f := range act.Fields {
 				switch {
 				case slices.Contains(applied, f):
 					// Record what the store kept, which may be normalized.
 					next[i].set(f, readBack.get(f))
-				case syncUnwritable(err):
+				case syncUnwritable(failed[f]):
 					// The store cannot hold this value. Settle on the two
 					// current values: report it once, do not fail forever.
 				default:
@@ -548,20 +562,23 @@ func (r *syncRun) mirror(src int, t Task) (SyncLink, bool) {
 		priority := t.Priority
 		input.Priority = &priority
 	}
-	created, err := r.stores[dst].Create(r.ctx, input)
-	if err == nil && created.ID == "" {
-		err = &AdapterError{Category: "sync", Cause: errors.New("created task has no id")}
+	created, found, err := r.create(dst, input)
+	if err != nil && !found && input.Priority != nil && syncUnwritable(err) {
+		// The store may only lack a place for the priority. Report that, but
+		// do not keep the task from being mirrored because of it.
+		input.Priority = nil
+		var retryErr error
+		if created, found, retryErr = r.create(dst, input); retryErr == nil {
+			act.Err = fmt.Errorf("created %s but could not set priority %d: %w", created.ID, t.Priority, err)
+			err = nil
+		}
 	}
 	if err != nil {
-		// A multi-step Create can fail after the task exists. Unlinked, it
-		// would be mirrored back and created again, so look for it.
-		leftover, found := r.findLeftover(dst, input.Title)
 		if !found {
 			act.Err = err
 			r.record(act)
 			return SyncLink{}, false
 		}
-		created = leftover
 	}
 	r.known[dst][created.ID] = true
 	ids[dst] = created.ID
@@ -570,9 +587,9 @@ func (r *syncRun) mirror(src int, t Task) (SyncLink, bool) {
 	bases := [2]SyncSnapshot{}
 	bases[src] = snapshotTask(t)
 	if slices.Contains(r.fields, SyncStatus) && created.Status != t.Status {
-		updated, _, err := applySyncFields(r.ctx, r.stores[dst], created.ID, map[SyncField]string{SyncStatus: string(t.Status)})
-		if err != nil {
-			act.Err = fmt.Errorf("created %s but could not set status %q: %w", created.ID, t.Status, err)
+		updated, _, failed := applySyncFields(r.ctx, r.stores[dst], created.ID, map[SyncField]string{SyncStatus: string(t.Status)})
+		if err := failed.err(); err != nil {
+			act.Err = errors.Join(act.Err, fmt.Errorf("created %s but could not set status %q: %w", created.ID, t.Status, err))
 			if !syncUnwritable(err) {
 				// Pretend the source still has to change so the status is retried.
 				bases[src].Status = created.Status
@@ -586,10 +603,28 @@ func (r *syncRun) mirror(src int, t Task) (SyncLink, bool) {
 	return SyncLink{A: ids[0], B: ids[1], BaseA: bases[0], BaseB: bases[1]}, true
 }
 
+// create calls Create on store dst. A multi-step Create can fail after the task
+// exists; unlinked, that task would be mirrored back and created again, so
+// create looks for it and reports whether there is a task to link.
+func (r *syncRun) create(dst int, input CreateInput) (Task, bool, error) {
+	created, err := r.stores[dst].Create(r.ctx, input)
+	if err == nil && created.ID == "" {
+		err = &AdapterError{Category: "sync", Cause: errors.New("created task has no id")}
+	}
+	if err == nil {
+		return created, true, nil
+	}
+	leftover, found := r.findLeftover(dst, input.Title)
+	return leftover, found, err
+}
+
 // findLeftover looks in store dst for a task with the given title that
-// appeared during this run without Sync having linked it.
+// appeared during this run without Sync having linked it. It still runs when
+// the caller's context is done, since that is a way for Create to fail halfway.
 func (r *syncRun) findLeftover(dst int, title string) (Task, bool) {
-	listed, err := r.stores[dst].List(r.ctx, ListQuery{IncludeClosed: true})
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), syncLeftoverTimeout)
+	defer cancel()
+	listed, err := r.stores[dst].List(ctx, ListQuery{IncludeClosed: true})
 	if err != nil {
 		return Task{}, false
 	}
@@ -607,21 +642,65 @@ func syncUnwritable(err error) bool {
 	return errors.Is(err, ErrUnsupported) || errors.Is(err, ErrInvalidConfig)
 }
 
+// syncFailures holds the error that kept each field from being written.
+type syncFailures map[SyncField]error
+
+// err joins the distinct failures in field order.
+func (f syncFailures) err() error {
+	var errs []error
+	for _, field := range []SyncField{SyncTitle, SyncDescription, SyncPriority, SyncStatus} {
+		if err := f[field]; err != nil && !slices.Contains(errs, err) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // applySyncFields writes the wanted field values to one task. It returns the
-// task as the store reports it afterwards and the fields that were written.
-// Status is written on its own so a status the store rejects does not hold
-// back the other fields.
-func applySyncFields(ctx context.Context, store TaskStore, id string, want map[SyncField]string) (Task, []SyncField, error) {
+// task as the store reports it afterwards, the fields that were written, and
+// the error for each field that was not. Priority and status are written on
+// their own, so a value the store rejects does not hold back the other fields.
+// Any other failure stops the writes; the remaining fields fail with it.
+func applySyncFields(ctx context.Context, store TaskStore, id string, want map[SyncField]string) (Task, []SyncField, syncFailures) {
 	var (
-		input   UpdateInput
-		content []SyncField
 		out     Task
+		applied []SyncField
+		failed  = syncFailures{}
+		stopped error
 	)
-	for _, f := range []SyncField{SyncTitle, SyncDescription, SyncPriority} {
-		value, ok := want[f]
-		if !ok {
+	for _, group := range [][]SyncField{{SyncTitle, SyncDescription}, {SyncPriority}, {SyncStatus}} {
+		var fields []SyncField
+		for _, f := range group {
+			if _, ok := want[f]; ok {
+				fields = append(fields, f)
+			}
+		}
+		if len(fields) == 0 {
 			continue
 		}
+		err := stopped
+		if err == nil {
+			var updated Task
+			if updated, err = writeSyncFields(ctx, store, id, fields, want); err == nil {
+				out = updated
+				applied = append(applied, fields...)
+				continue
+			}
+			if !syncUnwritable(err) {
+				stopped = err
+			}
+		}
+		for _, f := range fields {
+			failed[f] = err
+		}
+	}
+	return out, applied, failed
+}
+
+func writeSyncFields(ctx context.Context, store TaskStore, id string, fields []SyncField, want map[SyncField]string) (Task, error) {
+	var input UpdateInput
+	for _, f := range fields {
+		value := want[f]
 		switch f {
 		case SyncTitle:
 			input.Title = &value
@@ -630,39 +709,22 @@ func applySyncFields(ctx context.Context, store TaskStore, id string, want map[S
 		case SyncPriority:
 			priority, err := strconv.Atoi(value)
 			if err != nil {
-				return Task{}, nil, fmt.Errorf("%w: sync priority %q", ErrInvalidConfig, value)
+				return Task{}, fmt.Errorf("%w: sync priority %q", ErrInvalidConfig, value)
 			}
 			input.Priority = &priority
-		}
-		content = append(content, f)
-	}
-	if len(content) > 0 {
-		updated, err := store.Update(ctx, id, input)
-		if err != nil {
-			return Task{}, nil, err
-		}
-		out = updated
-	}
-	value, ok := want[SyncStatus]
-	if !ok {
-		return out, content, nil
-	}
-	// Close is the portable way to close; Update reopens.
-	var err error
-	if status := Status(value); status == StatusClosed {
-		if err = store.Close(ctx, id, CloseInput{}); err == nil {
-			out, err = store.Get(ctx, id)
-		}
-	} else {
-		var updated Task
-		if updated, err = store.Update(ctx, id, UpdateInput{Status: &status}); err == nil {
-			out = updated
+		case SyncStatus:
+			status := Status(value)
+			if status == StatusClosed {
+				// Close is the portable way to close; Update reopens.
+				if err := store.Close(ctx, id, CloseInput{}); err != nil {
+					return Task{}, err
+				}
+				return store.Get(ctx, id)
+			}
+			input.Status = &status
 		}
 	}
-	if err != nil {
-		return out, content, err
-	}
-	return out, append(content, SyncStatus), nil
+	return store.Update(ctx, id, input)
 }
 
 func resolveSyncOptions(opts SyncOptions) ([]SyncField, error) {
