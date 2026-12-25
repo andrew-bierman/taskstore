@@ -1,0 +1,116 @@
+name: Auto Release
+
+# Merging a pull request that adds a new top version heading to CHANGELOG.md (`## [X.Y.Z] - date`)
+# releases that version. This workflow waits for CI on the merged commit, creates the annotated tag
+# vX.Y.Z there, and starts release.yml on the tag. It never commits or pushes to main.
+#
+# release.yml is dispatched because a tag created with GITHUB_TOKEN does not trigger `on: push: tags`.
+# It runs on refs/tags/vX.Y.Z, exactly as for a tag pushed by hand, which still works.
+#
+# If CI fails, fix or rerun it, then rerun this workflow's failed job. A manual run on main
+# releases the top CHANGELOG.md version when it has no tag yet.
+
+on:
+  push:
+    branches: [main]
+    paths: [CHANGELOG.md]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Find a new CHANGELOG.md version
+        id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # The first "## [X.Y.Z]" heading, skipping "## [Unreleased]".
+          top_version() { sed -nE '/^## \[[0-9]/{s/^## \[([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)\].*$/\1/p;q}'; }
+          version=$(top_version < CHANGELOG.md)
+          [ -n "$version" ] || { echo "::error::CHANGELOG.md has no valid ## [X.Y.Z] heading"; exit 1; }
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            git cat-file -e "$BEFORE:CHANGELOG.md" \
+              || { echo "::error::Cannot read CHANGELOG.md before this push. Run this workflow by hand to release $version."; exit 1; }
+            previous=$(top_version <<< "$(git show "$BEFORE:CHANGELOG.md")")
+            if [ "$version" = "$previous" ]; then
+              echo "The top version is still $version. Nothing to release."
+              exit 0
+            fi
+          fi
+          if target=$(git rev-parse -q --verify "refs/tags/v$version^{commit}") && [ "$target" != "$GITHUB_SHA" ]; then
+            echo "::notice::v$version is already tagged at $target. Nothing to release."
+            exit 0
+          fi
+          # Fail before tagging when the release notes are missing.
+          ./scripts/changelog-notes.sh "$version" > /dev/null
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  tag:
+    needs: version
+    if: needs.version.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write # create the tag
+      actions: write # read CI runs and start release.yml
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.version.outputs.version }}
+    steps:
+      - name: Wait for CI on this commit
+        env:
+          WORKFLOWS: ci.yml
+        run: |
+          set -euo pipefail
+          for workflow in $WORKFLOWS; do
+            while :; do
+              # An API error counts as "not finished"; the job timeout bounds the wait.
+              state=$(gh run list --workflow "$workflow" --commit "$GITHUB_SHA" --event push --limit 1 \
+                --json status,conclusion --jq '.[0] | if .status == "completed" then .conclusion else empty end') || state=""
+              case "$state" in
+                success) echo "$workflow passed"; break ;;
+                "") echo "waiting for $workflow"; sleep 30 ;;
+                *) echo "::error::$workflow ended with '$state' on $GITHUB_SHA. Not releasing $TAG."; exit 1 ;;
+              esac
+            done
+          done
+      - name: Create the tag
+        run: |
+          set -euo pipefail
+          # matching-refs also returns longer names (v1.2.0-rc.1 for v1.2.0), so compare the full ref.
+          existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .ref")
+          if [ -n "$existing" ]; then
+            commit=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
+            [ "$commit" = "$GITHUB_SHA" ] || { echo "::error::$TAG already points to $commit"; exit 1; }
+            echo "$TAG already exists on this commit"
+            exit 0
+          fi
+          object=$(gh api "repos/$GH_REPO/git/tags" -f tag="$TAG" -f message="$TAG" \
+            -f object="$GITHUB_SHA" -f type=commit --jq .sha)
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$object" --silent
+          echo "created $TAG at $GITHUB_SHA"
+      - name: Start the release workflow on the tag
+        run: |
+          set -euo pipefail
+          # A tag pushed by hand has already started release.yml; do not run it twice.
+          runs=$(gh run list --workflow release.yml --branch "$TAG" --limit 1 --json databaseId --jq length)
+          if [ "$runs" != 0 ]; then
+            echo "::notice::release.yml has already run for $TAG. Rerun that run if it failed."
+            exit 0
+          fi
+          gh workflow run release.yml --ref "$TAG"
+          echo "::notice::Started release.yml on $TAG"
