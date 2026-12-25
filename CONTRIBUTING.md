@@ -73,4 +73,4 @@ locks and storage format.
 
 ## Releases
 
-Maintainers cut releases by tagging `main`; see [`RELEASING.md`](RELEASING.md).
+Maintainers cut releases by merging a new `CHANGELOG.md` version; see [`RELEASING.md`](RELEASING.md).

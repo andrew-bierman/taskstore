@@ -1,6 +1,8 @@
 # Releasing
 
-Releases are cut by pushing a `vX.Y.Z` tag. The
+Releases are cut by merging a new `CHANGELOG.md` version to `main`. The
+[Auto Release workflow](.github/workflows/auto-release.yml) waits for CI to pass
+on the merged commit, creates the `vX.Y.Z` tag, and starts the release. The
 [Release workflow](.github/workflows/release.yml) re-runs `gofmt`, `go vet`,
 and the unit and contract tests, then publishes a GitHub release whose notes
 are the matching `CHANGELOG.md` section. Tags with a pre-release suffix such as
@@ -34,8 +36,11 @@ publishing step is needed.
    ./scripts/changelog-notes.sh X.Y.Z
    ```
 
-4. Land the changelog update through a pull request, then tag the merge commit
-   on `main` and push the tag:
+4. Land the changelog update through a pull request. Auto Release tags the merge
+   commit once CI passes. If CI fails, fix or rerun it, then rerun the failed
+   Auto Release job.
+
+   Tagging by hand still works:
 
    ```sh
    git switch main && git pull --ff-only
@@ -67,4 +72,6 @@ runners; no workflow or repository setting needs to change.
 Release workflow publishes. What is left is to tag it:
 
 1. Confirm the latest CI run on `main` is green.
-2. Cut `v0.1.0` with the steps above.
+2. Run `gh workflow run auto-release.yml`. It tags the latest commit on `main` with
+   the top `CHANGELOG.md` version when that version has no tag yet. (The section is
+   already on `main`, so no merge will trigger it.)

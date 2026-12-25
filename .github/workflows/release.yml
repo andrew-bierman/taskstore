@@ -3,12 +3,15 @@ name: Release
 on:
   push:
     tags: ["v*.*.*"]
+  # Started by auto-release.yml on the tag it created. The run must be on a tag.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   release:
+    if: github.ref_type == 'tag'
     # Use self-hosted runner while private; automatically switch to ubuntu-latest once public so fork PRs never run on self-hosted.
     runs-on: ${{ fromJSON(github.event.repository.private && '["self-hosted", "linux", "x64"]' || '"ubuntu-latest"') }}
     permissions:
