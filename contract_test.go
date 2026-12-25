@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1467,6 +1468,19 @@ func containsTaskID(tasks []Task, id string) bool {
 }
 
 func TestContractAdapters(t *testing.T) {
+	t.Run("omnigent", func(t *testing.T) {
+		srv := httptest.NewServer(newFakeOmnigentServer().handler())
+		t.Cleanup(srv.Close)
+		runTaskStoreContract(t, func(t *testing.T, actor string) TaskStore {
+			t.Helper()
+			s, err := Open(Config{Adapter: AdapterOmnigent, Actor: actor, Omnigent: &OmnigentConfig{URL: srv.URL, ProjectID: "proj-1"}})
+			if err != nil {
+				t.Fatalf("Open omnigent(%s): %v", actor, err)
+			}
+			return s
+		})
+	})
+
 	t.Run("br-sqlite", func(t *testing.T) {
 		clearTrackerEnv(t)
 		dir := t.TempDir()

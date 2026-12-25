@@ -674,11 +674,16 @@ func (b *BoardHTTPBackend) doJSON(ctx context.Context, method, path string, quer
 		if runCtx.Err() != nil {
 			return &AdapterError{Category: "board_api", Cause: runCtx.Err()}
 		}
-		return &AdapterError{Category: "board_api", Cause: err}
+		// *url.Error prints the whole URL, whose query may carry a secret.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		return &AdapterError{Category: "board_api", Cause: fmt.Errorf("board %s %s: %w", method, path, err)}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(b.maxOutputBytes)+1))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, readLimit(int64(b.maxOutputBytes))))
 	if err != nil {
 		return &AdapterError{Category: "board_api", Cause: fmt.Errorf("read board response: %w", err)}
 	}
@@ -710,6 +715,12 @@ func (b *BoardHTTPBackend) doJSON(ctx context.Context, method, path string, quer
 		return &AdapterError{Category: "board_api", Cause: fmt.Errorf("decode board %s %s response: %w", method, path, err)}
 	}
 	return nil
+}
+
+// errBoardIncomplete reports a 2xx response without the object it must carry,
+// so that a bare {} never passes for a finished call.
+func errBoardIncomplete(method, path, missing string) error {
+	return &AdapterError{Category: "board_api", Cause: fmt.Errorf("board %s %s response has no %s", method, path, missing)}
 }
 
 func decodeBoardAPIError(status int, raw []byte) error {
@@ -750,6 +761,9 @@ func (b *BoardHTTPBackend) postTaskAction(ctx context.Context, id, verb string, 
 	}
 	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/"+verb, nil, true, reqBody, &out); err != nil {
 		return BoardMessage{}, err
+	}
+	if out.Task.ID == "" {
+		return BoardMessage{}, errBoardIncomplete(http.MethodPost, "/tasks/:id/"+verb, "task")
 	}
 	return out.Task, nil
 }
@@ -792,9 +806,19 @@ func (b *BoardHTTPBackend) ListTasks(ctx context.Context, query BoardTasksQuery)
 	if query.Limit > 0 {
 		q.Set("limit", strconv.Itoa(query.Limit))
 	}
-	var out BoardTasksPage
-	if err := b.doJSON(ctx, http.MethodGet, "/tasks", q, true, nil, &out); err != nil {
+	var raw struct {
+		Tasks  json.RawMessage `json:"tasks"`
+		Cursor string          `json:"cursor"`
+	}
+	if err := b.doJSON(ctx, http.MethodGet, "/tasks", q, true, nil, &raw); err != nil {
 		return BoardTasksPage{}, err
+	}
+	if raw.Tasks == nil {
+		return BoardTasksPage{}, errBoardIncomplete(http.MethodGet, "/tasks", "tasks")
+	}
+	out := BoardTasksPage{Cursor: raw.Cursor}
+	if err := json.Unmarshal(raw.Tasks, &out.Tasks); err != nil {
+		return BoardTasksPage{}, &AdapterError{Category: "board_api", Cause: fmt.Errorf("decode board GET /tasks response: %w", err)}
 	}
 	return out, nil
 }
@@ -815,6 +839,9 @@ func (b *BoardHTTPBackend) GetThread(ctx context.Context, id string, query Board
 	if err := b.doJSON(ctx, http.MethodGet, "/messages/"+url.PathEscape(id), q, true, nil, &out); err != nil {
 		return BoardThread{}, err
 	}
+	if out.Message.ID == "" {
+		return BoardThread{}, errBoardIncomplete(http.MethodGet, "/messages/:id", "message")
+	}
 	return out, nil
 }
 
@@ -823,6 +850,9 @@ func (b *BoardHTTPBackend) CreateTask(ctx context.Context, req BoardCreateTaskRe
 	var out BoardCreateTaskResponse
 	if err := b.doJSON(ctx, http.MethodPost, "/tasks", nil, true, req, &out); err != nil {
 		return BoardCreateTaskResponse{}, err
+	}
+	if out.Task.ID == "" {
+		return BoardCreateTaskResponse{}, errBoardIncomplete(http.MethodPost, "/tasks", "task")
 	}
 	return out, nil
 }
@@ -879,6 +909,9 @@ func (b *BoardHTTPBackend) PostReply(ctx context.Context, id string, req BoardRe
 	if err := b.doJSON(ctx, http.MethodPost, "/messages", nil, true, payload, &out); err != nil {
 		return BoardMessage{}, err
 	}
+	if out.Message.ID == "" {
+		return BoardMessage{}, errBoardIncomplete(http.MethodPost, "/messages", "message")
+	}
 	return out.Message, nil
 }
 
@@ -891,6 +924,9 @@ func (b *BoardHTTPBackend) ClaimTask(ctx context.Context, id string, req BoardCl
 	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/claim", nil, true, req, &out); err != nil {
 		return BoardClaimResponse{}, err
 	}
+	if out.Task.ID == "" || out.Claim.Epoch <= 0 {
+		return BoardClaimResponse{}, errBoardIncomplete(http.MethodPost, "/tasks/:id/claim", "claim")
+	}
 	return out, nil
 }
 
@@ -902,6 +938,9 @@ func (b *BoardHTTPBackend) RenewTask(ctx context.Context, id string, req BoardRe
 	var out BoardRenewResponse
 	if err := b.doJSON(ctx, http.MethodPost, "/tasks/"+url.PathEscape(id)+"/renew", nil, true, req, &out); err != nil {
 		return BoardRenewResponse{}, err
+	}
+	if out.Until == "" {
+		return BoardRenewResponse{}, errBoardIncomplete(http.MethodPost, "/tasks/:id/renew", "until")
 	}
 	return out, nil
 }

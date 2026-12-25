@@ -76,7 +76,7 @@ func NewOmnigent(cfg Config) (*Omnigent, error) {
 	parsed, err := url.Parse(rawURL)
 	// The URL is never echoed: it may carry credentials.
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" ||
-		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
 		return nil, fmt.Errorf("%w: invalid omnigent url (expected http or https URL with host and no credentials, query, or fragment)", ErrInvalidConfig)
 	}
 	baseURL := strings.TrimRight(parsed.String(), "/")
@@ -262,9 +262,15 @@ func (o *Omnigent) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 	}
 	ready := make([]Task, 0, len(tickets))
 	commentCounts := make(map[string]int, len(tickets))
+	// A blocker missing from the listing cannot be shown to be unfinished.
+	unfinished := make(map[string]bool, len(tickets))
+	for _, tk := range tickets {
+		unfinished[tk.ID] = omnigentTicketToTask(tk).Status != StatusClosed
+	}
 	for _, tk := range tickets {
 		t := omnigentTicketToTask(tk)
-		if t.Status != StatusOpen || strings.TrimSpace(t.Assignee) != "" {
+		if t.Status != StatusOpen || strings.TrimSpace(t.Assignee) != "" ||
+			slices.ContainsFunc(tk.RelatedIDs, func(id string) bool { return unfinished[id] }) {
 			continue
 		}
 		ready = append(ready, t)
@@ -401,10 +407,11 @@ func (o *Omnigent) Claim(ctx context.Context, id string) (Task, error) {
 	if o.actor == "" {
 		return Task{}, fmt.Errorf("%w: actor is required for Claim", ErrInvalidConfig)
 	}
-	cur, err := o.Get(ctx, id)
+	raw, err := o.getRaw(ctx, id)
 	if err != nil {
 		return Task{}, err
 	}
+	cur := omnigentTicketToTask(raw)
 	if cur.Status == StatusClosed {
 		return Task{}, &LostRaceError{ID: id}
 	}
@@ -413,6 +420,11 @@ func (o *Omnigent) Claim(ctx context.Context, id string) (Task, error) {
 	}
 	if cur.Status == StatusInProgress && cur.Assignee == o.actor {
 		return cur, nil
+	}
+	// An unanswered question keeps the ticket at needs-human whatever stage it
+	// is moved to, so the claim could not take hold.
+	if hasOmnigentAsk(raw.Ask) {
+		return Task{}, &LostRaceError{ID: id}
 	}
 	status := StatusInProgress
 	assignee := o.actor
@@ -585,7 +597,8 @@ func (o *Omnigent) AddLabel(ctx context.Context, id, label string) error {
 	}, nil)
 }
 
-// RemoveLabel detaches a label key from the ticket.
+// RemoveLabel detaches a label from the ticket. "key" removes the key whatever
+// its value; "key=value" removes it only while it holds that value.
 func (o *Omnigent) RemoveLabel(ctx context.Context, id, label string) error {
 	if o.readOnly {
 		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
@@ -596,6 +609,15 @@ func (o *Omnigent) RemoveLabel(ctx context.Context, id, label string) error {
 	lbl, err := parseOmnigentUserLabel(label)
 	if err != nil {
 		return err
+	}
+	if lbl.Value != "" {
+		tk, err := o.getRaw(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(tk.Labels, lbl) {
+			return nil
+		}
 	}
 	path := fmt.Sprintf("/v1/projects/%s/tickets/%s", url.PathEscape(o.projectID), url.PathEscape(id))
 	return o.doJSON(ctx, http.MethodPatch, path, omnigentEditRequest{
@@ -637,7 +659,7 @@ func (o *Omnigent) Comments(ctx context.Context, id string) ([]Comment, error) {
 		path := fmt.Sprintf("/v1/projects/%s/tickets/%s/events?%s",
 			url.PathEscape(o.projectID), url.PathEscape(id), q.Encode())
 		var page omnigentEventList
-		if err := o.doJSON(ctx, http.MethodGet, path, nil, &page); err != nil {
+		if err := o.getPage(ctx, path, &page); err != nil {
 			return nil, err
 		}
 		for _, ev := range page.Data {
@@ -680,6 +702,9 @@ func (o *Omnigent) GetMetadata(context.Context, string, string) (string, error) 
 
 // SetMetadata returns ErrUnsupported because Omnigent tickets have no arbitrary metadata map.
 func (o *Omnigent) SetMetadata(context.Context, string, string, string) error {
+	if o.readOnly {
+		return fmt.Errorf("%w: SetMetadata", ErrReadOnly)
+	}
 	return fmt.Errorf("%w: omnigent adapter does not support task metadata", ErrUnsupported)
 }
 
@@ -710,10 +735,13 @@ func (o *Omnigent) listTickets(ctx context.Context) ([]omnigentTicket, error) {
 		}
 		path := fmt.Sprintf("/v1/projects/%s/tickets?%s", url.PathEscape(o.projectID), q.Encode())
 		var page omnigentTicketList
-		if err := o.doJSON(ctx, http.MethodGet, path, nil, &page); err != nil {
+		if err := o.getPage(ctx, path, &page); err != nil {
 			return nil, err
 		}
 		for _, tk := range page.Data {
+			if err := o.checkTicket(tk); err != nil {
+				return nil, err
+			}
 			if _, dup := seen[tk.ID]; dup {
 				continue
 			}
@@ -732,6 +760,30 @@ func (o *Omnigent) listTickets(ctx context.Context) ([]omnigentTicket, error) {
 		Category: "omnigent_api",
 		Cause:    fmt.Errorf("omnigent list exceeded maximum page count (%d)", maxOmnigentPages),
 	}
+}
+
+// getPage fetches one list page. A 2xx body without a "data" key is not a
+// list; reading it as one would report an empty project.
+func (o *Omnigent) getPage(ctx context.Context, path string, dst any) error {
+	var raw json.RawMessage
+	if err := o.doJSON(ctx, http.MethodGet, path, nil, &raw); err != nil {
+		return err
+	}
+	var probe struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &probe); err != nil {
+			return &AdapterError{Category: "omnigent_response", Cause: err}
+		}
+	}
+	if probe.Data == nil {
+		return &AdapterError{Category: "omnigent_response", Cause: errors.New("list response has no data")}
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return &AdapterError{Category: "omnigent_response", Cause: err}
+	}
+	return nil
 }
 
 func (o *Omnigent) hydrateComments(ctx context.Context, tasks []Task, commentCounts map[string]int) error {
@@ -781,7 +833,7 @@ func (o *Omnigent) doJSON(ctx context.Context, method, path string, reqBody any,
 	}
 	defer resp.Body.Close()
 
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, o.maxOutputBytes+1))
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, readLimit(o.maxOutputBytes)))
 	if err != nil {
 		return &AdapterError{Category: "omnigent_response", Cause: err}
 	}
@@ -941,9 +993,9 @@ func omnigentStatusMutation(status Status) (stageID string, addLabels []omnigent
 	case StatusNeedsHuman:
 		return "review", nil, []string{"blocked", "deferred"}, nil
 	case StatusBlocked:
-		return "open", []omnigentLabel{{Key: "blocked", Value: ""}}, []string{"deferred"}, nil
+		return "open", []omnigentLabel{{Key: "blocked", Value: ""}}, []string{"needs-human", "deferred"}, nil
 	case StatusDeferred:
-		return "open", []omnigentLabel{{Key: "deferred", Value: ""}}, []string{"blocked"}, nil
+		return "open", []omnigentLabel{{Key: "deferred", Value: ""}}, []string{"blocked", "needs-human"}, nil
 	case StatusClosed:
 		return "done", nil, []string{"blocked", "needs-human", "deferred"}, nil
 	default:

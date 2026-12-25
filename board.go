@@ -2,7 +2,9 @@ package taskstore
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -196,6 +198,9 @@ type Board struct {
 
 	mu        sync.Mutex
 	principal string
+	// pendingClaims holds the token of a claim whose outcome is unknown,
+	// by task ID. See claimTask.
+	pendingClaims map[string]string
 }
 
 var _ TaskStore = (*Board)(nil)
@@ -819,14 +824,24 @@ func (b *Board) listByState(ctx context.Context, state string) ([]Task, map[stri
 
 // Get retrieves a single task by ID via GET /messages/:id.
 func (b *Board) Get(ctx context.Context, id string) (Task, error) {
+	msg, err := b.taskMessage(ctx, id)
+	if err != nil {
+		return Task{}, err
+	}
+	return b.ns().messageToTask(msg), nil
+}
+
+// taskMessage fetches the root message of task id. The board's label and reply
+// routes accept any message, so writes through them check here first.
+func (b *Board) taskMessage(ctx context.Context, id string) (BoardMessage, error) {
 	thread, err := b.backend.GetThread(ctx, id, BoardThreadQuery{Limit: 1})
 	if err != nil {
-		return Task{}, mapBoardError(id, err)
+		return BoardMessage{}, mapBoardError(id, err)
 	}
 	if thread.Message.Task == nil || thread.Message.Deleted || thread.Message.ID != id {
-		return Task{}, fmt.Errorf("%w: message %s is not a task", ErrNotFound, id)
+		return BoardMessage{}, fmt.Errorf("%w: message %s is not a task", ErrNotFound, id)
 	}
-	return b.ns().messageToTask(thread.Message), nil
+	return thread.Message, nil
 }
 
 // Create creates a new task thread in the configured board channel via POST /tasks.
@@ -894,11 +909,11 @@ func (b *Board) Update(ctx context.Context, id string, input UpdateInput) (Task,
 		qualifiedAssignee = &q
 	}
 
+	cur, err := b.Get(ctx, id)
+	if err != nil {
+		return Task{}, err
+	}
 	if input.Title != nil || input.Description != nil {
-		cur, err := b.Get(ctx, id)
-		if err != nil {
-			return Task{}, err
-		}
 		title := cur.Title
 		if input.Title != nil {
 			title = *input.Title
@@ -952,7 +967,18 @@ func (b *Board) Update(ctx context.Context, id string, input UpdateInput) (Task,
 		}
 	}
 
-	return b.Get(ctx, id)
+	updated, err := b.Get(ctx, id)
+	if err != nil {
+		return Task{}, err
+	}
+	// A task still deferred was not opened, unless this call deferred it.
+	if input.Status != nil && *input.Status == StatusOpen && input.DeferUntil == nil && updated.Status == StatusDeferred {
+		if err := b.backend.UpdateLabels(ctx, id, BoardLabelRequest{Unset: []string{boardDeferLabelKey}}); err != nil {
+			return Task{}, mapBoardError(id, err)
+		}
+		return b.Get(ctx, id)
+	}
+	return updated, nil
 }
 
 func validateBoardTargetStatus(target Status) error {
@@ -973,7 +999,18 @@ func validateBoardTargetStatus(target Status) error {
 func (b *Board) transitionStatus(ctx context.Context, id string, target Status) error {
 	switch target {
 	case StatusInProgress:
-		_, err := b.Claim(ctx, id)
+		// The board refuses a second claim even from the holder, so a claim
+		// held here is renewed instead.
+		_, held, err := b.loadClaim(ctx, id)
+		if err != nil {
+			return err
+		}
+		if held {
+			if err := b.Heartbeat(ctx, id); !errors.Is(err, ErrNotOwner) {
+				return err
+			}
+		}
+		_, err = b.Claim(ctx, id)
 		return err
 	case StatusClosed:
 		return b.Close(ctx, id, CloseInput{})
@@ -985,6 +1022,26 @@ func (b *Board) transitionStatus(ctx context.Context, id string, target Status) 
 		claim, hasClaim, err := b.loadClaim(ctx, id)
 		if err != nil {
 			return err
+		}
+		cur, err := b.Get(ctx, id)
+		if err != nil {
+			return err
+		}
+		if cur.State == "blocked" {
+			// The board will not block a blocked task again, not even to
+			// change the kind, and blocking ended any claim held here.
+			if hasClaim {
+				if err := b.removeClaim(ctx, id, claim.Epoch); err != nil {
+					return err
+				}
+				hasClaim = false
+			}
+			if cur.Status == target {
+				return nil
+			}
+			if _, err := b.backend.UnblockTask(ctx, id); err != nil {
+				return mapBoardError(id, err)
+			}
 		}
 		if hasClaim {
 			epoch := claim.Epoch
@@ -1043,7 +1100,7 @@ func (b *Board) Claim(ctx context.Context, id string) (Task, error) {
 	if b.readOnly {
 		return Task{}, fmt.Errorf("%w: Claim", ErrReadOnly)
 	}
-	resp, err := b.backend.ClaimTask(ctx, id, BoardClaimRequest{Lease: b.leaseSeconds})
+	resp, err := b.claimTask(ctx, id)
 	if err != nil {
 		if apiErr, ok := isBoardAPIError(err); ok && isBoardLostRaceCode(apiErr.Code) {
 			return Task{}, b.lostRaceError(ctx, id)
@@ -1051,14 +1108,59 @@ func (b *Board) Claim(ctx context.Context, id string) (Task, error) {
 		return Task{}, mapBoardError(id, err)
 	}
 	if err := b.storeClaim(ctx, id, resp.Claim); err != nil {
+		// Nothing could release the claim without its token, so give it back.
+		relCtx, cancel := boardCleanupContext(ctx)
+		defer cancel()
+		_, _ = b.backend.ReleaseTask(relCtx, id, BoardReleaseRequest{Epoch: resp.Claim.Epoch, Token: resp.Claim.Token})
 		return Task{}, err
 	}
 	return b.ns().messageToTask(resp.Task), nil
 }
 
+// boardCleanupContext outlives a canceled ctx for a short follow-up call.
+func boardCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+}
+
+// claimTask claims a task under a token chosen here. If the outcome is unknown
+// (the response was lost, say), the next call for the task sends the same
+// token again: the board then returns the claim it already granted, instead of
+// refusing it as held by someone else until the lease expires.
+func (b *Board) claimTask(ctx context.Context, id string) (BoardClaimResponse, error) {
+	b.mu.Lock()
+	token := b.pendingClaims[id]
+	// Taken out while in use, so concurrent callers never share a token.
+	delete(b.pendingClaims, id)
+	b.mu.Unlock()
+	if token == "" {
+		var raw [32]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			return BoardClaimResponse{}, &AdapterError{Category: "board_api", Cause: fmt.Errorf("generate claim token: %w", err)}
+		}
+		token = base64.RawURLEncoding.EncodeToString(raw[:])
+	}
+	resp, err := b.backend.ClaimTask(ctx, id, BoardClaimRequest{Lease: b.leaseSeconds, Token: token})
+	if err != nil {
+		apiErr, answered := isBoardAPIError(err)
+		if (!answered || apiErr.Status >= 500) && !errors.Is(err, ErrInvalidConfig) {
+			b.mu.Lock()
+			if b.pendingClaims == nil {
+				b.pendingClaims = make(map[string]string)
+			}
+			b.pendingClaims[id] = token
+			b.mu.Unlock()
+		}
+		return BoardClaimResponse{}, err
+	}
+	if resp.Claim.Token == "" {
+		resp.Claim.Token = token
+	}
+	return resp, nil
+}
+
 func (b *Board) lostRaceError(ctx context.Context, id string) error {
 	owner := ""
-	if cur, err := b.Get(ctx, id); err == nil {
+	if cur, err := b.Get(ctx, id); err == nil && cur.Status != StatusClosed {
 		owner = cur.Assignee
 	}
 	return &LostRaceError{ID: id, Owner: owner}
@@ -1123,7 +1225,7 @@ func isBoardTerminalClaimReleaseError(err error) bool {
 	if !ok {
 		return false
 	}
-	if apiErr.Status == http.StatusNotFound {
+	if apiErr.Status == http.StatusNotFound && apiErr.Code != "" {
 		return true
 	}
 	switch apiErr.Code {
@@ -1203,7 +1305,7 @@ func (b *Board) Close(ctx context.Context, id string, input CloseInput) error {
 		}
 	}
 
-	claimResp, err := b.backend.ClaimTask(ctx, id, BoardClaimRequest{Lease: b.leaseSeconds})
+	claimResp, err := b.claimTask(ctx, id)
 	if err == nil {
 		_, completeErr := b.backend.CompleteTask(ctx, id, BoardCompleteRequest{
 			Epoch:  claimResp.Claim.Epoch,
@@ -1214,14 +1316,14 @@ func (b *Board) Close(ctx context.Context, id string, input CloseInput) error {
 			return nil
 		}
 		if apiErr, ok := isBoardAPIError(completeErr); !ok || (apiErr.Code != "claim_lost" && apiErr.Code != "task_not_owned") {
-			relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			relCtx, relCancel := boardCleanupContext(ctx)
+			defer relCancel()
 			_, relErr := b.backend.ReleaseTask(relCtx, id, BoardReleaseRequest{
 				Epoch: claimResp.Claim.Epoch,
 				Token: claimResp.Claim.Token,
 			})
-			relCancel()
 			if relErr != nil && !isBoardTerminalClaimReleaseError(relErr) {
-				if storeErr := b.storeClaim(ctx, id, claimResp.Claim); storeErr != nil {
+				if storeErr := b.storeClaim(context.WithoutCancel(ctx), id, claimResp.Claim); storeErr != nil {
 					return storeErr
 				}
 			}
@@ -1324,29 +1426,53 @@ func (b *Board) AddLabel(ctx context.Context, id, label string) error {
 	if err != nil {
 		return err
 	}
+	if _, err := b.taskMessage(ctx, id); err != nil {
+		return err
+	}
 	return mapBoardError(id, b.backend.UpdateLabels(ctx, id, BoardLabelRequest{
 		Set: map[string]string{k: v},
 	}))
 }
 
 // RemoveLabel detaches a label from a task via POST /messages/:id/labels.
+//
+// Only board labels that read back as label are removed, so "env=prod" leaves
+// "env=staging" alone; a label the task does not carry is a no-op. If a value
+// changes in between, the error matches [ErrLostRace].
 func (b *Board) RemoveLabel(ctx context.Context, id, label string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
 	}
-	k, _, err := b.ns().encodeLabel(label)
+	if _, _, err := b.ns().encodeLabel(label); err != nil {
+		return err
+	}
+	msg, err := b.taskMessage(ctx, id)
 	if err != nil {
 		return err
 	}
-	return mapBoardError(id, b.backend.UpdateLabels(ctx, id, BoardLabelRequest{
-		Unset: []string{k},
-	}))
+	req := BoardLabelRequest{If: make(map[string]*string)}
+	for k, v := range msg.Labels {
+		if got, ok := b.ns().decodeLabel(k, v); ok && got == strings.TrimSpace(label) {
+			req.Unset = append(req.Unset, k)
+			req.If[k] = &v
+		}
+	}
+	if len(req.Unset) == 0 {
+		return nil
+	}
+	return mapBoardError(id, b.backend.UpdateLabels(ctx, id, req))
 }
 
 // AddComment appends a reply to the task thread via POST /messages.
 func (b *Board) AddComment(ctx context.Context, id, body string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: AddComment", ErrReadOnly)
+	}
+	if strings.TrimSpace(body) == "" {
+		return fmt.Errorf("%w: comment body must not be empty", ErrInvalidConfig)
+	}
+	if _, err := b.taskMessage(ctx, id); err != nil {
+		return err
 	}
 	if _, err := b.backend.PostReply(ctx, id, BoardReplyRequest{Text: body}); err != nil {
 		return mapBoardError(id, err)
@@ -1435,6 +1561,9 @@ func (b *Board) SetMetadata(ctx context.Context, id, key, value string) error {
 	if !isValidBoardLabelValue(value) {
 		return fmt.Errorf("%w: invalid board metadata value for key %q", ErrInvalidConfig, key)
 	}
+	if _, err := b.taskMessage(ctx, id); err != nil {
+		return err
+	}
 	return mapBoardError(id, b.backend.UpdateLabels(ctx, id, BoardLabelRequest{
 		Set: map[string]string{labelKey: value},
 	}))
@@ -1491,8 +1620,6 @@ func (n boardNamespaces) messageToTaskAt(msg BoardMessage, now time.Time) Task {
 	var meta map[string]string
 	for k, v := range msg.Labels {
 		switch {
-		case strings.HasPrefix(k, "board."):
-			continue
 		case k == boardPriorityLabelKey:
 			if p, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
 				t.Priority = p
@@ -1506,15 +1633,9 @@ func (n boardNamespaces) messageToTaskAt(msg BoardMessage, now time.Time) Task {
 				meta = make(map[string]string)
 			}
 			meta[strings.TrimPrefix(k, n.meta)] = v
-		case strings.HasPrefix(k, n.label):
-			if trimmed := strings.TrimSpace(v); trimmed != "" {
-				labels = append(labels, trimmed)
-			}
 		default:
-			if v == "" {
-				labels = append(labels, k)
-			} else {
-				labels = append(labels, k+"="+v)
+			if label, ok := n.decodeLabel(k, v); ok {
+				labels = append(labels, label)
 			}
 		}
 	}
@@ -1529,6 +1650,24 @@ func (n boardNamespaces) messageToTaskAt(msg BoardMessage, now time.Time) Task {
 		t.Status = StatusDeferred
 	}
 	return t
+}
+
+// decodeLabel returns the task label a board label reads back as. It reports
+// false for labels that carry other task fields or belong to the board.
+func (n boardNamespaces) decodeLabel(key, value string) (string, bool) {
+	switch {
+	case strings.HasPrefix(key, n.meta):
+		return "", false
+	case strings.HasPrefix(key, n.label):
+		trimmed := strings.TrimSpace(value)
+		return trimmed, trimmed != ""
+	case n.isReserved(key):
+		return "", false
+	case value == "":
+		return key, true
+	default:
+		return key + "=" + value, true
+	}
 }
 
 func isBoardClaimActive(claim *BoardTaskClaim, now time.Time) bool {
@@ -1581,8 +1720,12 @@ func boardAuthorString(msg BoardMessage) string {
 	return ""
 }
 
+// boardTitleBreaks folds line breaks out of titles: the first line of a task's
+// text is its title and everything after it is the description.
+var boardTitleBreaks = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
+
 func formatBoardTaskText(title, description string) string {
-	title = strings.TrimSpace(title)
+	title = boardTitleBreaks.Replace(strings.TrimSpace(title))
 	description = strings.TrimSpace(description)
 	if description == "" {
 		return title
@@ -1594,9 +1737,6 @@ func splitBoardTaskText(text string) (string, string) {
 	normalized := strings.ReplaceAll(strings.TrimSpace(text), "\r\n", "\n")
 	if normalized == "" {
 		return "", ""
-	}
-	if idx := strings.Index(normalized, "\n\n"); idx != -1 {
-		return strings.TrimSpace(normalized[:idx]), strings.TrimSpace(normalized[idx+2:])
 	}
 	if idx := strings.IndexByte(normalized, '\n'); idx != -1 {
 		return strings.TrimSpace(normalized[:idx]), strings.TrimSpace(normalized[idx+1:])
@@ -1614,6 +1754,9 @@ func (n boardNamespaces) encodeCreateLabels(input CreateInput) (map[string]strin
 		k, v, err := n.encodeLabel(lbl)
 		if err != nil {
 			return nil, err
+		}
+		if prev, dup := labels[k]; dup && prev != v {
+			return nil, fmt.Errorf("%w: labels %q and %q share the board key %q", ErrInvalidConfig, k+"="+prev, lbl, k)
 		}
 		labels[k] = v
 	}
@@ -1811,16 +1954,18 @@ func mapBoardError(id string, err error) error {
 		return err
 	}
 	switch apiErr.Code {
-	case "message_not_found", "not_a_task", "not_found":
+	case "message_not_found", "message_deleted", "not_a_task", "not_found":
 		return fmt.Errorf("%w: %s", ErrNotFound, apiErr.Error())
 	case "task_not_owned", "claim_lost":
 		return fmt.Errorf("%w: %s", ErrNotOwner, apiErr.Error())
-	case "task_claimed", "task_assigned", "task_waiting", "task_blocked", "task_finished", "revision_conflict":
+	case "task_claimed", "task_assigned", "task_waiting", "task_blocked", "task_finished", "revision_conflict", "label_conflict":
 		return &LostRaceError{ID: id}
 	case "no_tasks", "not_supported":
 		return fmt.Errorf("%w: %s", ErrUnsupported, apiErr.Error())
 	}
-	if apiErr.Status == http.StatusNotFound {
+	// A 404 without a board error code came from something else (a proxy or a
+	// wrong mount path) and says nothing about the task.
+	if apiErr.Status == http.StatusNotFound && apiErr.Code != "" {
 		return fmt.Errorf("%w: %s", ErrNotFound, apiErr.Error())
 	}
 	if apiErr.Status == http.StatusNotImplemented {
