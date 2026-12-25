@@ -193,6 +193,36 @@ func rpcCall[R, P any](ctx context.Context, c *Command, method string, params P)
 	return out, nil
 }
 
+// rpcIssueCall runs a method whose result must be an Issue. A response without
+// an ID is a protocol violation, not an open, unclaimed task.
+func rpcIssueCall(ctx context.Context, c *Command, method string, params any) (Task, error) {
+	raw, err := rpcCall[rpcIssue](ctx, c, method, params)
+	if err != nil {
+		return Task{}, err
+	}
+	if strings.TrimSpace(raw.ID) == "" {
+		return Task{}, &AdapterError{Category: "tracker_response", Cause: fmt.Errorf("command %s returned an issue without an ID", method)}
+	}
+	return raw.toTask(), nil
+}
+
+// dispatchable runs the dispatchable method. A null result is an empty list; an
+// omitted one is a protocol violation, not an empty store.
+func (c *Command) dispatchable(ctx context.Context, query rpcQuery) ([]rpcIssue, error) {
+	raw, err := rpcCall[json.RawMessage](ctx, c, "dispatchable", map[string]any{"query": query})
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, &AdapterError{Category: "tracker_response", Cause: errors.New("command dispatchable response has no result")}
+	}
+	var issues []rpcIssue
+	if err := json.Unmarshal(raw, &issues); err != nil {
+		return nil, &AdapterError{Category: "tracker_response", Cause: fmt.Errorf("decode dispatchable result: %w", err)}
+	}
+	return issues, nil
+}
+
 type rpcQuery struct {
 	Statuses      []string          `json:"Statuses,omitempty"`
 	IDs           []string          `json:"IDs,omitempty"`
@@ -307,7 +337,7 @@ func (c *Command) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	if query.IncludeComments {
 		return nil, fmt.Errorf("%w: command protocol v1 does not support listing comments", ErrUnsupported)
 	}
-	raws, err := rpcCall[[]rpcIssue](ctx, c, "dispatchable", map[string]any{"query": toRPCQuery(query)})
+	raws, err := c.dispatchable(ctx, toRPCQuery(query))
 	if err != nil {
 		return nil, err
 	}
@@ -328,9 +358,7 @@ func (c *Command) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 
 // Get fetches a single task by ID.
 func (c *Command) Get(ctx context.Context, id string) (Task, error) {
-	raws, err := rpcCall[[]rpcIssue](ctx, c, "dispatchable", map[string]any{
-		"query": rpcQuery{IDs: []string{id}, IncludeClosed: true, Unlimited: true},
-	})
+	raws, err := c.dispatchable(ctx, rpcQuery{IDs: []string{id}, IncludeClosed: true, Unlimited: true})
 	if err != nil {
 		return Task{}, err
 	}
@@ -368,11 +396,10 @@ func (c *Command) Create(ctx context.Context, input CreateInput) (Task, error) {
 	if input.Assignee != "" {
 		params["assignee"] = input.Assignee
 	}
-	raw, err := rpcCall[rpcIssue](ctx, c, "create_task", params)
+	task, err := rpcIssueCall(ctx, c, "create_task", params)
 	if err != nil {
 		return Task{}, err
 	}
-	task := raw.toTask()
 	for k, v := range input.Metadata {
 		if err := c.SetMetadata(ctx, task.ID, k, v); err != nil {
 			return task, err
@@ -444,11 +471,7 @@ func (c *Command) Claim(ctx context.Context, id string) (Task, error) {
 	if c.readOnly {
 		return Task{}, fmt.Errorf("%w: Claim", ErrReadOnly)
 	}
-	raw, err := rpcCall[rpcIssue](ctx, c, "claim", map[string]any{"id": id})
-	if err != nil {
-		return Task{}, err
-	}
-	return raw.toTask(), nil
+	return rpcIssueCall(ctx, c, "claim", map[string]any{"id": id})
 }
 
 // Release releases a claimed task via release.
