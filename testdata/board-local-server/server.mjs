@@ -24,6 +24,18 @@ const cfClientId = process.env.BOARD_TEST_CF_ACCESS_CLIENT_ID || "";
 const cfClientSecret = process.env.BOARD_TEST_CF_ACCESS_CLIENT_SECRET || "";
 const mount = "/api/board";
 
+// With BOARD_TEST_CLOCK set, POST /__test/advance?ms=N moves the board's clock
+// forward, so tests can outlive a lease (30s at least) without waiting for it.
+const clockControl = process.env.BOARD_TEST_CLOCK === "1";
+if (clockControl) {
+  const realNow = Date.now.bind(Date);
+  let offset = 0;
+  Date.now = () => realNow() + offset;
+  globalThis.advanceBoardClock = (ms) => {
+    offset += ms;
+  };
+}
+
 const backend = local({ memory: true });
 let origin = "";
 
@@ -44,6 +56,17 @@ const team = board({
 
 const server = createServer(async (req, res) => {
   try {
+    if (clockControl && req.method === "POST" && req.url?.startsWith("/__test/advance?")) {
+      const ms = Number(new URL(req.url, "http://localhost").searchParams.get("ms"));
+      if (!Number.isFinite(ms) || ms <= 0) {
+        res.writeHead(400).end();
+        return;
+      }
+      globalThis.advanceBoardClock(ms);
+      res.writeHead(204).end();
+      return;
+    }
+
     if (cfClientId !== "") {
       if (
         req.headers["cf-access-client-id"] !== cfClientId ||
