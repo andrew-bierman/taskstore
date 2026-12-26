@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -189,7 +190,11 @@ func LoadConfig(path string) (Config, error) {
 	var fc FileConfig
 	ext := strings.ToLower(filepath.Ext(path))
 	if ext == ".json" {
-		if err := json.Unmarshal(data, &fc); err != nil {
+		normalized, err := normalizeJSONDurations(data)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: parse json %s: %v", ErrInvalidConfig, path, err)
+		}
+		if err := json.Unmarshal(normalized, &fc); err != nil {
 			return Config{}, fmt.Errorf("%w: parse json %s: %v", ErrInvalidConfig, path, err)
 		}
 	} else {
@@ -198,6 +203,73 @@ func LoadConfig(path string) (Config, error) {
 		}
 	}
 	return ResolveConfig(fc.TaskStore), nil
+}
+
+// normalizeJSONDurations rewrites the duration strings of a JSON config
+// ("timeout": "30s") to the integer nanoseconds encoding/json expects for a
+// time.Duration, so a JSON file accepts the same spellings as a YAML one. Integer
+// values pass through unchanged. Input that is not a JSON object with a
+// task_store object is returned as is, leaving the usual decoder to report it.
+func normalizeJSONDurations(data []byte) ([]byte, error) {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(data, &root); err != nil || root == nil {
+		return data, nil
+	}
+	rawStore, ok := root["task_store"]
+	if !ok {
+		return data, nil
+	}
+	var store map[string]json.RawMessage
+	if err := json.Unmarshal(rawStore, &store); err != nil || store == nil {
+		return data, nil
+	}
+	changed := false
+	rewrite := func(obj map[string]json.RawMessage, key string) error {
+		raw, ok := obj[key]
+		if !ok {
+			return nil
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return nil // a number, null, or another type: the decoder decides
+		}
+		d, err := time.ParseDuration(strings.TrimSpace(s))
+		if err != nil {
+			return fmt.Errorf("invalid duration %q for %s", s, key)
+		}
+		obj[key] = json.RawMessage(strconv.FormatInt(int64(d), 10))
+		changed = true
+		return nil
+	}
+	for _, key := range []string{"timeout", "br_lock_timeout"} {
+		if err := rewrite(store, key); err != nil {
+			return nil, err
+		}
+	}
+	if rawBoard, ok := store["board"]; ok {
+		var board map[string]json.RawMessage
+		if err := json.Unmarshal(rawBoard, &board); err == nil && board != nil {
+			if err := rewrite(board, "lease"); err != nil {
+				return nil, err
+			}
+			if changed {
+				out, err := json.Marshal(board)
+				if err != nil {
+					return nil, err
+				}
+				store["board"] = out
+			}
+		}
+	}
+	if !changed {
+		return data, nil
+	}
+	outStore, err := json.Marshal(store)
+	if err != nil {
+		return nil, err
+	}
+	root["task_store"] = outStore
+	return json.Marshal(root)
 }
 
 // Open validates cfg (defaulting an empty adapter to [AdapterBRSQLite]) and

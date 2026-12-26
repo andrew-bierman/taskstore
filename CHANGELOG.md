@@ -183,6 +183,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`LoadConfig` accepts duration strings in JSON files:** `"timeout": "30s"`,
+  `"br_lock_timeout": "2s"`, and `"board": {"lease": "5m"}` now load as they do
+  from YAML instead of failing with `ErrInvalidConfig`; integer nanoseconds still
+  work.
+- **Board HTTP errors stay valid UTF-8:** a long non-JSON error body is cut on a
+  rune boundary instead of mid-character.
 - **`command` adapter guarded mutations use the task's current state:** guarded
   `rename_task` / `move_task` calls now read the task with `dispatchable` and
   send its current `status` and `assignee` as `if_status` / `if_assignee`

@@ -248,6 +248,9 @@ task_store:
   #   # status_map: {shipped: closed}          # extra status option names
 ```
 
+JSON files take the same duration strings (`"timeout": "30s"`) as YAML, or
+integer nanoseconds.
+
 ```json
 {
   "task_store": {
