@@ -118,3 +118,31 @@ func TestAuditKilledWritersKeepAcknowledgedTasks(t *testing.T) {
 		t.Error("no create was acknowledged, so nothing was tested")
 	}
 }
+
+// create_task rejects a blank title and trims the rest, so rename_task must
+// not be a way to store one.
+func TestAuditRenameTaskRejectsBlankAndTrimsTitle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	res, rpcErr := callHandle(t, path, "create_task", "w", map[string]any{"title": "Original"})
+	if rpcErr != nil {
+		t.Fatalf("create_task: %+v", rpcErr)
+	}
+	id := res.(issue).ID
+
+	if _, rpcErr := callHandle(t, path, "rename_task", "w", map[string]any{"id": id, "title": "  \t"}); rpcErr == nil || rpcErr.Code != "invalid_params" {
+		t.Fatalf("rename_task to a blank title = %+v, want invalid_params", rpcErr)
+	}
+	if _, rpcErr := callHandle(t, path, "rename_task", "w", map[string]any{"id": id, "title": "  Renamed  "}); rpcErr != nil {
+		t.Fatalf("rename_task: %+v", rpcErr)
+	}
+	state, err := loadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := state.Tasks[0].Title; got != "Renamed" {
+		t.Fatalf("title = %q, want %q", got, "Renamed")
+	}
+	if got := state.Tasks[0].Revision; got != "2" {
+		t.Fatalf("revision = %q, want 2: the rejected rename must not touch the task", got)
+	}
+}
