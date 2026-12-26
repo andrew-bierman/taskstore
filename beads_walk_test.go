@@ -34,6 +34,15 @@ func mustMkdirAll(t *testing.T, dir string) string {
 	return dir
 }
 
+// anchoredTempDir returns a temp dir that counts as a repository root, so the
+// .beads lookup cannot reach a store above the temp root.
+func anchoredTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	mustMkdirAll(t, filepath.Join(dir, ".git"))
+	return dir
+}
+
 func mustMkdirBeads(t *testing.T, dir string) string {
 	t.Helper()
 	return mustMkdirAll(t, filepath.Join(dir, ".beads"))

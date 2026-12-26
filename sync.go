@@ -107,7 +107,8 @@ type SyncOptions struct {
 	// treats every task as unlinked.
 	State SyncState
 	// Fields selects the fields to reconcile; nil means SyncTitle,
-	// SyncDescription, and SyncStatus.
+	// SyncDescription, and SyncStatus. Edits to a linked pair's other fields
+	// stay pending until a run that selects them.
 	Fields []SyncField
 	// Direction restricts the flow of changes; the zero value is SyncBoth.
 	Direction SyncDirection
@@ -432,6 +433,17 @@ func (r *syncRun) reconcile(link SyncLink, ta, tb Task, fresh bool) SyncLink {
 		}
 	}
 	next := cur
+	if !fresh {
+		// A field this run does not sync is not settled by it: keep its bases,
+		// or an edit made meanwhile would never reach the other side.
+		for _, f := range []SyncField{SyncTitle, SyncDescription, SyncStatus, SyncPriority} {
+			if !slices.Contains(r.fields, f) {
+				for i := range next {
+					next[i].set(f, base[i].get(f))
+				}
+			}
+		}
+	}
 	var want [2]map[SyncField]string
 	var conflicts []SyncField
 	// retry leaves field f unsettled after a failed write to side loser, so
@@ -674,11 +686,14 @@ func syncUnwritable(err error) bool {
 // syncFailures holds the error that kept each field from being written.
 type syncFailures map[SyncField]error
 
-// err joins the distinct failures in field order.
+// err joins the distinct failures in field order. They are told apart by
+// message: a store may return an error type that panics when compared with ==.
 func (f syncFailures) err() error {
 	var errs []error
+	seen := make(map[string]bool)
 	for _, field := range []SyncField{SyncTitle, SyncDescription, SyncPriority, SyncStatus} {
-		if err := f[field]; err != nil && !slices.Contains(errs, err) {
+		if err := f[field]; err != nil && !seen[err.Error()] {
+			seen[err.Error()] = true
 			errs = append(errs, err)
 		}
 	}

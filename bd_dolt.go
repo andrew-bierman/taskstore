@@ -104,7 +104,7 @@ func mapBDError(msg string, err error, exitCode int) error {
 	switch {
 	case exitCode == 13 || strings.Contains(msg, "already claimed") || strings.Contains(msg, "not claimable") || strings.Contains(msg, "precondition"):
 		return fmt.Errorf("%w: %s", ErrLostRace, msg)
-	case strings.Contains(msg, "not found") || strings.Contains(msg, "no issue"):
+	case (strings.Contains(msg, "not found") || strings.Contains(msg, "no issue")) && !isBDStoreFailure(msg):
 		return fmt.Errorf("%w: %s", ErrNotFound, msg)
 	case strings.Contains(msg, "cannot close") && strings.Contains(msg, "assignee"):
 		return fmt.Errorf("%w: %s", ErrNotOwner, msg)
@@ -113,6 +113,16 @@ func mapBDError(msg string, err error, exitCode int) error {
 	default:
 		return &AdapterError{Category: "bd_cli", Cause: fmt.Errorf("%w: %s", err, strings.TrimSpace(msg))}
 	}
+}
+
+// isBDStoreFailure reports whether a lowercased bd failure is about the store
+// or the installation. Such a message can say "not found" too (`database "x"
+// not found on Dolt server`, "dolt command not found in PATH") but says nothing
+// about the task, which a caller would take to be deleted.
+func isBDStoreFailure(msg string) bool {
+	return strings.Contains(msg, "failed to open database") ||
+		strings.Contains(msg, "fresh clone detected") ||
+		strings.Contains(msg, "command not found")
 }
 
 func (b *BDDolt) run(ctx context.Context, args ...string) ([]byte, error) {
