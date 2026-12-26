@@ -511,6 +511,7 @@ func TestE2EBRSQLiteRevisionForeignRedirect(t *testing.T) {
 	store, dir := beadsAuditStore(t, AdapterBRSQLite, "w")
 	_, shared := beadsAuditStore(t, AdapterBRSQLite, "w")
 	ctx := context.Background()
+	mustMkdirAll(t, filepath.Join(dir, ".git")) // puts the shared store out of bounds
 	if err := os.WriteFile(filepath.Join(dir, ".beads", "redirect"), []byte(filepath.Join(shared, ".beads")), 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -1507,7 +1507,7 @@ func TestContractAdapters(t *testing.T) {
 
 	t.Run("bd-dolt", func(t *testing.T) {
 		clearTrackerEnv(t)
-		dir := t.TempDir()
+		dir := anchoredTempDir(t)
 		statePath := filepath.Join(dir, "bd-state.json")
 		t.Setenv("GO_WANT_TASKSTORE_HELPER", "1")
 		t.Setenv("TASKSTORE_CONTRACT_CLI_MODE", "bd")

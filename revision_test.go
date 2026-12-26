@@ -524,7 +524,7 @@ func TestBDDoltRevisionZeroSubprocessAndEdgeCases(t *testing.T) {
 	t.Run("missing_manifest_and_canceled_ctx", func(t *testing.T) {
 		t.Setenv("BEADS_DIR", "")
 		t.Setenv("BEADS_DOLT_SERVER_HOST", "")
-		store, err := NewBDDolt(Config{Adapter: AdapterBDDolt, Path: t.TempDir(), Binary: os.Args[0]})
+		store, err := NewBDDolt(Config{Adapter: AdapterBDDolt, Path: anchoredTempDir(t), Binary: os.Args[0]})
 		if err != nil {
 			t.Fatalf("NewBDDolt: %v", err)
 		}

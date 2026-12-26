@@ -475,10 +475,20 @@ func (t *TK) listIDs(ctx context.Context, blocked, closed bool) ([]string, error
 	return ids, nil
 }
 
+// ticketGone reports whether no ticket file carries id any more, so a ticket
+// deleted after it was listed can be told from one tk cannot show.
+func (t *TK) ticketGone(id string) bool {
+	files, scanned, err := t.ticketFiles()
+	return err == nil && scanned && !slices.ContainsFunc(files, func(f tkTicketFile) bool { return f.id == id })
+}
+
 func (t *TK) hydrate(ctx context.Context, ids []string, query ListQuery) ([]Task, error) {
 	tasks := make([]Task, 0, len(ids))
 	for _, id := range ids {
 		task, comments, err := t.getWithComments(ctx, id)
+		if errors.Is(err, ErrNotFound) && t.ticketGone(id) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -500,8 +510,13 @@ func (t *TK) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	return t.hydrate(ctx, ids, query)
 }
 
-// Ready returns unblocked tickets from tk ready.
+// Ready returns unblocked open tickets from tk ready. tk also reports tickets
+// already in progress, which Claim refuses, so those are returned only when
+// query.Statuses asks for them.
 func (t *TK) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
+	if len(query.Statuses) == 0 {
+		query.Statuses = []Status{StatusOpen}
+	}
 	ids, err := t.listIDs(ctx, false, false)
 	if err != nil {
 		return nil, err

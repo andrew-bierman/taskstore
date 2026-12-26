@@ -436,7 +436,7 @@ func TestBDDoltEdgeCases(t *testing.T) {
 
 	store, err := NewBDDolt(Config{
 		Adapter: AdapterBDDolt,
-		Path:    t.TempDir(),
+		Path:    anchoredTempDir(t),
 		Binary:  os.Args[0],
 		Actor:   "worker-bd",
 		Timeout: 10 * time.Second,

@@ -215,6 +215,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     in on the next run.
   - One field a store rejects no longer blocks the task's other fields.
   - A retry under `SyncPreferNewer` keeps the side that originally won.
+  - A run limited by `SyncOptions.Fields` no longer discards pending edits to the
+    fields it leaves out.
+  - A store error whose type is not comparable no longer panics.
 - **`br-sqlite` and `bd-dolt`:**
   - Values starting with `-` are stored as text. A `br` comment such as `--help`
     was lost, and `-f<path>` posted that file's contents.
@@ -224,7 +227,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `ErrNotFound`.
   - `bd`: `Ready` is no longer capped at 100 tasks, non-string metadata no
     longer breaks reads, labels containing quotes work, and a "not claimable"
-    refusal is `ErrLostRace`.
+    refusal is `ErrLostRace`. A database missing from the Dolt server is an
+    `*AdapterError` instead of `ErrNotFound` for the task.
 - **`tk`:**
   - `List` returns every closed ticket instead of only those among the 100 most
     recent files.
@@ -233,6 +237,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Removing a dependency no longer corrupts IDs that contain it. Empty
     `.tickets` directories, titles starting with `-`, and frontmatter that is
     not valid YAML are handled.
+  - `Ready` no longer returns tickets that are already in progress, unless
+    `ListQuery.Statuses` asks for them, and a ticket deleted while `List` or
+    `Ready` runs is skipped instead of failing the call.
 - **`command`:** a program that exits 0 but leaves a background process running
   counts as successful, and responses missing the task `id` or `result` are
   `tracker_response` errors. A missing shell tool is no longer `ErrNotFound`.

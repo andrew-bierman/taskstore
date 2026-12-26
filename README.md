@@ -583,8 +583,9 @@ if err := res.Err(); err != nil {
   way.
 - **Fields.** Title, description, and status are synced by default; add
   `SyncPriority` through `SyncOptions.Fields` when both stores can hold the same
-  priorities. Assignees, claims, labels, comments, and dependencies are not
-  synced.
+  priorities. An edit to a field that a run leaves out stays pending until a run
+  that includes it. Assignees, claims, labels, comments, and dependencies are
+  not synced.
 - **Merging.** Each field is compared with the value that side held after the
   previous run. A change on one side is written to the other. A field changed on
   both sides to different values is a conflict, resolved by
