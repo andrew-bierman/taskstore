@@ -821,6 +821,10 @@ func (t *TK) AddComment(ctx context.Context, id, body string) error {
 	if t.readOnly {
 		return fmt.Errorf("%w: AddComment", ErrReadOnly)
 	}
+	if strings.TrimSpace(body) == "" {
+		// tk would store a bare timestamp, which reads back as no comment.
+		return fmt.Errorf("%w: comment body must not be empty", ErrInvalidConfig)
+	}
 	if _, err := t.Get(ctx, id); err != nil {
 		return err
 	}

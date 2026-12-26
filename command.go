@@ -242,7 +242,7 @@ func toRPCQuery(q ListQuery) rpcQuery {
 		IDs:           q.IDs,
 		Metadata:      q.Metadata,
 		Labels:        q.Labels,
-		Unlimited:     q.Limit == 0,
+		Unlimited:     q.Limit <= 0,
 		IncludeClosed: q.includesClosed(),
 	}
 }

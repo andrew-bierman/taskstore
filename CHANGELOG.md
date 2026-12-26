@@ -171,6 +171,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Claiming a blocked `br` task returns `ErrLostRace`.
 - **`Release` on a closed `br` or `bd` task returns `ErrNotOwner`** instead of
   reopening the task.
+- **`Release` on a `br` or `bd` task nobody has claimed returns `ErrNotOwner`**
+  instead of moving a blocked or deferred task back to open.
+- **`br-sqlite` and `bd-dolt` task IDs must match exactly:** a partial ID
+  returns `ErrNotFound`. The CLIs expand `bd-a1` to `bd-a1f`, so a stale or
+  mistyped ID could read, edit, or close another task. Calls that did not read
+  the task before now run one extra `show` per ID.
+- **`tk` `AddComment` rejects a blank body with `ErrInvalidConfig`;** it used to
+  report success for a comment that never read back.
+- **The `command` adapter sends `Unlimited: true` for a negative
+  `ListQuery.Limit`,** which means no cap, as it does for zero.
 - **`tk` task IDs must match exactly:** partial IDs, globs, and paths return
   `ErrNotFound`. `Create` rejects values a ticket file cannot store with
   `ErrInvalidConfig`, and an unstorable status returns `ErrUnsupported`.

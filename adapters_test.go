@@ -783,10 +783,11 @@ func TestBDDoltSetMetadataAndErrorMapping(t *testing.T) {
 			t.Fatalf("SetMetadata: %v", err)
 		}
 		calls := readFakeCLILog(t, logPath)
-		if len(calls) != 1 {
-			t.Fatalf("expected 1 bd invocation, got %v", calls)
+		// The exact-ID check reads the task before the write.
+		if len(calls) != 2 || !slices.Contains(calls[0], "show") {
+			t.Fatalf("expected bd show, then bd update, got %v", calls)
 		}
-		argv := calls[0]
+		argv := calls[1]
 		if len(argv) < 4 || argv[0] != "update" || argv[1] != "bd-42" {
 			t.Fatalf("unexpected bd update argv: %v", argv)
 		}

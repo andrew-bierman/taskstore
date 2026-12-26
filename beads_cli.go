@@ -3,6 +3,7 @@ package taskstore
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -320,6 +321,35 @@ func validateTaskID(ids ...string) error {
 	for _, id := range ids {
 		if strings.HasPrefix(id, "-") {
 			return fmt.Errorf("%w: task id %q must not start with '-'", ErrInvalidConfig, id)
+		}
+	}
+	return nil
+}
+
+// errPartialTaskID marks an ID the tracker CLI expanded to a different task. It
+// matches [ErrNotFound]: no task has that ID.
+var errPartialTaskID = fmt.Errorf("%w: partial ID", ErrNotFound)
+
+// checkShownID rejects a task the CLI found by expanding id. br and bd resolve
+// "bd-a1" to "bd-a1f" when nothing matches exactly.
+func checkShownID(id string, shown Task) error {
+	if shown.ID != id {
+		return fmt.Errorf("%w %q (the CLI resolved it to %q)", errPartialTaskID, id, shown.ID)
+	}
+	return nil
+}
+
+// rejectPartialIDs fails when the CLI would apply a command for one of ids to a
+// different task. An ID that matches nothing passes, so the command itself
+// reports it, or cleans up a dependency on a deleted task. External references
+// name no local task.
+func rejectPartialIDs(ctx context.Context, get func(context.Context, string) (Task, error), ids ...string) error {
+	for _, id := range ids {
+		if strings.HasPrefix(id, "external:") {
+			continue
+		}
+		if _, err := get(ctx, id); err != nil && (!errors.Is(err, ErrNotFound) || errors.Is(err, errPartialTaskID)) {
+			return err
 		}
 	}
 	return nil
