@@ -205,22 +205,32 @@ func LoadConfig(path string) (Config, error) {
 // matching [ErrInvalidConfig].
 func Open(cfg Config) (TaskStore, error) {
 	resolved := ResolveConfig(cfg)
+	// Each constructor returns a concrete pointer; converting a nil one straight
+	// to TaskStore would yield a non-nil interface alongside the error.
 	switch resolved.Adapter {
 	case AdapterBRSQLite:
-		return NewBRSQLite(resolved)
+		return openAdapter(NewBRSQLite(resolved))
 	case AdapterBDDolt:
-		return NewBDDolt(resolved)
+		return openAdapter(NewBDDolt(resolved))
 	case AdapterTK:
-		return NewTK(resolved)
+		return openAdapter(NewTK(resolved))
 	case AdapterCommand:
-		return NewCommand(resolved)
+		return openAdapter(NewCommand(resolved))
 	case AdapterBoard:
-		return NewBoard(resolved)
+		return openAdapter(NewBoard(resolved))
 	case AdapterOmnigent:
-		return NewOmnigent(resolved)
+		return openAdapter(NewOmnigent(resolved))
 	case AdapterGHProjects:
-		return NewGHProjects(resolved)
+		return openAdapter(NewGHProjects(resolved))
 	default:
 		return nil, fmt.Errorf("%w: unknown adapter %q", ErrInvalidConfig, resolved.Adapter)
 	}
+}
+
+// openAdapter returns a nil TaskStore, not one wrapping a nil pointer, on error.
+func openAdapter[S TaskStore](store S, err error) (TaskStore, error) {
+	if err != nil {
+		return nil, err
+	}
+	return store, nil
 }

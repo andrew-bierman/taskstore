@@ -104,16 +104,27 @@ func resolveBinaryWithEnv(configured, fallback string, env envPolicy) (string, e
 	if bin == "" {
 		bin = fallback
 	}
+	var (
+		resolved string
+		err      error
+	)
 	if env.isDefault() || hasPathSeparator(bin) {
-		resolved, err := exec.LookPath(bin)
-		if err != nil {
-			return "", fmt.Errorf("%w: locate %q: %v", ErrInvalidConfig, bin, err)
-		}
-		return resolved, nil
+		resolved, err = exec.LookPath(bin)
+	} else {
+		resolved, err = lookPathInEnv(bin, env)
 	}
-	resolved, err := lookPathInEnv(bin, env)
 	if err != nil {
 		return "", fmt.Errorf("%w: locate %q: %v", ErrInvalidConfig, bin, err)
+	}
+	// A relative result (a "./tool" Binary, a relative PATH entry) was located
+	// against this process's working directory, but the subprocess runs in
+	// Config.Path, which would resolve it to a different file or none.
+	if !filepath.IsAbs(resolved) {
+		abs, absErr := filepath.Abs(resolved)
+		if absErr != nil {
+			return "", fmt.Errorf("%w: locate %q: %v", ErrInvalidConfig, bin, absErr)
+		}
+		resolved = abs
 	}
 	return resolved, nil
 }
@@ -424,7 +435,12 @@ func rawDepsToRefs(deps []rawBeadsDep) []DependencyRef {
 }
 
 func (c rawBeadsComment) toComment(defaultIssueID string) Comment {
-	id := strings.Trim(strings.TrimSpace(string(c.ID)), `"`)
+	id := strings.TrimSpace(string(c.ID))
+	var str string
+	if json.Unmarshal([]byte(id), &str) == nil {
+		// A JSON string, or null (which decodes to ""); numbers keep their text.
+		id = str
+	}
 	body := c.Text
 	if body == "" {
 		body = c.Body
