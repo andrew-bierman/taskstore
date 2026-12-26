@@ -571,6 +571,11 @@ func (b *Board) storeClaim(ctx context.Context, id string, claim BoardClaim) err
 func (b *Board) removeClaim(ctx context.Context, id string, epoch int) error {
 	b.claimMu.Lock()
 	defer b.claimMu.Unlock()
+	return b.deleteClaim(ctx, id, epoch)
+}
+
+// deleteClaim deletes the claim under claimMu.
+func (b *Board) deleteClaim(ctx context.Context, id string, epoch int) error {
 	if err := b.claimStore.DeleteClaim(ctx, id, epoch); err != nil {
 		return fmt.Errorf("delete board claim for task %s: %w", id, err)
 	}
@@ -601,8 +606,11 @@ func (b *Board) refreshClaimUntil(ctx context.Context, id string, epoch int, unt
 }
 
 // evictStaleClaim deletes the claim stored for id when its lease already
-// expired at now.
+// expired at now. The expired read and delete are one critical section so a
+// concurrent renewal cannot be deleted based on the old expiry.
 func (b *Board) evictStaleClaim(ctx context.Context, id string, now time.Time) error {
+	b.claimMu.Lock()
+	defer b.claimMu.Unlock()
 	cur, ok, err := b.loadClaim(ctx, id)
 	if err != nil {
 		return err
@@ -611,7 +619,7 @@ func (b *Board) evictStaleClaim(ctx context.Context, id string, now time.Time) e
 		return nil
 	}
 	if until := parseFlexibleTime(cur.Until); until != nil && !until.After(now) {
-		return b.removeClaim(ctx, id, cur.Epoch)
+		return b.deleteClaim(ctx, id, cur.Epoch)
 	}
 	return nil
 }
