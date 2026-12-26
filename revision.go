@@ -185,12 +185,8 @@ func pathWithinDir(boundary, path string) bool {
 // a redirect can never move the revision fingerprint out of the directories
 // the bounded search covered. An empty boundary means unbounded.
 func followBeadsRedirect(beadsDir, boundary string) string {
-	data, err := readFileCapped(filepath.Join(beadsDir, "redirect"), maxBeadsRedirectBytes)
-	if err != nil {
-		return beadsDir
-	}
-	target := strings.TrimSpace(string(data))
-	if target == "" {
+	target, err := readBeadsRedirect(beadsDir)
+	if err != nil || target == "" {
 		return beadsDir
 	}
 	// Resolve relative redirect paths against the workspace root holding .beads
@@ -208,10 +204,32 @@ func followBeadsRedirect(beadsDir, boundary string) string {
 	return beadsDir
 }
 
+// readBeadsRedirect returns the trimmed target of beadsDir's redirect file. A
+// missing redirect yields an empty target and nil error; an oversized or
+// unreadable one is reported as an error instead of being silently truncated.
+func readBeadsRedirect(beadsDir string) (string, error) {
+	data, err := readFileCappedStrict(filepath.Join(beadsDir, "redirect"), maxBeadsRedirectBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
 // hasForeignRedirect reports whether beadsDir still redirects to another
-// directory after followBeadsRedirect, because the target is out of bounds. The
-// CLI follows such a redirect, so beadsDir's own files would never change.
+// directory after followBeadsRedirect, because the target is out of bounds, or
+// whether the redirect exists but cannot be resolved. The CLI follows such a
+// redirect, so beadsDir's own files would never change.
 func hasForeignRedirect(beadsDir string) bool {
+	target, err := readBeadsRedirect(beadsDir)
+	if err != nil {
+		return true
+	}
+	if target == "" {
+		return false
+	}
 	return followBeadsRedirect(beadsDir, "") != beadsDir
 }
 

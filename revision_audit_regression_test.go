@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -115,6 +116,32 @@ func TestBeadsRedirectCannotEscapeBoundaryThroughSymlink(t *testing.T) {
 	}
 	if _, err := store.Revision(ctx); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("Revision through out-of-bound symlink redirect = %v, want ErrUnsupported", err)
+	}
+}
+
+// An oversized redirect used to be truncated; if the first maxBeadsRedirectBytes
+// were whitespace, Revision treated it as no redirect and fingerprinted a local
+// stale database instead of refusing the unresolvable redirect.
+func TestBeadsRedirectRejectsOversizedTarget(t *testing.T) {
+	clearTrackerEnv(t)
+	ctx := context.Background()
+
+	dir := anchoredTempDir(t)
+	beadsDir := mustMkdirBeads(t, dir)
+	header := make([]byte, 128)
+	copy(header, "SQLite format 3\x00")
+	if err := os.WriteFile(filepath.Join(beadsDir, "beads.db"), header, 0o600); err != nil {
+		t.Fatalf("write stale beads.db: %v", err)
+	}
+	redirect := strings.Repeat(" ", maxBeadsRedirectBytes) + filepath.Join(dir, "outside", ".beads") + "\n"
+	mustWriteFile(t, filepath.Join(beadsDir, "redirect"), redirect)
+
+	store, err := NewBRSQLite(Config{Adapter: AdapterBRSQLite, Path: dir, Binary: os.Args[0]})
+	if err != nil {
+		t.Fatalf("NewBRSQLite: %v", err)
+	}
+	if _, err := store.Revision(ctx); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("Revision with oversized redirect = %v, want ErrUnsupported", err)
 	}
 }
 
