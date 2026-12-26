@@ -148,17 +148,30 @@ func beadsSearchDirs(baseDir string, maxParentWalk int) []string {
 
 // hasGitEntry reports whether dir holds a .git entry. Both a .git directory
 // (a normal clone) and a .git file (a linked git worktree) mark a repository
-// boundary.
+// boundary. Any error other than a missing entry (for example, an unreadable
+// directory) is treated as a boundary too so the walk cannot escape past a
+// repository whose .git we cannot inspect.
 func hasGitEntry(dir string) bool {
 	_, err := os.Lstat(filepath.Join(dir, ".git"))
-	return err == nil
+	if err == nil {
+		return true
+	}
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 // pathWithinDir reports whether path is boundary itself or lives below it. An
-// empty boundary means unbounded and accepts every path.
+// empty boundary means unbounded and accepts every path. Symlinks are resolved
+// for both paths so a redirect target inside boundary cannot alias a store
+// outside it.
 func pathWithinDir(boundary, path string) bool {
 	if boundary == "" {
 		return true
+	}
+	if resolved, err := filepath.EvalSymlinks(boundary); err == nil {
+		boundary = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
 	}
 	rel, err := filepath.Rel(boundary, path)
 	if err != nil {
@@ -212,14 +225,32 @@ func beadsWalkBound(maxParentWalk []int) int {
 	return maxParentWalk[0]
 }
 
-func readBeadsMetadata(beadsDir string) beadsMetadataFile {
+func readBeadsMetadata(beadsDir string) (beadsMetadataFile, error) {
 	var meta beadsMetadataFile
-	data, err := readFileCapped(filepath.Join(beadsDir, "metadata.json"), maxDoltManifestBytes)
+	data, err := readFileCappedStrict(filepath.Join(beadsDir, "metadata.json"), maxDoltManifestBytes)
 	if err != nil {
-		return meta
+		if errors.Is(err, os.ErrNotExist) {
+			return meta, nil
+		}
+		return meta, err
 	}
-	_ = json.Unmarshal(data, &meta)
-	return meta
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return beadsMetadataFile{}, fmt.Errorf("parse metadata.json: %w", err)
+	}
+	return meta, nil
+}
+
+// readFileCappedStrict is like readFileCapped but rejects files larger than
+// maxBytes instead of silently returning a truncated prefix.
+func readFileCappedStrict(path string, maxBytes int64) ([]byte, error) {
+	data, err := readFileCapped(path, maxBytes+1)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds %d bytes", path, maxBytes)
+	}
+	return data, nil
 }
 
 func readFileCapped(path string, maxBytes int64) ([]byte, error) {
@@ -284,7 +315,10 @@ func resolveBRRevisionPathsWithEnv(dir string, env envPolicy, maxParentWalk ...i
 		dbPath := resolveRelativePath(baseDir, envDB)
 		if isRegularFile(dbPath) {
 			beadsDir := filepath.Dir(dbPath)
-			meta := readBeadsMetadata(beadsDir)
+			meta, err := readBeadsMetadata(beadsDir)
+			if err != nil {
+				return brRevisionPaths{}, false
+			}
 			jsonlName := strings.TrimSpace(meta.JSONLExport)
 			if jsonlName == "" {
 				jsonlName = "issues.jsonl"
@@ -303,7 +337,10 @@ func resolveBRRevisionPathsWithEnv(dir string, env envPolicy, maxParentWalk ...i
 	if !ok || hasForeignRedirect(beadsDir) {
 		return brRevisionPaths{}, false
 	}
-	meta := readBeadsMetadata(beadsDir)
+	meta, err := readBeadsMetadata(beadsDir)
+	if err != nil {
+		return brRevisionPaths{}, false
+	}
 	dbName := strings.TrimSpace(meta.Database)
 	if dbName == "" || strings.EqualFold(dbName, "dolt") {
 		dbName = "beads.db"
@@ -381,7 +418,10 @@ func resolveBDDoltManifestsWithEnv(dir string, env envPolicy, maxParentWalk ...i
 	if hasForeignRedirect(beadsDir) {
 		return nil, "bd-dolt .beads/redirect points outside the searched directories", false
 	}
-	meta := readBeadsMetadata(beadsDir)
+	meta, err := readBeadsMetadata(beadsDir)
+	if err != nil {
+		return nil, fmt.Sprintf("bd-dolt metadata.json: %v", err), false
+	}
 	if host := strings.TrimSpace(meta.DoltServerHost); host != "" && !isLoopbackHost(host) {
 		return nil, "bd-dolt remote Dolt server does not support local revision", false
 	}
@@ -460,7 +500,7 @@ func computeBDDoltRevision(manifests []string) (string, error) {
 	for _, manifestPath := range manifests {
 		// Hash manifest contents rather than mtime because read-only bd list
 		// rewrites manifest mtime while keeping its content identical.
-		data, err := readFileCapped(manifestPath, maxDoltManifestBytes)
+		data, err := readFileCappedStrict(manifestPath, maxDoltManifestBytes)
 		if err != nil {
 			return "", err
 		}
