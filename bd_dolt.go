@@ -328,6 +328,9 @@ func (b *BDDolt) Get(ctx context.Context, id string) (Task, error) {
 	if len(tasks) == 0 {
 		return Task{}, fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
+	if err := checkShownID(id, tasks[0]); err != nil {
+		return Task{}, err
+	}
 	return tasks[0], nil
 }
 
@@ -424,6 +427,9 @@ func (b *BDDolt) Update(ctx context.Context, id string, input UpdateInput) (Task
 	if len(args) == 2 {
 		return b.Get(ctx, id)
 	}
+	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
+		return Task{}, err
+	}
 	out, err := b.run(ctx, args...)
 	if err != nil {
 		return Task{}, err
@@ -479,6 +485,10 @@ func (b *BDDolt) Release(ctx context.Context, id string) error {
 	if b.actor != "" && cur.Assignee != "" && cur.Assignee != b.actor {
 		return fmt.Errorf("%w: task %s owned by %q", ErrNotOwner, id, cur.Assignee)
 	}
+	// Nobody holds the task, and reopening it would lift a block or deferral.
+	if cur.Assignee == "" && cur.Status != StatusInProgress {
+		return fmt.Errorf("%w: task %s is %s and unclaimed", ErrNotOwner, id, cur.Status)
+	}
 	_, err = b.run(ctx, "update", id, "--status", "open", "--assignee", "", "--force")
 	return err
 }
@@ -517,6 +527,8 @@ func (b *BDDolt) Close(ctx context.Context, id string, input CloseInput) error {
 		if cur.Assignee != input.IfAssignee {
 			return fmt.Errorf("%w: assignee %q != %q", ErrLostRace, cur.Assignee, input.IfAssignee)
 		}
+	} else if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
+		return err
 	}
 	args := []string{"close", id}
 	if input.Reason != "" {
@@ -537,6 +549,9 @@ func (b *BDDolt) AddDependency(ctx context.Context, id, dependsOnID string) erro
 	if err := validateTaskID(id, dependsOnID); err != nil {
 		return err
 	}
+	if err := rejectPartialIDs(ctx, b.Get, id, dependsOnID); err != nil {
+		return err
+	}
 	_, err := b.run(ctx, "dep", "add", id, dependsOnID)
 	return err
 }
@@ -549,6 +564,9 @@ func (b *BDDolt) RemoveDependency(ctx context.Context, id, dependsOnID string) e
 	if err := validateTaskID(id, dependsOnID); err != nil {
 		return err
 	}
+	if err := rejectPartialIDs(ctx, b.Get, id, dependsOnID); err != nil {
+		return err
+	}
 	_, err := b.run(ctx, "dep", "remove", id, dependsOnID)
 	return err
 }
@@ -556,6 +574,9 @@ func (b *BDDolt) RemoveDependency(ctx context.Context, id, dependsOnID string) e
 // Dependencies lists dependencies for id.
 func (b *BDDolt) Dependencies(ctx context.Context, id string) ([]DependencyRef, error) {
 	if err := validateTaskID(id); err != nil {
+		return nil, err
+	}
+	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
 		return nil, err
 	}
 	out, err := b.run(ctx, "dep", "list", id)
@@ -599,6 +620,9 @@ func (b *BDDolt) AddLabel(ctx context.Context, id, label string) error {
 	if err := validateBeadsLabels(label); err != nil {
 		return err
 	}
+	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
+		return err
+	}
 	_, err := b.run(ctx, withPositional([]string{"label", "add", id}, label)...)
 	return err
 }
@@ -614,6 +638,9 @@ func (b *BDDolt) RemoveLabel(ctx context.Context, id, label string) error {
 	if err := validateBeadsLabels(label); err != nil {
 		return err
 	}
+	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
+		return err
+	}
 	_, err := b.run(ctx, withPositional([]string{"label", "remove", id}, label)...)
 	return err
 }
@@ -626,6 +653,9 @@ func (b *BDDolt) AddComment(ctx context.Context, id, body string) error {
 	if err := validateTaskID(id); err != nil {
 		return err
 	}
+	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
+		return err
+	}
 	_, err := b.run(ctx, withPositional([]string{"comments", "add", id}, body)...)
 	return err
 }
@@ -633,6 +663,9 @@ func (b *BDDolt) AddComment(ctx context.Context, id, body string) error {
 // Comments lists comments on a task.
 func (b *BDDolt) Comments(ctx context.Context, id string) ([]Comment, error) {
 	if err := validateTaskID(id); err != nil {
+		return nil, err
+	}
+	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
 		return nil, err
 	}
 	out, err := b.run(ctx, "comments", id)
@@ -676,6 +709,9 @@ func (b *BDDolt) SetMetadata(ctx context.Context, id, key, value string) error {
 		return fmt.Errorf("%w: metadata key must be non-empty and must not contain '='", ErrInvalidConfig)
 	}
 	if err := validateTaskID(id); err != nil {
+		return err
+	}
+	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
 		return err
 	}
 	args := []string{"update", id, "--set-metadata", key + "=" + value}

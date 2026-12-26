@@ -46,7 +46,8 @@ func TestBDDoltReadOnlyInvocationsAlwaysUseReadonlyFlag(t *testing.T) {
 	}
 
 	calls := readFakeCLILog(t, logPath)
-	wantSubcommands := []string{"list", "ready", "show", "dep", "comments", "export"}
+	// Dependencies and Comments each show the task first to check its exact ID.
+	wantSubcommands := []string{"list", "ready", "show", "show", "dep", "show", "comments", "export"}
 	if len(calls) != len(wantSubcommands) {
 		t.Fatalf("bd read calls = %v, want %d calls", calls, len(wantSubcommands))
 	}
