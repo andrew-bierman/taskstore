@@ -80,9 +80,22 @@ func runFakeCLI(mode string, args []string) int {
 
 	switch mode {
 	case "br", "bd":
+		// bd accepts --readonly before any subcommand; strip it here so the fake
+		// returns the same fixture as the plain command (including list --all).
+		if args[0] == "--readonly" {
+			args = args[1:]
+			if len(args) == 0 {
+				fmt.Fprintln(os.Stdout, `[]`)
+				return 0
+			}
+		}
 		switch args[0] {
 		case "--version":
 			fmt.Fprintln(os.Stdout, mode+" 1.0.0")
+			return 0
+		case "export":
+			fmt.Fprintln(os.Stdout, `{"_type":"issue","id":"t-open","title":"Open","description":"desc","design":"des","notes":"note","acceptance_criteria":"ac","status":"open","comments":[{"id":"c-1","issue_id":"t-open","author":"alice","text":"exported comment"}]}`)
+			fmt.Fprintln(os.Stdout, `{"_type":"issue","id":"t-closed","title":"Closed","status":"closed"}`)
 			return 0
 		case "show":
 			id := "t-1"
@@ -114,30 +127,6 @@ func runFakeCLI(mode string, args []string) int {
 		case "dep", "comments":
 			// Simulate CLI returning empty/whitespace stdout for empty collections.
 			fmt.Fprint(os.Stdout, "   \n")
-			return 0
-		case "--readonly":
-			if len(args) > 1 {
-				switch args[1] {
-				case "export":
-					fmt.Fprintln(os.Stdout, `{"_type":"issue","id":"t-open","title":"Open","description":"desc","design":"des","notes":"note","acceptance_criteria":"ac","status":"open","comments":[{"id":"c-1","issue_id":"t-open","author":"alice","text":"exported comment"}]}`)
-					fmt.Fprintln(os.Stdout, `{"_type":"issue","id":"t-closed","title":"Closed","status":"closed"}`)
-					return 0
-				case "list":
-					fmt.Fprintln(os.Stdout, `[{"id":"t-open","title":"Open","status":"open"}]`)
-					return 0
-				case "show":
-					id := "t-1"
-					if len(args) > 2 {
-						id = args[2]
-					}
-					fmt.Fprintf(os.Stdout, `{"id":%q,"title":"Sample","status":"open"}`+"\n", id)
-					return 0
-				case "dep", "comments":
-					fmt.Fprint(os.Stdout, "   \n")
-					return 0
-				}
-			}
-			fmt.Fprintln(os.Stdout, `[]`)
 			return 0
 		default:
 			fmt.Fprintln(os.Stdout, `[]`)
@@ -929,7 +918,7 @@ func TestDefaultListExcludesClosedAcrossAdapters(t *testing.T) {
 			t.Fatalf("List({}) = %+v, %v", tasks, err)
 		}
 		calls := readFakeCLILog(t, logPath)
-		if len(calls) != 1 || calls[0][0] != "list" {
+		if len(calls) != 1 || len(calls[0]) < 2 || calls[0][0] != "--readonly" || calls[0][1] != "list" {
 			t.Fatalf("unexpected bd calls: %v", calls)
 		}
 		if slices.Contains(calls[0], "--all") {

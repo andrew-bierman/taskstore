@@ -571,6 +571,11 @@ func (b *Board) storeClaim(ctx context.Context, id string, claim BoardClaim) err
 func (b *Board) removeClaim(ctx context.Context, id string, epoch int) error {
 	b.claimMu.Lock()
 	defer b.claimMu.Unlock()
+	return b.deleteClaim(ctx, id, epoch)
+}
+
+// deleteClaim deletes the claim under claimMu.
+func (b *Board) deleteClaim(ctx context.Context, id string, epoch int) error {
 	if err := b.claimStore.DeleteClaim(ctx, id, epoch); err != nil {
 		return fmt.Errorf("delete board claim for task %s: %w", id, err)
 	}
@@ -601,8 +606,11 @@ func (b *Board) refreshClaimUntil(ctx context.Context, id string, epoch int, unt
 }
 
 // evictStaleClaim deletes the claim stored for id when its lease already
-// expired at now.
+// expired at now. The expired read and delete are one critical section so a
+// concurrent renewal cannot be deleted based on the old expiry.
 func (b *Board) evictStaleClaim(ctx context.Context, id string, now time.Time) error {
+	b.claimMu.Lock()
+	defer b.claimMu.Unlock()
 	cur, ok, err := b.loadClaim(ctx, id)
 	if err != nil {
 		return err
@@ -611,7 +619,7 @@ func (b *Board) evictStaleClaim(ctx context.Context, id string, now time.Time) e
 		return nil
 	}
 	if until := parseFlexibleTime(cur.Until); until != nil && !until.After(now) {
-		return b.removeClaim(ctx, id, cur.Epoch)
+		return b.deleteClaim(ctx, id, cur.Epoch)
 	}
 	return nil
 }
@@ -691,18 +699,23 @@ func (b *Board) matchesAssignee(ctx context.Context, current, expected string) (
 	return principal == callerPrincipal, nil
 }
 
-func (b *Board) handleClaimError(ctx context.Context, id string, epoch int, err error) (bool, error) {
+// handleClaimError reports whether err means the claim was lost, the error
+// from removing the stale local claim (nil when it was removed), and the
+// mapped error for the caller.
+func (b *Board) handleClaimError(ctx context.Context, id string, epoch int, err error) (lost bool, cleanupErr error, mapped error) {
 	apiErr, ok := isBoardAPIError(err)
 	if !ok {
-		return false, mapBoardError(id, err)
+		return false, nil, mapBoardError(id, err)
 	}
 	if apiErr.Code == "claim_lost" || apiErr.Code == "task_not_owned" {
-		if delErr := b.removeClaim(ctx, id, epoch); delErr != nil {
-			return true, fmt.Errorf("%w: %s (%w)", ErrNotOwner, apiErr.Error(), delErr)
+		delErr := b.removeClaim(ctx, id, epoch)
+		mapped = fmt.Errorf("%w: %s", ErrNotOwner, apiErr.Error())
+		if delErr != nil {
+			mapped = fmt.Errorf("%w (%w)", mapped, delErr)
 		}
-		return true, fmt.Errorf("%w: %s", ErrNotOwner, apiErr.Error())
+		return true, delErr, mapped
 	}
-	return false, mapBoardError(id, err)
+	return false, nil, mapBoardError(id, err)
 }
 
 // Capabilities probes board reachability via GET / and reports the feature set
@@ -1059,7 +1072,7 @@ func (b *Board) transitionStatus(ctx context.Context, id string, target Status) 
 		}
 		if _, err := b.backend.BlockTask(ctx, id, req); err != nil {
 			if hasClaim {
-				_, mapped := b.handleClaimError(ctx, id, claim.Epoch, err)
+				_, _, mapped := b.handleClaimError(ctx, id, claim.Epoch, err)
 				return mapped
 			}
 			return mapBoardError(id, err)
@@ -1196,7 +1209,7 @@ func (b *Board) Release(ctx context.Context, id string) error {
 		Token: claim.Token,
 	})
 	if err != nil {
-		_, mapped := b.handleClaimError(ctx, id, claim.Epoch, err)
+		_, _, mapped := b.handleClaimError(ctx, id, claim.Epoch, err)
 		return mapped
 	}
 	return b.removeClaim(ctx, id, claim.Epoch)
@@ -1223,7 +1236,7 @@ func (b *Board) Heartbeat(ctx context.Context, id string) error {
 		Lease: b.leaseSeconds,
 	})
 	if err != nil {
-		_, mapped := b.handleClaimError(ctx, id, claim.Epoch, err)
+		_, _, mapped := b.handleClaimError(ctx, id, claim.Epoch, err)
 		return mapped
 	}
 	return b.refreshClaimUntil(ctx, id, claim.Epoch, resp.Until)
@@ -1312,14 +1325,25 @@ func (b *Board) Close(ctx context.Context, id string, input CloseInput) error {
 		if err == nil {
 			return b.removeClaim(ctx, id, claim.Epoch)
 		}
-		if lost, mapped := b.handleClaimError(ctx, id, claim.Epoch, err); lost {
+		if lost, cleanupErr, mapped := b.handleClaimError(ctx, id, claim.Epoch, err); lost {
 			if b.completedByClaim(ctx, id, claim) {
-				return nil
+				return cleanupErr
 			}
 			if !input.Force {
-				return b.lostRaceError(ctx, id)
+				lostErr := b.lostRaceError(ctx, id)
+				if cleanupErr != nil {
+					return fmt.Errorf("%w (%w)", lostErr, cleanupErr)
+				}
+				return lostErr
 			}
-			return b.cancelTask(ctx, id, reason)
+			cancelErr := b.cancelTask(ctx, id, reason)
+			if cancelErr != nil && cleanupErr != nil {
+				return fmt.Errorf("%w (%w)", cancelErr, cleanupErr)
+			}
+			if cancelErr != nil {
+				return cancelErr
+			}
+			return cleanupErr
 		} else {
 			return mapped
 		}

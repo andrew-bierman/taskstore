@@ -144,11 +144,15 @@ func (b *BDDolt) invoke(ctx context.Context, args []string, appendJSON bool) ([]
 		checked = append(checked, args...)
 		checked = append(checked, "--json")
 	}
-	if b.readOnly && !isBDReadOnlyArgs(checked) {
+	readOnlyCall := isBDReadOnlyArgs(checked)
+	if b.readOnly && !readOnlyCall {
 		return nil, fmt.Errorf("%w: bd %s", ErrReadOnly, strings.Join(checked, " "))
 	}
 	fullArgs := make([]string, 0, len(args)+len(b.cliArgs)+4)
-	if b.readOnly && (len(args) == 0 || args[0] != "--readonly") {
+	// Read-only commands always run with --readonly, even on writable stores:
+	// without it bd can migrate/back up its embedded Dolt database and rewrite
+	// the noms manifest and journal during a read, changing Revision tokens.
+	if readOnlyCall && (len(args) == 0 || args[0] != "--readonly") {
 		fullArgs = append(fullArgs, "--readonly")
 	}
 	// Flags must precede the "--" that withPositional adds.
