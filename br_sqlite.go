@@ -607,7 +607,8 @@ func (b *BRSQLite) loadFieldsViaShow(ctx context.Context, ids []string, depCount
 
 // Ready returns unblocked open tasks from br ready --json.
 func (b *BRSQLite) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
-	out, err := b.run(ctx, "ready")
+	// br ready stops at 20 issues by default; 0 lifts the cap, as for list.
+	out, err := b.run(ctx, "ready", "--limit", "0")
 	if err != nil {
 		return nil, err
 	}
