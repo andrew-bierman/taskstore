@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // BoardBackend abstracts the @vercel/board (0.87.1) task and thread protocol.
@@ -763,7 +764,13 @@ func decodeBoardAPIError(status int, raw []byte) error {
 	}
 	snippet := strings.TrimSpace(string(raw))
 	if len(snippet) > 256 {
-		snippet = snippet[:256] + "..."
+		// Cut at a character boundary: a split multi-byte character would
+		// leave invalid UTF-8 in the error text.
+		cut := 256
+		for cut > 0 && !utf8.RuneStart(snippet[cut]) {
+			cut--
+		}
+		snippet = snippet[:cut] + "..."
 	}
 	if snippet == "" {
 		snippet = http.StatusText(status)
