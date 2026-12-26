@@ -433,14 +433,18 @@ func (r *syncRun) reconcile(link SyncLink, ta, tb Task, fresh bool) SyncLink {
 		}
 	}
 	next := cur
-	if !fresh {
-		// A field this run does not sync is not settled by it: keep its bases,
-		// or an edit made meanwhile would never reach the other side.
-		for _, f := range []SyncField{SyncTitle, SyncDescription, SyncStatus, SyncPriority} {
-			if !slices.Contains(r.fields, f) {
-				for i := range next {
-					next[i].set(f, base[i].get(f))
-				}
+	// A field this run does not sync is not settled by it: keep its bases on
+	// an established link so a pending edit is not lost, and cross them on a
+	// fresh adoption so a differing value still reads as a conflict next time.
+	for _, f := range []SyncField{SyncTitle, SyncDescription, SyncStatus, SyncPriority} {
+		if slices.Contains(r.fields, f) {
+			continue
+		}
+		for i := range next {
+			if fresh {
+				next[i].set(f, cur[1-i].get(f))
+			} else {
+				next[i].set(f, base[i].get(f))
 			}
 		}
 	}
