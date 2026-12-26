@@ -1,0 +1,18 @@
+# A merge to main tags the next version once CI passes on that commit.
+# See RELEASING.md.
+name: Version
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  version:
+    permissions:
+      contents: write # push the tag
+      actions: write # read the CI run and start release.yml
+    uses: andrew-bierman/.github/.github/workflows/version.yml@main
+    with:
+      wait_for: ci.yml

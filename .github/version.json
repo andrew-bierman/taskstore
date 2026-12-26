@@ -1,0 +1,6 @@
+{
+  "kind": "package",
+  "start": "0.2.0",
+  "files": [],
+  "dispatch": [{ "workflow": "release.yml" }]
+}

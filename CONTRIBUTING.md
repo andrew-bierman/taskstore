@@ -73,4 +73,6 @@ locks and storage format.
 
 ## Releases
 
-Maintainers cut releases by merging a new `CHANGELOG.md` version; see [`RELEASING.md`](RELEASING.md).
+Releases are automatic: a merge to `main` that contains a fix or a feature is tagged
+and published. Add an entry under `[Unreleased]` in `CHANGELOG.md`, and never pick a
+version number. See [`RELEASING.md`](RELEASING.md).
