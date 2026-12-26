@@ -763,7 +763,9 @@ func decodeBoardAPIError(status int, raw []byte) error {
 	}
 	snippet := strings.TrimSpace(string(raw))
 	if len(snippet) > 256 {
-		snippet = snippet[:256] + "..."
+		// Cut on a rune boundary: a split character would leave the message
+		// invalid UTF-8.
+		snippet = strings.ToValidUTF8(snippet[:256], "") + "..."
 	}
 	if snippet == "" {
 		snippet = http.StatusText(status)
