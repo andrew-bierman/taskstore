@@ -529,6 +529,7 @@ func NewBoardHTTPBackend(cfg BoardHTTPConfig) (*BoardHTTPBackend, error) {
 			cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 				if len(via) > 0 && !isTrustedBoardRedirect(via[0].URL, req.URL) {
 					req.Header.Del("Authorization")
+					req.Header.Del("X-Board-Profile")
 					for k := range hdrs {
 						req.Header.Del(k)
 					}
