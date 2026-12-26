@@ -638,6 +638,16 @@ func (r *syncRun) mirror(src int, t Task) (SyncLink, bool) {
 			}
 		}
 	}
+	// Fields this run did not select were never copied. Settle both bases on
+	// what the copy holds so the source reads as changed and lands next time.
+	for _, f := range []SyncField{SyncTitle, SyncDescription, SyncStatus, SyncPriority} {
+		if !slices.Contains(r.fields, f) {
+			got := bases[dst].get(f)
+			for i := range bases {
+				bases[i].set(f, got)
+			}
+		}
+	}
 	r.record(act)
 	return SyncLink{A: ids[0], B: ids[1], BaseA: bases[0], BaseB: bases[1]}, true
 }
