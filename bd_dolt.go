@@ -390,6 +390,9 @@ func (b *BDDolt) Update(ctx context.Context, id string, input UpdateInput) (Task
 			return Task{}, err
 		}
 	}
+	if input.Title != nil && strings.TrimSpace(*input.Title) == "" {
+		return Task{}, fmt.Errorf("%w: title must not be empty", ErrInvalidConfig)
+	}
 	if err := validateTaskID(id); err != nil {
 		return Task{}, err
 	}

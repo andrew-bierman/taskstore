@@ -437,6 +437,9 @@ func (c *Command) Update(ctx context.Context, id string, input UpdateInput) (Tas
 	if input.Description != nil || input.Status != nil || input.Priority != nil || input.Assignee != nil || input.ClearDefer {
 		return Task{}, fmt.Errorf("%w: command protocol v1 only supports title and defer updates", ErrUnsupported)
 	}
+	if input.Title != nil && strings.TrimSpace(*input.Title) == "" {
+		return Task{}, fmt.Errorf("%w: title must not be empty", ErrInvalidConfig)
+	}
 	if input.Title == nil && input.DeferUntil == nil {
 		return c.Get(ctx, id)
 	}
