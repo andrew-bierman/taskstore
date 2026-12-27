@@ -9,11 +9,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     if: github.ref_type == 'tag'
     # Use self-hosted runner while private; automatically switch to ubuntu-latest once public so fork PRs never run on self-hosted.
     runs-on: ${{ fromJSON(github.event.repository.private && '["self-hosted", "linux", "x64"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:

@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-matrix:
     strategy:
@@ -21,6 +25,7 @@ jobs:
             goarch: amd64
     # Use self-hosted runner while private; automatically switch to ubuntu-latest once public so fork PRs never run on self-hosted.
     runs-on: ${{ fromJSON(github.event.repository.private && '["self-hosted", "linux", "x64"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -36,6 +41,7 @@ jobs:
   test:
     # Use self-hosted runner while private; automatically switch to ubuntu-latest once public so fork PRs never run on self-hosted.
     runs-on: ${{ fromJSON(github.event.repository.private && '["self-hosted", "linux", "x64"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -52,6 +58,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "^22.18.0"
+          cache: npm
+          cache-dependency-path: testdata/board-local-server/package-lock.json
       - name: Install br and tk for E2E
         run: |
           mkdir -p "$HOME/.local/bin"
@@ -74,6 +82,7 @@ jobs:
     # Separate job: the bd adapter needs a pinned bd build plus Dolt, which the main suite does not install.
     # Use self-hosted runner while private; automatically switch to ubuntu-latest once public so fork PRs never run on self-hosted.
     runs-on: ${{ fromJSON(github.event.repository.private && '["self-hosted", "linux", "x64"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
