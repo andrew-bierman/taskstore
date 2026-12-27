@@ -531,6 +531,10 @@ func (t *TK) getWithComments(ctx context.Context, id string) (Task, []Comment, e
 	if id == "" || strings.ContainsAny(id, "/\\\x00") {
 		return Task{}, nil, fmt.Errorf("%w: invalid tk ticket ID %q", ErrNotFound, id)
 	}
+	// tk has no "--" separator, so `tk show --help` would print usage and exit 0.
+	if err := validateTaskID(id); err != nil {
+		return Task{}, nil, err
+	}
 	out, err := t.run(ctx, "show", id)
 	if err != nil {
 		return Task{}, nil, err
@@ -718,6 +722,11 @@ func (t *TK) Close(ctx context.Context, id string, input CloseInput) error {
 	}
 	if input.IfAssignee != "" && cur.Assignee != input.IfAssignee {
 		return fmt.Errorf("%w: assignee %q != %q", ErrLostRace, cur.Assignee, input.IfAssignee)
+	}
+	if cur.Status == StatusClosed {
+		// Closing a closed ticket is a no-op, as with br and bd; without this
+		// every repeat would append another "Close reason" note.
+		return nil
 	}
 	if input.Reason != "" {
 		if _, err := t.run(ctx, "add-note", id, "Close reason: "+input.Reason); err != nil {

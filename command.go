@@ -539,6 +539,9 @@ func (c *Command) AddLabel(ctx context.Context, id, label string) error {
 	if c.readOnly {
 		return fmt.Errorf("%w: AddLabel", ErrReadOnly)
 	}
+	if strings.TrimSpace(label) == "" {
+		return fmt.Errorf("%w: label must not be empty", ErrInvalidConfig)
+	}
 	ifStatus, ifAssignee, err := c.currentGuards(ctx, id)
 	if err != nil {
 		return err
@@ -559,6 +562,9 @@ func (c *Command) RemoveLabel(ctx context.Context, id, label string) error {
 	if c.readOnly {
 		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
 	}
+	if strings.TrimSpace(label) == "" {
+		return fmt.Errorf("%w: label must not be empty", ErrInvalidConfig)
+	}
 	ifStatus, ifAssignee, err := c.currentGuards(ctx, id)
 	if err != nil {
 		return err
@@ -577,6 +583,9 @@ func (c *Command) RemoveLabel(ctx context.Context, id, label string) error {
 func (c *Command) AddComment(ctx context.Context, id, body string) error {
 	if c.readOnly {
 		return fmt.Errorf("%w: AddComment", ErrReadOnly)
+	}
+	if err := validateCommentBody(body); err != nil {
+		return err
 	}
 	_, err := rpcCall[map[string]any](ctx, c, "comment", map[string]any{"id": id, "body": body})
 	return err
