@@ -193,6 +193,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Blank comment bodies and labels are rejected by every adapter.** `br-sqlite`,
+  `bd-dolt` and command adapters used to forward a blank `AddComment` body, and
+  a blank `AddLabel`/`RemoveLabel` label, to the CLI or subprocess; they now
+  fail with `ErrInvalidConfig` first, like `tk`, `board`, `gh-projects` and
+  `omnigent`.
+- **`tk` rejects flag-like IDs and no longer re-notes closed tickets.** An ID
+  starting with `-` fails with `ErrInvalidConfig` before `tk show` runs, and
+  `Close` on an already closed ticket is a no-op, as with `br` and `bd`,
+  instead of appending another "Close reason" note.
+
 - **`LoadConfig` accepts duration strings in JSON files:** `"timeout": "30s"`,
   `"br_lock_timeout": "2s"`, and `"board": {"lease": "5m"}` now load as they do
   from YAML instead of failing with `ErrInvalidConfig`; integer nanoseconds still

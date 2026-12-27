@@ -617,7 +617,7 @@ func (b *BDDolt) AddLabel(ctx context.Context, id, label string) error {
 	if err := validateTaskID(id); err != nil {
 		return err
 	}
-	if err := validateBeadsLabels(label); err != nil {
+	if err := validateLabelArg(label); err != nil {
 		return err
 	}
 	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
@@ -635,7 +635,7 @@ func (b *BDDolt) RemoveLabel(ctx context.Context, id, label string) error {
 	if err := validateTaskID(id); err != nil {
 		return err
 	}
-	if err := validateBeadsLabels(label); err != nil {
+	if err := validateLabelArg(label); err != nil {
 		return err
 	}
 	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
@@ -649,6 +649,9 @@ func (b *BDDolt) RemoveLabel(ctx context.Context, id, label string) error {
 func (b *BDDolt) AddComment(ctx context.Context, id, body string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: AddComment", ErrReadOnly)
+	}
+	if err := validateCommentBody(body); err != nil {
+		return err
 	}
 	if err := validateTaskID(id); err != nil {
 		return err

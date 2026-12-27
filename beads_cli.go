@@ -315,6 +315,15 @@ func validateCLIArgs(cfg Config) error {
 	return nil
 }
 
+// validateCommentBody rejects a blank comment body so every adapter fails the
+// same way before any subprocess or request is issued.
+func validateCommentBody(body string) error {
+	if strings.TrimSpace(body) == "" {
+		return fmt.Errorf("%w: comment body must not be empty", ErrInvalidConfig)
+	}
+	return nil
+}
+
 // validateTaskID rejects an ID the tracker CLI would parse as a flag:
 // `br show --help` prints usage and exits 0, for example.
 func validateTaskID(ids ...string) error {
@@ -353,6 +362,15 @@ func rejectPartialIDs(ctx context.Context, get func(context.Context, string) (Ta
 		}
 	}
 	return nil
+}
+
+// validateLabelArg rejects a blank label passed to AddLabel or RemoveLabel, as
+// every other adapter does, before any subprocess is spawned.
+func validateLabelArg(label string) error {
+	if strings.TrimSpace(label) == "" {
+		return fmt.Errorf("%w: label must not be empty", ErrInvalidConfig)
+	}
+	return validateBeadsLabels(label)
 }
 
 // validateBeadsLabels rejects labels containing a comma, which br and bd both
