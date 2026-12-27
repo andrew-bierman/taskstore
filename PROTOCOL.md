@@ -186,7 +186,7 @@ Passed inside `params.query` to `dispatchable`. Empty fields are omitted on the 
 | `IDs` | `[]string` | Match tasks whose ID is in this set. |
 | `Metadata` | `map[string]string` | Match tasks containing all listed key-value pairs. |
 | `Labels` | `[]string` | Match tasks containing all listed labels. |
-| `Unlimited` | `bool` | `true` when `ListQuery.Limit == 0`. |
+| `Unlimited` | `bool` | `true` when `ListQuery.Limit <= 0`. |
 | `IncludeClosed` | `bool` | When `false` or omitted, exclude closed tasks. |
 
 `taskstore` also applies `ListQuery` filtering (including `Limit`) client-side on the returned slice, so adapters may either filter natively or return a superset.

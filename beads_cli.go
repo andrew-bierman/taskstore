@@ -3,6 +3,7 @@ package taskstore
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -104,16 +105,27 @@ func resolveBinaryWithEnv(configured, fallback string, env envPolicy) (string, e
 	if bin == "" {
 		bin = fallback
 	}
+	var (
+		resolved string
+		err      error
+	)
 	if env.isDefault() || hasPathSeparator(bin) {
-		resolved, err := exec.LookPath(bin)
-		if err != nil {
-			return "", fmt.Errorf("%w: locate %q: %v", ErrInvalidConfig, bin, err)
-		}
-		return resolved, nil
+		resolved, err = exec.LookPath(bin)
+	} else {
+		resolved, err = lookPathInEnv(bin, env)
 	}
-	resolved, err := lookPathInEnv(bin, env)
 	if err != nil {
 		return "", fmt.Errorf("%w: locate %q: %v", ErrInvalidConfig, bin, err)
+	}
+	// A relative result (a "./tool" Binary, a relative PATH entry) was located
+	// against this process's working directory, but the subprocess runs in
+	// Config.Path, which would resolve it to a different file or none.
+	if !filepath.IsAbs(resolved) {
+		abs, absErr := filepath.Abs(resolved)
+		if absErr != nil {
+			return "", fmt.Errorf("%w: locate %q: %v", ErrInvalidConfig, bin, absErr)
+		}
+		resolved = abs
 	}
 	return resolved, nil
 }
@@ -314,6 +326,35 @@ func validateTaskID(ids ...string) error {
 	return nil
 }
 
+// errPartialTaskID marks an ID the tracker CLI expanded to a different task. It
+// matches [ErrNotFound]: no task has that ID.
+var errPartialTaskID = fmt.Errorf("%w: partial ID", ErrNotFound)
+
+// checkShownID rejects a task the CLI found by expanding id. br and bd resolve
+// "bd-a1" to "bd-a1f" when nothing matches exactly.
+func checkShownID(id string, shown Task) error {
+	if shown.ID != id {
+		return fmt.Errorf("%w %q (the CLI resolved it to %q)", errPartialTaskID, id, shown.ID)
+	}
+	return nil
+}
+
+// rejectPartialIDs fails when the CLI would apply a command for one of ids to a
+// different task. An ID that matches nothing passes, so the command itself
+// reports it, or cleans up a dependency on a deleted task. External references
+// name no local task.
+func rejectPartialIDs(ctx context.Context, get func(context.Context, string) (Task, error), ids ...string) error {
+	for _, id := range ids {
+		if strings.HasPrefix(id, "external:") {
+			continue
+		}
+		if _, err := get(ctx, id); err != nil && (!errors.Is(err, ErrNotFound) || errors.Is(err, errPartialTaskID)) {
+			return err
+		}
+	}
+	return nil
+}
+
 // validateBeadsLabels rejects labels containing a comma, which br and bd both
 // treat as a separator, so "a,b" would add (or remove) two other labels.
 func validateBeadsLabels(labels ...string) error {
@@ -424,7 +465,12 @@ func rawDepsToRefs(deps []rawBeadsDep) []DependencyRef {
 }
 
 func (c rawBeadsComment) toComment(defaultIssueID string) Comment {
-	id := strings.Trim(strings.TrimSpace(string(c.ID)), `"`)
+	id := strings.TrimSpace(string(c.ID))
+	var str string
+	if json.Unmarshal([]byte(id), &str) == nil {
+		// A JSON string, or null (which decodes to ""); numbers keep their text.
+		id = str
+	}
 	body := c.Text
 	if body == "" {
 		body = c.Body

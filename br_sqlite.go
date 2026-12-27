@@ -542,7 +542,7 @@ func (b *BRSQLite) loadFieldsViaShow(ctx context.Context, ids []string, depCount
 	hydrateOne := func(id string) error {
 		var hf brHydratedFields
 		if depCounts[id] > 0 {
-			refs, depErr := b.Dependencies(ctx, id)
+			refs, depErr := b.dependencies(ctx, id)
 			if depErr != nil {
 				if errors.Is(depErr, ErrNotFound) {
 					return nil
@@ -552,7 +552,7 @@ func (b *BRSQLite) loadFieldsViaShow(ctx context.Context, ids []string, depCount
 			hf.BlockedBy = refs
 		}
 		if includeComments {
-			comments, cErr := b.Comments(ctx, id)
+			comments, cErr := b.comments(ctx, id)
 			if cErr != nil {
 				if errors.Is(cErr, ErrNotFound) {
 					return nil
@@ -607,7 +607,8 @@ func (b *BRSQLite) loadFieldsViaShow(ctx context.Context, ids []string, depCount
 
 // Ready returns unblocked open tasks from br ready --json.
 func (b *BRSQLite) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
-	out, err := b.run(ctx, "ready")
+	// br ready stops at 20 issues by default; 0 lifts the cap, as for list.
+	out, err := b.run(ctx, "ready", "--limit", "0")
 	if err != nil {
 		return nil, err
 	}
@@ -639,6 +640,9 @@ func (b *BRSQLite) Get(ctx context.Context, id string) (Task, error) {
 	}
 	if len(tasks) == 0 {
 		return Task{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	if err := checkShownID(id, tasks[0]); err != nil {
+		return Task{}, err
 	}
 	// br keeps a deleted issue as a tombstone that br show still returns.
 	if tasks[0].Status == brStatusTombstone {
@@ -703,12 +707,18 @@ func (b *BRSQLite) Update(ctx context.Context, id string, input UpdateInput) (Ta
 			return Task{}, err
 		}
 	}
+	if input.Title != nil && strings.TrimSpace(*input.Title) == "" {
+		return Task{}, fmt.Errorf("%w: title must not be empty", ErrInvalidConfig)
+	}
 	if err := validateTaskID(id); err != nil {
 		return Task{}, err
 	}
 	args := brUpdateArgs(id, input)
 	if len(args) == 2 {
 		return b.Get(ctx, id)
+	}
+	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
+		return Task{}, err
 	}
 	out, err := b.run(ctx, args...)
 	if err != nil && input.Description != nil && isBRDescriptionGuard(err) {
@@ -844,6 +854,10 @@ func (b *BRSQLite) Release(ctx context.Context, id string) error {
 	if b.actor != "" && cur.Assignee != "" && cur.Assignee != b.actor {
 		return fmt.Errorf("%w: task %s owned by %q", ErrNotOwner, id, cur.Assignee)
 	}
+	// Nobody holds the task, and reopening it would lift a block or deferral.
+	if cur.Assignee == "" && cur.Status != StatusInProgress {
+		return fmt.Errorf("%w: task %s is %s and unclaimed", ErrNotOwner, id, cur.Status)
+	}
 	_, err = b.run(ctx, "update", id, "--status", "open", "--assignee", "")
 	return err
 }
@@ -882,6 +896,8 @@ func (b *BRSQLite) Close(ctx context.Context, id string, input CloseInput) error
 		if cur.Assignee != input.IfAssignee {
 			return fmt.Errorf("%w: assignee %q != %q", ErrLostRace, cur.Assignee, input.IfAssignee)
 		}
+	} else if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
+		return err
 	}
 	args := []string{"close", id}
 	if input.Reason != "" {
@@ -905,6 +921,9 @@ func (b *BRSQLite) AddDependency(ctx context.Context, id, dependsOnID string) er
 	if err := validateTaskID(id, dependsOnID); err != nil {
 		return err
 	}
+	if err := rejectPartialIDs(ctx, b.Get, id, dependsOnID); err != nil {
+		return err
+	}
 	_, err := b.run(ctx, "dep", "add", id, dependsOnID)
 	return err
 }
@@ -917,6 +936,9 @@ func (b *BRSQLite) RemoveDependency(ctx context.Context, id, dependsOnID string)
 	if err := validateTaskID(id, dependsOnID); err != nil {
 		return err
 	}
+	if err := rejectPartialIDs(ctx, b.Get, id, dependsOnID); err != nil {
+		return err
+	}
 	_, err := b.run(ctx, "dep", "remove", id, dependsOnID)
 	return err
 }
@@ -926,6 +948,14 @@ func (b *BRSQLite) Dependencies(ctx context.Context, id string) ([]DependencyRef
 	if err := validateTaskID(id); err != nil {
 		return nil, err
 	}
+	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
+		return nil, err
+	}
+	return b.dependencies(ctx, id)
+}
+
+// dependencies is Dependencies for an ID br itself reported.
+func (b *BRSQLite) dependencies(ctx context.Context, id string) ([]DependencyRef, error) {
 	out, err := b.run(ctx, "dep", "list", id)
 	if err != nil {
 		return nil, err
@@ -952,6 +982,9 @@ func (b *BRSQLite) AddLabel(ctx context.Context, id, label string) error {
 	if err := validateBeadsLabels(label); err != nil {
 		return err
 	}
+	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
+		return err
+	}
 	_, err := b.run(ctx, appendPositionalFlag([]string{"label", "add", id}, "--label", label)...)
 	return err
 }
@@ -967,6 +1000,9 @@ func (b *BRSQLite) RemoveLabel(ctx context.Context, id, label string) error {
 	if err := validateBeadsLabels(label); err != nil {
 		return err
 	}
+	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
+		return err
+	}
 	_, err := b.run(ctx, appendPositionalFlag([]string{"label", "remove", id}, "--label", label)...)
 	return err
 }
@@ -979,6 +1015,9 @@ func (b *BRSQLite) AddComment(ctx context.Context, id, body string) error {
 	if err := validateTaskID(id); err != nil {
 		return err
 	}
+	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
+		return err
+	}
 	_, err := b.run(ctx, appendPositionalFlag([]string{"comments", "add", id}, "--message", body)...)
 	return err
 }
@@ -988,6 +1027,14 @@ func (b *BRSQLite) Comments(ctx context.Context, id string) ([]Comment, error) {
 	if err := validateTaskID(id); err != nil {
 		return nil, err
 	}
+	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
+		return nil, err
+	}
+	return b.comments(ctx, id)
+}
+
+// comments is Comments for an ID br itself reported.
+func (b *BRSQLite) comments(ctx context.Context, id string) ([]Comment, error) {
 	out, err := b.run(ctx, "comments", "list", id)
 	if err != nil {
 		return nil, err

@@ -529,6 +529,7 @@ func NewBoardHTTPBackend(cfg BoardHTTPConfig) (*BoardHTTPBackend, error) {
 			cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 				if len(via) > 0 && !isTrustedBoardRedirect(via[0].URL, req.URL) {
 					req.Header.Del("Authorization")
+					req.Header.Del("X-Board-Profile")
 					for k := range hdrs {
 						req.Header.Del(k)
 					}
@@ -763,7 +764,9 @@ func decodeBoardAPIError(status int, raw []byte) error {
 	}
 	snippet := strings.TrimSpace(string(raw))
 	if len(snippet) > 256 {
-		snippet = snippet[:256] + "..."
+		// Cut on a rune boundary: a split character would leave the message
+		// invalid UTF-8.
+		snippet = strings.ToValidUTF8(snippet[:256], "") + "..."
 	}
 	if snippet == "" {
 		snippet = http.StatusText(status)

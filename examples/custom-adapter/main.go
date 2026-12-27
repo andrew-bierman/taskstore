@@ -218,10 +218,14 @@ func handle(path string, req request) (any, *rpcError) {
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
+		title := strings.TrimSpace(p.Title)
+		if title == "" {
+			return nil, &rpcError{Code: "invalid_params", Message: "title is required"}
+		}
 		if err := checkGuards(t, p.IfStatus, p.IfAssignee); err != nil {
 			return nil, err
 		}
-		t.Title = p.Title
+		t.Title = title
 		touch(t, now)
 		if err := saveState(path, state); err != nil {
 			return nil, &rpcError{Code: "storage_error", Message: err.Error()}

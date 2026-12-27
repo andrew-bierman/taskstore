@@ -31,6 +31,9 @@ func findFakeCLICall(t *testing.T, calls [][]string, first string) []string {
 		if len(argv) > 0 && argv[0] == first {
 			return argv
 		}
+		if len(argv) > 1 && argv[0] == "--readonly" && argv[1] == first {
+			return argv
+		}
 	}
 	t.Fatalf("no fake CLI call starting with %q in %v", first, calls)
 	return nil
@@ -97,7 +100,7 @@ func TestCLIArgsAppliedToAdapterArgv(t *testing.T) {
 			t.Fatalf("bd --version probe must stay minimal, got %v", probe)
 		}
 		list := findFakeCLICall(t, calls, "list")
-		want := []string{"list", "--limit", "0", "--workspace-flag", "extra-value", "--json", "--actor", "worker-bd"}
+		want := []string{"--readonly", "list", "--limit", "0", "--workspace-flag", "extra-value", "--json", "--actor", "worker-bd"}
 		if !slices.Equal(list, want) {
 			t.Fatalf("bd list argv = %v, want %v", list, want)
 		}
@@ -121,7 +124,7 @@ func TestCLIArgsAppliedToAdapterArgv(t *testing.T) {
 		}
 
 		calls := readFakeCLILog(t, logPath)
-		export := findFakeCLICall(t, calls, "--readonly")
+		export := findFakeCLICall(t, calls, "export")
 		want := []string{"--readonly", "export", "--actor", "worker-bd", "--workspace-flag", "extra-value"}
 		if !slices.Equal(export, want) {
 			t.Fatalf("bd export argv = %v, want %v", export, want)
@@ -213,10 +216,10 @@ func TestCLIArgsEmptyLeavesArgvUnchanged(t *testing.T) {
 		}
 		calls := readFakeCLILog(t, logPath)
 		list := findFakeCLICall(t, calls, "list")
-		if want := []string{"list", "--limit", "0", "--json", "--actor", "worker-bd"}; !slices.Equal(list, want) {
+		if want := []string{"--readonly", "list", "--limit", "0", "--json", "--actor", "worker-bd"}; !slices.Equal(list, want) {
 			t.Fatalf("bd list argv = %v, want %v", list, want)
 		}
-		export := findFakeCLICall(t, calls, "--readonly")
+		export := findFakeCLICall(t, calls, "export")
 		if want := []string{"--readonly", "export", "--actor", "worker-bd"}; !slices.Equal(export, want) {
 			t.Fatalf("bd export argv = %v, want %v", export, want)
 		}
@@ -330,9 +333,10 @@ func TestValidateCLIArgs(t *testing.T) {
 	if err := validateCLIArgs(Config{ReadOnly: true}); err != nil {
 		t.Fatalf("ReadOnly without CLIArgs: %v", err)
 	}
-	// --readonly and --no-auto-import are only added by the adapters in
-	// read-only mode, where CLIArgs is rejected outright, so they can never
-	// duplicate an adapter argument and are accepted in both forms.
+	// --readonly and --no-auto-import are added by the adapters themselves
+	// (bd prepends --readonly on read-only commands even outside read-only
+	// mode), while Config.ReadOnly rejects CLIArgs outright; both forms remain
+	// accepted here for compatibility.
 	for _, arg := range []string{"--readonly", "--readonly=true", "--no-auto-import", "--no-auto-import=false"} {
 		if err := validateCLIArgs(Config{CLIArgs: []string{arg}}); err != nil {
 			t.Fatalf("validateCLIArgs(%q) = %v, want nil", arg, err)
@@ -406,7 +410,7 @@ func TestCLIArgsAllowsReadOnlyModeFlagsOutsideReadOnly(t *testing.T) {
 			t.Fatalf("List: %v", err)
 		}
 		list := findFakeCLICall(t, readFakeCLILog(t, logPath), "list")
-		want := []string{"list", "--limit", "0", "--readonly", "--json", "--actor", "worker-bd"}
+		want := []string{"--readonly", "list", "--limit", "0", "--readonly", "--json", "--actor", "worker-bd"}
 		if !slices.Equal(list, want) {
 			t.Fatalf("bd list argv = %v, want %v", list, want)
 		}
