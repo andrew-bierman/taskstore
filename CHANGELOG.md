@@ -277,7 +277,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.0] - 2026-12-20
 
-Initial public release (`v0.1.0`).
+Prepared as the first public release, but never tagged. `v0.2.0` is the first
+published version and contains everything below.
 
 ### Added
 
@@ -327,5 +328,5 @@ Initial public release (`v0.1.0`).
     `@vercel/board` Node server) and runs `go test -race -v -run 'TestE2E(BRSQLite|TK|BoardLocalBackend)' ./...`,
     so the `bd` E2E tests never run there.
 
-[Unreleased]: https://github.com/andrew-bierman/taskstore/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/andrew-bierman/taskstore/releases/tag/v0.1.0
+[Unreleased]: https://github.com/andrew-bierman/taskstore/releases
+[0.1.0]: https://github.com/andrew-bierman/taskstore/releases/tag/v0.2.0

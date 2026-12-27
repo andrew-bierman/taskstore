@@ -1,9 +1,8 @@
 name: Release
 
+# Publishes the GitHub release for a version tag. version.yml starts it on each new tag.
+# By hand: gh workflow run release.yml --ref vX.Y.Z. The run must be on a tag.
 on:
-  push:
-    tags: ["v*.*.*"]
-  # Started by auto-release.yml on the tag it created. The run must be on a tag.
   workflow_dispatch:
 
 permissions:
@@ -23,6 +22,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the release notes compare with the tag before
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23"
@@ -38,9 +39,17 @@ jobs:
           go test -race -skip '^TestE2E' ./...
       - name: Extract release notes from CHANGELOG.md
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          ./scripts/changelog-notes.sh "${TAG#v}" > "$RUNNER_TEMP/notes.md"
+          previous=/dev/null
+          if tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$TAG^" 2>/dev/null); then
+            previous="$RUNNER_TEMP/previous.md"
+            git show "$tag:CHANGELOG.md" > "$previous"
+          fi
+          # Without a new changelog entry, the notes are the merged pull requests.
+          ./scripts/changelog-notes.sh "${TAG#v}" CHANGELOG.md "$previous" > "$RUNNER_TEMP/notes.md" ||
+            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" --jq .body > "$RUNNER_TEMP/notes.md"
           cat "$RUNNER_TEMP/notes.md"
       - name: Publish GitHub release
         env:
