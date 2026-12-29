@@ -1421,6 +1421,12 @@ func (b *Board) AddDependency(ctx context.Context, id, dependsOnID string) error
 	if strings.TrimSpace(dependsOnID) == "" {
 		return fmt.Errorf("%w: dependency id is required", ErrInvalidConfig)
 	}
+	if err := validateBoardPathID(dependsOnID); err != nil {
+		return err
+	}
+	if id == dependsOnID {
+		return fmt.Errorf("%w: task %s cannot depend on itself", ErrInvalidConfig, id)
+	}
 	cur, err := b.Get(ctx, id)
 	if err != nil {
 		return err
@@ -1429,9 +1435,10 @@ func (b *Board) AddDependency(ctx context.Context, id, dependsOnID string) error
 	for _, d := range cur.BlockedBy {
 		needs = append(needs, d.ID)
 	}
-	if !slices.Contains(needs, dependsOnID) {
-		needs = append(needs, dependsOnID)
+	if slices.Contains(needs, dependsOnID) {
+		return nil
 	}
+	needs = append(needs, dependsOnID)
 	_, err = b.backend.SetTaskNeeds(ctx, id, needs)
 	return mapBoardError(id, err)
 }
@@ -1441,15 +1448,27 @@ func (b *Board) RemoveDependency(ctx context.Context, id, dependsOnID string) er
 	if b.readOnly {
 		return fmt.Errorf("%w: RemoveDependency", ErrReadOnly)
 	}
+	if strings.TrimSpace(dependsOnID) == "" {
+		return fmt.Errorf("%w: dependency id is required", ErrInvalidConfig)
+	}
+	if err := validateBoardPathID(dependsOnID); err != nil {
+		return err
+	}
 	cur, err := b.Get(ctx, id)
 	if err != nil {
 		return err
 	}
 	needs := make([]string, 0, len(cur.BlockedBy))
+	removed := false
 	for _, d := range cur.BlockedBy {
-		if d.ID != dependsOnID {
-			needs = append(needs, d.ID)
+		if d.ID == dependsOnID {
+			removed = true
+			continue
 		}
+		needs = append(needs, d.ID)
+	}
+	if !removed {
+		return nil
 	}
 	_, err = b.backend.SetTaskNeeds(ctx, id, needs)
 	return mapBoardError(id, err)

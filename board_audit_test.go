@@ -264,3 +264,63 @@ func TestBoardAuditDescriptionKeepsIndentation(t *testing.T) {
 		}
 	}
 }
+
+type boardAuditNeedsSpy struct {
+	BoardBackend
+	needsCalls int
+}
+
+func (s *boardAuditNeedsSpy) SetTaskNeeds(ctx context.Context, id string, needs []string) (BoardMessage, error) {
+	s.needsCalls++
+	return s.BoardBackend.SetTaskNeeds(ctx, id, needs)
+}
+
+func TestBoardAuditDependencyValidationAndNoOpWrites(t *testing.T) {
+	ctx := context.Background()
+	spy := &boardAuditNeedsSpy{BoardBackend: newMemBoardBackend().forActor("w")}
+	board, err := NewBoardWithBackend(spy, Config{Actor: "w"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := mustCreate(t, board, CreateInput{Title: "main"})
+	dep := mustCreate(t, board, CreateInput{Title: "dep"})
+
+	for _, bad := range []string{"", "   ", ".", "..", "a/b", "a?b", "a#b"} {
+		if err := board.AddDependency(ctx, task.ID, bad); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("AddDependency(%q) = %v, want ErrInvalidConfig", bad, err)
+		}
+		if err := board.RemoveDependency(ctx, task.ID, bad); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("RemoveDependency(%q) = %v, want ErrInvalidConfig", bad, err)
+		}
+	}
+	if err := board.AddDependency(ctx, task.ID, task.ID); !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("self AddDependency = %v, want ErrInvalidConfig", err)
+	}
+	if spy.needsCalls != 0 {
+		t.Fatalf("unexpected SetTaskNeeds calls on invalid input: %d", spy.needsCalls)
+	}
+
+	if err := board.RemoveDependency(ctx, task.ID, dep.ID); err != nil {
+		t.Fatalf("RemoveDependency absent = %v", err)
+	}
+	if spy.needsCalls != 0 {
+		t.Fatalf("RemoveDependency on absent edge wrote %d times", spy.needsCalls)
+	}
+
+	if err := board.AddDependency(ctx, task.ID, dep.ID); err != nil {
+		t.Fatalf("AddDependency = %v", err)
+	}
+	if err := board.AddDependency(ctx, task.ID, dep.ID); err != nil {
+		t.Fatalf("duplicate AddDependency = %v", err)
+	}
+	if spy.needsCalls != 1 {
+		t.Fatalf("expected 1 SetTaskNeeds call after duplicate AddDependency, got %d", spy.needsCalls)
+	}
+
+	if err := board.RemoveDependency(ctx, task.ID, dep.ID); err != nil {
+		t.Fatalf("RemoveDependency = %v", err)
+	}
+	if spy.needsCalls != 2 {
+		t.Fatalf("expected 2 SetTaskNeeds calls after RemoveDependency, got %d", spy.needsCalls)
+	}
+}

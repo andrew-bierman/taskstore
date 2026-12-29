@@ -270,3 +270,22 @@ func TestOmnAuditPagesTicketsAndEvents(t *testing.T) {
 		t.Fatalf("List = %d tasks, %v", len(tasks), err)
 	}
 }
+
+func TestOmnAuditDependencyValidation(t *testing.T) {
+	ctx := context.Background()
+	store, srv := newOmnAudit(t, "bot@example.com", &omnigentTicket{ID: "t1", Title: "a", StageID: "open"})
+	for _, bad := range []string{"", "   ", ".", "..", "a/b", "a?b", "a#b"} {
+		if err := store.AddDependency(ctx, "t1", bad); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("AddDependency(%q) = %v, want ErrInvalidConfig", bad, err)
+		}
+		if err := store.RemoveDependency(ctx, "t1", bad); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("RemoveDependency(%q) = %v, want ErrInvalidConfig", bad, err)
+		}
+	}
+	if err := store.AddDependency(ctx, "t1", "t1"); !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("self AddDependency = %v, want ErrInvalidConfig", err)
+	}
+	if len(srv.bodies) != 0 {
+		t.Fatalf("unexpected HTTP writes on invalid dependency input: %q", srv.bodies)
+	}
+}
