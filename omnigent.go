@@ -561,6 +561,12 @@ func (o *Omnigent) AddDependency(ctx context.Context, id, dependsOnID string) er
 	if strings.TrimSpace(dependsOnID) == "" {
 		return fmt.Errorf("%w: dependsOnID is required", ErrInvalidConfig)
 	}
+	if err := validateOmnigentID("ticket", dependsOnID); err != nil {
+		return err
+	}
+	if id == dependsOnID {
+		return fmt.Errorf("%w: task %s cannot depend on itself", ErrInvalidConfig, id)
+	}
 	cur, err := o.getRaw(ctx, id)
 	if err != nil {
 		return err
@@ -577,6 +583,12 @@ func (o *Omnigent) AddDependency(ctx context.Context, id, dependsOnID string) er
 func (o *Omnigent) RemoveDependency(ctx context.Context, id, dependsOnID string) error {
 	if o.readOnly {
 		return fmt.Errorf("%w: RemoveDependency", ErrReadOnly)
+	}
+	if strings.TrimSpace(dependsOnID) == "" {
+		return fmt.Errorf("%w: dependsOnID is required", ErrInvalidConfig)
+	}
+	if err := validateOmnigentID("ticket", dependsOnID); err != nil {
+		return err
 	}
 	cur, err := o.getRaw(ctx, id)
 	if err != nil {
