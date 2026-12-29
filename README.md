@@ -11,7 +11,8 @@ over multiple task backends—[beads_rust](https://github.com/Dicklesworthstone/
 (`br`), classic [Beads](https://github.com/steveyegge/beads) (`bd`) on Dolt,
 [ticket](https://github.com/wedow/ticket) (`tk`),
 [@vercel/board](https://www.npmjs.com/package/@vercel/board) (Vercel Board,
-Boardwalk / `boardwalk-cf`, and `board-beads`), and any custom executable
+Boardwalk / `boardwalk-cf`, and `board-beads`), Omnigent Factory (`omnigent`),
+GitHub Projects v2 (`gh-projects`), and any custom executable
 speaking a small JSON protocol over stdio—so your application can switch
 trackers through configuration instead of rewriting CLI or HTTP wrappers.
 
@@ -100,13 +101,15 @@ environment — `BEADS_DIR`, `BEADS_DB`, `BEADS_DOLT_*`, `TICKETS_DIR`, the
 `.tickets` directory, and the `.beads/metadata.json` keys `backend`, `database`,
 `jsonl_export`, `dolt_mode`, `dolt_database`, `dolt_data_dir`, and
 `dolt_server_host` — so a differently configured repository can report
-`Revision: false` or return `ErrUnsupported`. Discovery walks *upward* from
-`Config.Path` to the filesystem root looking for `.beads` (and `.tickets` for
-`tk`) unless those environment variables override it, so a scratch directory
-nested inside another tracker repository can fingerprint the ancestor
-repository's files; `br-sqlite`'s bulk hydration likewise reads whatever JSONL
-path `br where` reports, which can lie outside `Config.Path`. Point
-`Config.Path` at the repository root and treat revision tokens as a hint.
+`Revision: false` or return `ErrUnsupported`. By default (`Config.MaxParentWalk == 0`),
+`.beads` discovery is repository-anchored: it walks upward from `Config.Path`
+only to the nearest `.git` entry (or checks `Config.Path` alone when no `.git`
+entry exists), unless `BEADS_DIR` / `BEADS_DB` overrides it or
+`MaxParentWalk` is set (`> 0` for N parents, `< 0` for an unbounded walk); `.tickets`
+discovery for `tk` still walks upward to the filesystem root unless `TICKETS_DIR`
+is set. `br-sqlite`'s bulk hydration likewise reads whatever JSONL path `br where`
+reports, which can lie outside `Config.Path`. Point `Config.Path` at the
+repository root and treat revision tokens as a hint.
 
 The `command` adapter reports `rename_task`, `move_task`, `delete_task`,
 `atomic_claim`, `cross_host_claim`, and `revision` verbatim from the adapter's
