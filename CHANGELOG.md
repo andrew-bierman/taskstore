@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`memstore` package:** an in-memory `TaskStore` for tests, demos, and prototypes.
+- **`taskstoretest` package:** a conformance suite that adapter authors can run
+  against their own `TaskStore`.
 - **`Sync` reconciles two `TaskStore` values in both directions,** for example a
   GitHub Projects board and an Omnigent project. The pairing and the last
   synced values live in a caller-persisted `SyncState`, so neither store needs
