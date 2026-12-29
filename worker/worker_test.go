@@ -36,6 +36,7 @@ type fakeStore struct {
 	readyErrs     []error          // returned by successive Ready calls
 	heartbeatErrs []error          // returned by successive Heartbeat calls
 	claimErrs     map[string]error // returned by every Claim of a task
+	onClaim       func()           // called by every Claim that succeeds
 	closeErr      error
 	releaseErr    error
 }
@@ -92,7 +93,11 @@ func (s *fakeStore) Claim(ctx context.Context, id string) (taskstore.Task, error
 	if err := s.claimErrs[id]; err != nil {
 		return taskstore.Task{}, err
 	}
-	return s.setStatus(id, taskstore.StatusInProgress, testActor)
+	claimed, err := s.setStatus(id, taskstore.StatusInProgress, testActor)
+	if err == nil && s.onClaim != nil {
+		s.onClaim()
+	}
+	return claimed, err
 }
 
 func (s *fakeStore) Heartbeat(ctx context.Context, id string) error {
@@ -384,15 +389,46 @@ func TestRunReleasesWithLiveContextOnShutdown(t *testing.T) {
 
 func TestRunClosesWorkFinishedDuringShutdown(t *testing.T) {
 	store := newFakeStore("a")
+	started := make(chan struct{})
 	r := startRun(t, store, Options{Handler: func(ctx context.Context, _ taskstore.Task) (string, error) {
+		close(started)
 		<-ctx.Done()
 		return "finished anyway", nil
 	}})
 	r.expect(EventClaimed, "a")
+	// Canceled any earlier, Run would release the task without handling it.
+	waitClosed(t, started, "the handler to start")
 	r.stop()
 	r.expect(EventClosed, "a")
 	if closes := store.callsTo("close"); len(closes) != 1 || closes[0].ctxErr != nil {
 		t.Errorf("closes = %+v, want one with a live context", closes)
+	}
+}
+
+func TestRunReleasesTaskClaimedDuringShutdown(t *testing.T) {
+	store := newFakeStore()
+	r := startRun(t, store, Options{Handler: func(context.Context, taskstore.Task) (string, error) {
+		t.Error("the handler ran although Run was already canceled")
+		return "done", nil
+	}})
+	store.mu.Lock()
+	store.onClaim = r.cancel // the claim is won just as Run shuts down
+	store.tasks = append(store.tasks, taskstore.Task{ID: "a", Status: taskstore.StatusOpen})
+	store.mu.Unlock()
+
+	if err := r.wait(); err != context.Canceled {
+		t.Fatalf("Run = %v, want context.Canceled", err)
+	}
+	r.expect(EventClaimed, "a")
+	if e := r.expect(EventReleased, "a"); !errors.Is(e.Err, context.Canceled) {
+		t.Errorf("released err = %v, want context.Canceled", e.Err)
+	}
+	releases := store.callsTo("release")
+	if len(releases) != 1 || releases[0].ctxErr != nil {
+		t.Errorf("releases = %+v, want one with a live context", releases)
+	}
+	if got := store.count("close"); got != 0 {
+		t.Errorf("closes = %d, want 0", got)
 	}
 }
 
@@ -427,11 +463,13 @@ func TestRunLeavesLostTaskAlone(t *testing.T) {
 func TestRunHeartbeatsWhileShuttingDown(t *testing.T) {
 	ticks, _ := manualTicker(t)
 	store := newFakeStore("a")
+	started := make(chan struct{})
 	stopping := make(chan struct{})
 	finish := make(chan struct{})
 	r := startRun(t, store, Options{
 		HeartbeatInterval: time.Second,
 		Handler: func(ctx context.Context, _ taskstore.Task) (string, error) {
+			close(started)
 			<-ctx.Done()
 			close(stopping)
 			<-finish
@@ -439,6 +477,8 @@ func TestRunHeartbeatsWhileShuttingDown(t *testing.T) {
 		},
 	})
 	r.expect(EventClaimed, "a")
+	// Canceled any earlier, Run would release the task without handling it.
+	waitClosed(t, started, "the handler to start")
 	r.cancel()
 	waitClosed(t, stopping, "the handler to see the cancellation")
 	tick(t, ticks)
