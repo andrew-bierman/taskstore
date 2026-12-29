@@ -30,6 +30,23 @@ func TestConformance(t *testing.T) {
 	}
 }
 
+// brokenDeps advertises Dependencies but cannot record one. Embedding the
+// interface also hides Revision, so the dependencies and revision subtests
+// both fail against it.
+type brokenDeps struct{ taskstore.TaskStore }
+
+func (brokenDeps) AddDependency(context.Context, string, string) error {
+	return errors.New("dependency storage is broken")
+}
+
+// TestConformanceSkip passes only if Skip keeps the named subtests from running.
+func TestConformanceSkip(t *testing.T) {
+	store := memstore.New()
+	taskstoretest.Run(t, func(t *testing.T, actor string) taskstore.TaskStore {
+		return brokenDeps{store.As(actor)}
+	}, taskstoretest.Skip("dependencies", "revision"))
+}
+
 func mustCreate(t *testing.T, store taskstore.TaskStore, input taskstore.CreateInput) taskstore.Task {
 	t.Helper()
 	task, err := store.Create(ctx, input)
