@@ -558,6 +558,9 @@ func (o *Omnigent) AddDependency(ctx context.Context, id, dependsOnID string) er
 	if o.readOnly {
 		return fmt.Errorf("%w: AddDependency", ErrReadOnly)
 	}
+	if err := validateOmnigentID("ticket", id); err != nil {
+		return err
+	}
 	if strings.TrimSpace(dependsOnID) == "" {
 		return fmt.Errorf("%w: dependsOnID is required", ErrInvalidConfig)
 	}
@@ -583,6 +586,9 @@ func (o *Omnigent) AddDependency(ctx context.Context, id, dependsOnID string) er
 func (o *Omnigent) RemoveDependency(ctx context.Context, id, dependsOnID string) error {
 	if o.readOnly {
 		return fmt.Errorf("%w: RemoveDependency", ErrReadOnly)
+	}
+	if err := validateOmnigentID("ticket", id); err != nil {
+		return err
 	}
 	if strings.TrimSpace(dependsOnID) == "" {
 		return fmt.Errorf("%w: dependsOnID is required", ErrInvalidConfig)
@@ -865,6 +871,20 @@ func (o *Omnigent) getPage(ctx context.Context, path string, dst any) error {
 	if probe.Data == nil {
 		return &AdapterError{Category: "omnigent_response", Cause: errors.New("list response has no data")}
 	}
+	trimmed := bytes.TrimSpace(probe.Data)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return &AdapterError{Category: "omnigent_response", Cause: errors.New("list response data is not an array")}
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &elems); err != nil {
+		return &AdapterError{Category: "omnigent_response", Cause: err}
+	}
+	for _, elem := range elems {
+		et := bytes.TrimSpace(elem)
+		if len(et) == 0 || et[0] != '{' {
+			return &AdapterError{Category: "omnigent_response", Cause: errors.New("list response contains a non-object item")}
+		}
+	}
 	if err := json.Unmarshal(raw, dst); err != nil {
 		return &AdapterError{Category: "omnigent_response", Cause: err}
 	}
@@ -920,10 +940,20 @@ func (o *Omnigent) doJSON(ctx context.Context, method, path string, reqBody any,
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return mapOmnigentHTTPError(resp.StatusCode, rawResp)
 	}
-	if dst == nil || len(bytes.TrimSpace(rawResp)) == 0 {
+	trimmedResp := bytes.TrimSpace(rawResp)
+	if len(trimmedResp) == 0 {
 		return nil
 	}
-	if err := json.Unmarshal(rawResp, dst); err != nil {
+	if trimmedResp[0] != '{' {
+		return &AdapterError{Category: "omnigent_response", Cause: errors.New("response is not a JSON object")}
+	}
+	if dst == nil {
+		if !json.Valid(trimmedResp) {
+			return &AdapterError{Category: "omnigent_response", Cause: errors.New("malformed JSON response")}
+		}
+		return nil
+	}
+	if err := json.Unmarshal(trimmedResp, dst); err != nil {
 		return &AdapterError{Category: "omnigent_response", Cause: err}
 	}
 	return nil
@@ -931,11 +961,13 @@ func (o *Omnigent) doJSON(ctx context.Context, method, path string, reqBody any,
 
 // omnigentHTTPError is the cause of an [AdapterError] for a refused request.
 type omnigentHTTPError struct {
-	status int
-	msg    string
+	status   int
+	msg      string
+	sentinel error
 }
 
 func (e *omnigentHTTPError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.status, e.msg) }
+func (e *omnigentHTTPError) Unwrap() error { return e.sentinel }
 
 func mapOmnigentHTTPError(status int, body []byte) error {
 	var errResp omnigentErrorResponse
@@ -957,21 +989,20 @@ func mapOmnigentHTTPError(status int, body []byte) error {
 		msg = http.StatusText(status)
 	}
 
+	var sentinel error
 	switch status {
 	case http.StatusNotFound:
-		return fmt.Errorf("%w: %s", ErrNotFound, msg)
+		sentinel = ErrNotFound
 	case http.StatusConflict:
-		return fmt.Errorf("%w: %s", ErrLostRace, msg)
+		sentinel = ErrLostRace
 	case http.StatusForbidden:
-		return fmt.Errorf("%w: %s", ErrNotOwner, msg)
+		sentinel = ErrNotOwner
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
 		if code == "not_found" {
-			return fmt.Errorf("%w: %s", ErrNotFound, msg)
+			sentinel = ErrNotFound
 		}
-		return &AdapterError{Category: "omnigent_api", Cause: &omnigentHTTPError{status: status, msg: msg}}
-	default:
-		return &AdapterError{Category: "omnigent_api", Cause: &omnigentHTTPError{status: status, msg: msg}}
 	}
+	return &AdapterError{Category: "omnigent_api", Cause: &omnigentHTTPError{status: status, msg: msg, sentinel: sentinel}}
 }
 
 func omnigentTicketToTask(tk omnigentTicket) Task {
@@ -987,7 +1018,8 @@ func omnigentTicketToTask(tk omnigentTicket) Task {
 		deferAt  *time.Time
 	)
 	for _, lbl := range tk.Labels {
-		switch lbl.Key {
+		key := strings.ToLower(strings.TrimSpace(lbl.Key))
+		switch key {
 		case "kind":
 			taskType = lbl.Value
 		case "assignee":
@@ -1079,7 +1111,9 @@ func omnigentKnownStage(stageID string) bool {
 // and shows the role's current name, so the text need not match what was sent.
 func omnigentAssignedTo(tk omnigentTicket, who string) bool {
 	who = strings.Join(strings.Fields(who), " ")
-	i := slices.IndexFunc(tk.Labels, func(l omnigentLabel) bool { return l.Key == "assignee" })
+	i := slices.IndexFunc(tk.Labels, func(l omnigentLabel) bool {
+		return strings.EqualFold(strings.TrimSpace(l.Key), "assignee")
+	})
 	if i < 0 || who == "" {
 		return false
 	}
@@ -1098,7 +1132,14 @@ func omnigentAssignedTo(tk omnigentTicket, who string) bool {
 }
 
 func omnigentStatusMutation(status Status) (stageID string, addLabels []omnigentLabel, removeLabels []string, err error) {
-	switch status {
+	// HTTP status values are not argv elements, so tolerate surrounding
+	// whitespace and case variants and normalize them before validating.
+	status = Status(strings.TrimSpace(string(status)))
+	if err := validateStatusInput(status); err != nil {
+		return "", nil, nil, err
+	}
+	norm := normalizeStatus(string(status))
+	switch norm {
 	case StatusOpen:
 		return "open", nil, []string{"blocked", "needs-human", "deferred"}, nil
 	case StatusInProgress:
@@ -1127,11 +1168,20 @@ func encodeOmnigentLabels(input CreateInput) ([]omnigentLabel, error) {
 	if input.Priority != nil {
 		labels = append(labels, omnigentLabel{Key: "priority", Value: formatPriority(*input.Priority)})
 	}
+	seen := make(map[string]bool, len(labels)+len(input.Labels))
+	for _, lbl := range labels {
+		seen[strings.ToLower(lbl.Key)] = true
+	}
 	for _, raw := range input.Labels {
 		lbl, err := parseOmnigentUserLabel(raw)
 		if err != nil {
 			return nil, err
 		}
+		key := strings.ToLower(lbl.Key)
+		if seen[key] {
+			return nil, fmt.Errorf("%w: duplicate label key %q", ErrInvalidConfig, lbl.Key)
+		}
+		seen[key] = true
 		labels = append(labels, lbl)
 	}
 	return labels, nil
@@ -1155,12 +1205,18 @@ func parseOmnigentUserLabel(raw string) (omnigentLabel, error) {
 	return lbl, nil
 }
 
-// validateOmnigentID rejects IDs that would change the request path.
+// validateOmnigentID rejects IDs with surrounding whitespace, path or query
+// delimiters, NULs, or other control characters. IDs are matched exactly, so
+// silently trimming them could address a different ticket.
 func validateOmnigentID(kind, id string) error {
 	if strings.TrimSpace(id) == "" {
 		return fmt.Errorf("%w: %s id is required", ErrInvalidConfig, kind)
 	}
-	if id == "." || id == ".." || strings.ContainsAny(id, `/\?#`) || strings.ContainsFunc(id, unicode.IsControl) {
+	if strings.TrimSpace(id) != id {
+		return fmt.Errorf("%w: omnigent %s id %q must not have surrounding whitespace", ErrInvalidConfig, kind, id)
+	}
+	if id == "." || id == ".." || strings.ContainsAny(id, `/\?#`) ||
+		strings.ContainsFunc(id, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 		return fmt.Errorf("%w: invalid omnigent %s id %q", ErrInvalidConfig, kind, id)
 	}
 	return nil
@@ -1186,7 +1242,7 @@ func errOmnigentCursorLoop(what, cursor string) error {
 // label without a timestamp defers indefinitely.
 func omnigentDeferred(labels []omnigentLabel) bool {
 	for _, lbl := range labels {
-		if strings.EqualFold(lbl.Key, "deferred") {
+		if strings.EqualFold(strings.TrimSpace(lbl.Key), "deferred") {
 			until := parseFlexibleTime(lbl.Value)
 			return until == nil || until.After(time.Now())
 		}
@@ -1195,23 +1251,29 @@ func omnigentDeferred(labels []omnigentLabel) bool {
 }
 
 func parseOmnigentLabel(raw string) (omnigentLabel, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if raw == "" || strings.TrimSpace(raw) != raw {
 		return omnigentLabel{}, false
 	}
-	if k, v, ok := strings.Cut(trimmed, "="); ok {
-		k = strings.TrimSpace(k)
-		if k == "" {
+	validPart := func(part string) bool {
+		return !strings.ContainsFunc(part, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsControl(r)
+		})
+	}
+	if k, v, ok := strings.Cut(raw, "="); ok {
+		if k == "" || !validPart(k) || !validPart(v) {
 			return omnigentLabel{}, false
 		}
-		return omnigentLabel{Key: k, Value: strings.TrimSpace(v)}, true
+		return omnigentLabel{Key: k, Value: v}, true
 	}
-	return omnigentLabel{Key: trimmed, Value: ""}, true
+	if !validPart(raw) {
+		return omnigentLabel{}, false
+	}
+	return omnigentLabel{Key: raw, Value: ""}, true
 }
 
 func hasOmnigentLabel(labels []omnigentLabel, key string) bool {
 	for _, lbl := range labels {
-		if strings.EqualFold(lbl.Key, key) {
+		if strings.EqualFold(strings.TrimSpace(lbl.Key), key) {
 			return true
 		}
 	}

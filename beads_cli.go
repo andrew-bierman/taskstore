@@ -54,11 +54,10 @@ type rawBeadsMetadata map[string]string
 
 // UnmarshalJSON implements [json.Unmarshaler].
 func (m *rawBeadsMetadata) UnmarshalJSON(data []byte) error {
+	// A malformed or non-object metadata value must not fail decoding of every
+	// task in the same response; treat it as absent metadata instead.
 	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	if raw == nil {
+	if err := json.Unmarshal(data, &raw); err != nil || raw == nil {
 		*m = nil
 		return nil
 	}
@@ -68,7 +67,7 @@ func (m *rawBeadsMetadata) UnmarshalJSON(data []byte) error {
 		if err := json.Unmarshal(v, &s); err != nil { // null decodes to ""
 			var compact bytes.Buffer
 			if err := json.Compact(&compact, v); err != nil {
-				return err
+				continue
 			}
 			s = compact.String()
 		}
@@ -324,12 +323,36 @@ func validateCommentBody(body string) error {
 	return nil
 }
 
-// validateTaskID rejects an ID the tracker CLI would parse as a flag:
+// validateTaskID rejects IDs that are empty, contain whitespace or control
+// characters, or would be parsed as a flag by the tracker CLI:
 // `br show --help` prints usage and exits 0, for example.
 func validateTaskID(ids ...string) error {
 	for _, id := range ids {
+		if id == "" || strings.TrimSpace(id) != id {
+			return fmt.Errorf("%w: task id %q must not be empty or have surrounding whitespace", ErrInvalidConfig, id)
+		}
+		if strings.ContainsFunc(id, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+			return fmt.Errorf("%w: task id %q must not contain whitespace or control characters", ErrInvalidConfig, id)
+		}
 		if strings.HasPrefix(id, "-") {
 			return fmt.Errorf("%w: task id %q must not start with '-'", ErrInvalidConfig, id)
+		}
+	}
+	return nil
+}
+
+// validateBeadsID guards IDs passed through the Go API (for example Get and
+// Update) as strictly as status input: no surrounding whitespace, path or
+// control boundary violations, NUL bytes, or flag-like values. IDs returned
+// by the backend are normalized before use, so callers cannot smuggle a
+// whitespace-padded or path-traversing ID past the CLI's partial-ID lookup.
+func validateBeadsID(ids ...string) error {
+	for _, id := range ids {
+		if err := validateTaskID(id); err != nil {
+			return err
+		}
+		if strings.ContainsAny(id, "/\\?#") {
+			return fmt.Errorf("%w: task id %q must not contain path or URL delimiters", ErrInvalidConfig, id)
 		}
 	}
 	return nil

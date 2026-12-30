@@ -24,11 +24,13 @@ func TestGHProjectsHardeningRateLimitClassification(t *testing.T) {
 		{"ABUSE_DETECTED", "no message"},
 		{"", "gh: You have exceeded a secondary rate limit (HTTP 403)"},
 		{"", "gh: You have triggered an abuse detection mechanism."},
+		{"", "HTTP 403: You have exceeded a primary rate limit"},
+		{"", "HTTP 403: You have triggered an abuse detection mechanism."},
 	} {
 		err := mapGHError("gh_cli", tc.typ, tc.msg)
 		var adapterErr *AdapterError
-		if !errors.As(err, &adapterErr) || errors.Is(err, ErrNotOwner) || errors.Is(err, ErrNotFound) {
-			t.Errorf("mapGHError(%q, %q) = %v, want non-ownership AdapterError", tc.typ, tc.msg, err)
+		if !errors.As(err, &adapterErr) || !errors.Is(err, errGHRateLimited) || errors.Is(err, ErrNotOwner) || errors.Is(err, ErrNotFound) {
+			t.Errorf("mapGHError(%q, %q) = %v, want non-ownership AdapterError wrapping errGHRateLimited", tc.typ, tc.msg, err)
 		}
 	}
 	if err := mapGHError("gh_cli", "FORBIDDEN", "nope"); !errors.Is(err, ErrNotOwner) {
@@ -76,8 +78,8 @@ func TestGHProjectsHardeningMutationErrorsDoNotRetryAsStaleField(t *testing.T) {
 				t.Fatalf("Update = %v, want %v", err, tc.wantErr)
 			}
 			var adapterErr *AdapterError
-			if tc.wantErr == nil && (!errors.As(err, &adapterErr) || errors.Is(err, ErrNotOwner)) {
-				t.Fatalf("Update = %v, want non-ownership AdapterError", err)
+			if tc.wantErr == nil && (!errors.As(err, &adapterErr) || !errors.Is(err, errGHRateLimited) || errors.Is(err, ErrNotOwner)) {
+				t.Fatalf("Update = %v, want non-ownership AdapterError wrapping errGHRateLimited", err)
 			}
 			if writes != 1 || metaCalls != 1 {
 				t.Fatalf("writes = %d, metadata calls = %d; failed mutation retried", writes, metaCalls)
