@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -18,11 +19,7 @@ func TestFileBoardClaimStorePersistsAcrossInstances(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFileBoardClaimStore: %v", err)
 	}
-	if info, err := os.Stat(path); err != nil {
-		t.Fatalf("stat claim file: %v", err)
-	} else if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("claim file mode = %o, want 600", perm)
-	}
+	requireClaimFileMode(t, path)
 	if _, ok, err := store.GetClaim(ctx, "missing"); err != nil || ok {
 		t.Fatalf("GetClaim(missing) = (ok=%v, err=%v), want (false, nil)", ok, err)
 	}
@@ -35,11 +32,7 @@ func TestFileBoardClaimStorePersistsAcrossInstances(t *testing.T) {
 	if err := store.SetClaim(ctx, "task-1", want); err != nil {
 		t.Fatalf("SetClaim: %v", err)
 	}
-	if info, err := os.Stat(path); err != nil {
-		t.Fatalf("stat claim file after set: %v", err)
-	} else if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("claim file mode after set = %o, want 600", perm)
-	}
+	requireClaimFileMode(t, path)
 
 	second, err := NewFileBoardClaimStore(path)
 	if err != nil {
@@ -48,6 +41,94 @@ func TestFileBoardClaimStorePersistsAcrossInstances(t *testing.T) {
 	got, ok, err := second.GetClaim(ctx, "task-1")
 	if err != nil || !ok || got != want {
 		t.Fatalf("reopened GetClaim = (%+v, %v, %v), want (%+v, true, nil)", got, ok, err, want)
+	}
+}
+
+func requireClaimFileMode(t *testing.T, path string) {
+	t.Helper()
+	// Windows synthesizes file modes and ignores Unix permission bits for
+	// regular writable files, so only assert 0o600 where it is meaningful.
+	if runtime.GOOS == "windows" {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat claim file: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("claim file mode = %o, want 600", perm)
+	}
+}
+
+func TestFileBoardClaimStoreRecoversStaleLockFile(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "claims.json")
+	store, err := NewFileBoardClaimStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockPath := path + ".lock"
+	if err := os.WriteFile(lockPath, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(lockPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+	if err := store.SetClaim(runCtx, "task-1", BoardClaim{Epoch: 1, Token: "tok", Until: future}); err != nil {
+		t.Fatalf("SetClaim with stale lock file: %v", err)
+	}
+	if got, ok, err := store.GetClaim(runCtx, "task-1"); err != nil || !ok || got.Token != "tok" {
+		t.Fatalf("GetClaim after stale lock recovery = (%+v, %v, %v)", got, ok, err)
+	}
+}
+
+func TestAcquireBoardClaimLockFileStaleAndContended(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	stalePath := filepath.Join(dir, "stale.lock")
+	if err := os.WriteFile(stalePath, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-boardClaimLockStaleAfter - time.Minute)
+	if err := os.Chtimes(stalePath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := acquireBoardClaimLockFile(ctx, stalePath)
+	if err != nil {
+		t.Fatalf("acquire stale lock: %v", err)
+	}
+	if _, err := os.Stat(stalePath); err != nil {
+		t.Fatalf("stat held lock: %v", err)
+	}
+	contended, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := acquireBoardClaimLockFile(contended, stalePath); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second acquire = %v, want context.DeadlineExceeded", err)
+	}
+	unlock()
+	if _, err := os.Stat(stalePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lock file still present after unlock: %v", err)
+	}
+}
+
+func TestAcquireBoardClaimLockFileWaitsForFreshLock(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fresh.lock")
+	if err := os.WriteFile(path, []byte("held"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := acquireBoardClaimLockFile(ctx, path); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("acquire fresh lock = %v, want context.DeadlineExceeded", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("fresh lock was removed: %v", err)
 	}
 }
 
