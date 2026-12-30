@@ -30,6 +30,11 @@ var ghRepoPart = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 // ghLeadingPriority matches descriptive option names such as "P2 - Low".
 var ghLeadingPriority = regexp.MustCompile(`^[Pp]?(\d+)\b`)
 
+// errGHRateLimited marks primary/secondary rate-limit and abuse-detection
+// failures so callers neither classify them as ownership errors nor retry them
+// as stale field metadata.
+var errGHRateLimited = errors.New("github rate limited")
+
 // ghProjectsRunner abstracts subprocess execution for the GitHub Projects v2 adapter.
 type ghProjectsRunner interface {
 	Run(ctx context.Context, args []string, stdin []byte) ([]byte, []byte, int, error)
@@ -211,7 +216,7 @@ type ghProjectsItem struct {
 		ID string `json:"id"`
 	} `json:"project"`
 	FieldValues struct {
-		Nodes []struct {
+		Nodes []*struct {
 			Name     string `json:"name"`
 			OptionID string `json:"optionId"`
 			Field    *struct {
@@ -237,12 +242,12 @@ type ghProjectsItemContent struct {
 		NameWithOwner string `json:"nameWithOwner"`
 	} `json:"repository"`
 	Assignees struct {
-		Nodes []struct {
+		Nodes []*struct {
 			Login string `json:"login"`
 		} `json:"nodes"`
 	} `json:"assignees"`
 	Labels struct {
-		Nodes []struct {
+		Nodes []*struct {
 			ID   string `json:"id"`
 			Name string `json:"name"`
 		} `json:"nodes"`
@@ -731,6 +736,14 @@ func (h *GHProjects) ensureProjectMeta(ctx context.Context) (*ghProjectsMeta, er
 	return h.refreshProjectMeta(ctx)
 }
 
+// invalidateMeta drops cached project/field metadata after a mutation fails so
+// a later call cannot keep using option or field IDs that may be stale.
+func (h *GHProjects) invalidateMeta() {
+	h.mu.Lock()
+	h.meta = nil
+	h.mu.Unlock()
+}
+
 // refreshProjectMeta fetches the project metadata and replaces the cache,
 // which it leaves alone when the fetch fails.
 func (h *GHProjects) refreshProjectMeta(ctx context.Context) (*ghProjectsMeta, error) {
@@ -819,7 +832,7 @@ func (h *GHProjects) fetchProjectMeta(ctx context.Context, ownerKind string) (*g
 		ProjectV2 *struct {
 			ID     string `json:"id"`
 			Fields struct {
-				Nodes []struct {
+				Nodes []*struct {
 					TypeName string                  `json:"__typename"`
 					ID       string                  `json:"id"`
 					Name     string                  `json:"name"`
@@ -845,6 +858,9 @@ func (h *GHProjects) fetchProjectMeta(ctx context.Context, ownerKind string) (*g
 		PriorityOptions: make(map[string]ghProjectsFieldOption),
 	}
 	for _, f := range proj.Fields.Nodes {
+		if f == nil {
+			continue
+		}
 		switch {
 		case strings.EqualFold(f.Name, h.statusField):
 			meta.StatusFieldID = f.ID
@@ -930,9 +946,10 @@ func (h *GHProjects) listItems(ctx context.Context) ([]ghProjectsItem, error) {
 		}
 	}`
 	var (
-		out   []ghProjectsItem
-		seen  = make(map[string]bool)
-		after *string
+		out     []ghProjectsItem
+		seen    = make(map[string]bool)
+		cursors = make(map[string]bool)
+		after   *string
 	)
 	for pageNum := 0; pageNum < maxGHProjectsPages; pageNum++ {
 		vars := map[string]any{
@@ -949,7 +966,7 @@ func (h *GHProjects) listItems(ctx context.Context) ([]ghProjectsItem, error) {
 						HasNextPage bool   `json:"hasNextPage"`
 						EndCursor   string `json:"endCursor"`
 					} `json:"pageInfo"`
-					Nodes []ghProjectsItem `json:"nodes"`
+					Nodes []*ghProjectsItem `json:"nodes"`
 				} `json:"items"`
 			} `json:"node"`
 		}
@@ -960,17 +977,24 @@ func (h *GHProjects) listItems(ctx context.Context) ([]ghProjectsItem, error) {
 			return nil, fmt.Errorf("%w: github project %s not found", ErrNotFound, meta.ProjectID)
 		}
 		for _, item := range resp.Node.Items.Nodes {
+			if item == nil {
+				continue
+			}
 			// A card moved down the board between pages is served again.
 			if item.ID != "" && seen[item.ID] {
 				continue
 			}
 			seen[item.ID] = true
-			out = append(out, item)
+			out = append(out, *item)
 		}
 		if !resp.Node.Items.PageInfo.HasNextPage || resp.Node.Items.PageInfo.EndCursor == "" {
 			return out, nil
 		}
 		cursor := resp.Node.Items.PageInfo.EndCursor
+		if cursors[cursor] {
+			return nil, errGHProjectsCursorLoop("list", cursor)
+		}
+		cursors[cursor] = true
 		after = &cursor
 	}
 	return nil, &AdapterError{
@@ -1271,7 +1295,11 @@ func (h *GHProjects) setOption(ctx context.Context, meta *ghProjectsMeta, itemID
 		return err
 	}
 	writeErr := h.setSingleSelectField(ctx, meta.ProjectID, itemID, fieldID, optionID)
-	if writeErr == nil || ctx.Err() != nil || errors.Is(writeErr, context.DeadlineExceeded) {
+	if writeErr == nil {
+		return nil
+	}
+	h.invalidateMeta()
+	if ctx.Err() != nil || !ghOptionWriteMayBeStale(writeErr) {
 		return writeErr
 	}
 	fresh, err := h.refreshProjectMeta(ctx)
@@ -1321,6 +1349,16 @@ func (h *GHProjects) setPriorityOption(ctx context.Context, meta *ghProjectsMeta
 		opt, err := priorityOption(meta, priority)
 		return meta.PriorityFieldID, opt.ID, err
 	})
+}
+
+// ghOptionWriteMayBeStale reports whether retrying a failed option write with
+// refreshed metadata can help. Rate limits, auth failures, and cancellation
+// are not caused by stale IDs and must not trigger another request.
+func ghOptionWriteMayBeStale(err error) bool {
+	return !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, errGHRateLimited) &&
+		!errors.Is(err, ErrNotOwner)
 }
 
 func (h *GHProjects) setSingleSelectField(ctx context.Context, projectID, itemID, fieldID, optionID string) error {
@@ -1403,8 +1441,9 @@ func (h *GHProjects) listIssueComments(ctx context.Context, itemID, issueID stri
 		}
 	}`
 	var (
-		out   []Comment
-		after *string
+		out     []Comment
+		cursors = make(map[string]bool)
+		after   *string
 	)
 	for pageNum := 0; pageNum < maxGHProjectsPages; pageNum++ {
 		vars := map[string]any{
@@ -1421,7 +1460,7 @@ func (h *GHProjects) listIssueComments(ctx context.Context, itemID, issueID stri
 						HasNextPage bool   `json:"hasNextPage"`
 						EndCursor   string `json:"endCursor"`
 					} `json:"pageInfo"`
-					Nodes []struct {
+					Nodes []*struct {
 						ID        string `json:"id"`
 						Body      string `json:"body"`
 						CreatedAt string `json:"createdAt"`
@@ -1439,6 +1478,9 @@ func (h *GHProjects) listIssueComments(ctx context.Context, itemID, issueID stri
 			return out, nil
 		}
 		for _, c := range resp.Node.Comments.Nodes {
+			if c == nil {
+				continue
+			}
 			author := ""
 			if c.Author != nil {
 				author = c.Author.Login
@@ -1455,6 +1497,10 @@ func (h *GHProjects) listIssueComments(ctx context.Context, itemID, issueID stri
 			return out, nil
 		}
 		cursor := resp.Node.Comments.PageInfo.EndCursor
+		if cursors[cursor] {
+			return nil, errGHProjectsCursorLoop("comments", cursor)
+		}
+		cursors[cursor] = true
 		after = &cursor
 	}
 	return nil, &AdapterError{
@@ -1486,7 +1532,7 @@ func (h *GHProjects) itemToTask(item ghProjectsItem) Task {
 		priority  int
 	)
 	for _, fv := range item.FieldValues.Nodes {
-		if fv.Field == nil {
+		if fv == nil || fv.Field == nil {
 			continue
 		}
 		switch {
@@ -1520,11 +1566,16 @@ func (h *GHProjects) itemToTask(item ghProjectsItem) Task {
 		}
 		t.Title = item.Content.Title
 		t.Description = item.Content.Body
-		if len(item.Content.Assignees.Nodes) > 0 {
-			t.Assignee = item.Content.Assignees.Nodes[0].Login
+		for _, assignee := range item.Content.Assignees.Nodes {
+			if assignee != nil {
+				t.Assignee = assignee.Login
+				break
+			}
 		}
 		for _, lbl := range item.Content.Labels.Nodes {
-			t.Labels = append(t.Labels, lbl.Name)
+			if lbl != nil {
+				t.Labels = append(t.Labels, lbl.Name)
+			}
 		}
 		if item.Content.ClosedAt != "" {
 			t.ClosedAt = parseFlexibleTime(item.Content.ClosedAt)
@@ -1592,6 +1643,9 @@ func (h *GHProjects) graphql(ctx context.Context, query string, vars map[string]
 }
 
 func (h *GHProjects) runGH(ctx context.Context, args []string, stdin []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, &AdapterError{Category: "gh_cli", Cause: err}
+	}
 	stdout, stderr, code, err := h.runner.Run(ctx, args, stdin)
 	// A plain non-zero exit also comes with an *exec.ExitError; it goes on to
 	// be classified from stderr. A timeout or a gh that never ran does not.
@@ -1623,17 +1677,31 @@ func (h *GHProjects) runGH(ctx context.Context, args []string, stdin []byte) ([]
 // enough.
 func mapGHError(category, errType, msg string) error {
 	lower := strings.ToLower(msg)
+	typeUpper := strings.ToUpper(strings.TrimSpace(errType))
 	switch {
-	case errType == "RATE_LIMITED" || strings.Contains(lower, "rate limit"):
-		// GitHub reports rate limiting as HTTP 403; it is not an ownership failure.
-	case errType == "NOT_FOUND" || strings.Contains(lower, "http 404") ||
+	case typeUpper == "RATE_LIMITED" || typeUpper == "SECONDARY_RATE_LIMITED" ||
+		typeUpper == "ABUSE_DETECTED" || strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "abuse detection") || strings.Contains(lower, "abuse-detection") ||
+		strings.Contains(lower, "too many requests") || strings.Contains(lower, "http 429"):
+		// GitHub reports primary/secondary rate limits and abuse detection as
+		// HTTP 403; they are not ownership failures and must not be retried as
+		// stale field IDs.
+		return &AdapterError{Category: category, Cause: fmt.Errorf("%w: %s", errGHRateLimited, msg)}
+	case typeUpper == "NOT_FOUND" || strings.Contains(lower, "http 404") ||
 		strings.Contains(lower, "not found") || strings.Contains(lower, "could not resolve to"):
 		return fmt.Errorf("%w: %s", ErrNotFound, msg)
-	case errType == "FORBIDDEN" || strings.Contains(lower, "http 403") ||
+	case typeUpper == "FORBIDDEN" || strings.Contains(lower, "http 403") ||
 		strings.Contains(lower, "forbidden") || strings.Contains(lower, "resource not accessible"):
 		return fmt.Errorf("%w: %s", ErrNotOwner, msg)
 	}
 	return &AdapterError{Category: category, Cause: errors.New(msg)}
+}
+
+func errGHProjectsCursorLoop(what, cursor string) error {
+	return &AdapterError{
+		Category: "gh_projects_api",
+		Cause:    fmt.Errorf("gh-projects %s repeated cursor %q", what, cursor),
+	}
 }
 
 func defaultGHProjectsStatusMap() map[string]Status {
