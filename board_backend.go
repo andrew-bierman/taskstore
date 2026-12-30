@@ -20,6 +20,10 @@ import (
 // server (Vercel Board, Boardwalk / boardwalk-cf, board-beads, or a local
 // @vercel/board server). Callers may also inject a custom BoardBackend
 // implementation directly via [BoardConfig.Backend] or [NewBoardWithBackend].
+//
+// Implementations must be safe for concurrent use: [Board] may issue several
+// calls at once, for example GetThread while hydrating comments for
+// ListQuery.IncludeComments.
 type BoardBackend interface {
 	// Discovery queries GET / to confirm board reachability and metadata.
 	Discovery(ctx context.Context) (BoardDiscovery, error)

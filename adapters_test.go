@@ -1261,11 +1261,14 @@ func TestBRSQLiteListIncludeCommentsShowNotFoundFallback(t *testing.T) {
 
 type countingBoardBackend struct {
 	BoardBackend
+	mu          sync.Mutex
 	threadCalls []string
 }
 
 func (c *countingBoardBackend) GetThread(ctx context.Context, id string, query BoardThreadQuery) (BoardThread, error) {
+	c.mu.Lock()
 	c.threadCalls = append(c.threadCalls, id)
+	c.mu.Unlock()
 	return c.BoardBackend.GetThread(ctx, id, query)
 }
 

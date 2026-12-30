@@ -872,20 +872,7 @@ func (o *Omnigent) getPage(ctx context.Context, path string, dst any) error {
 }
 
 func (o *Omnigent) hydrateComments(ctx context.Context, tasks []Task, commentCounts map[string]int) error {
-	for i := range tasks {
-		if commentCounts[tasks[i].ID] == 0 {
-			continue
-		}
-		comments, err := o.Comments(ctx, tasks[i].ID)
-		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				continue
-			}
-			return err
-		}
-		tasks[i].Comments = comments
-	}
-	return nil
+	return hydrateCommentsConcurrently(ctx, tasks, commentCounts, commentHydrationConcurrency, o.Comments)
 }
 
 func (o *Omnigent) doJSON(ctx context.Context, method, path string, reqBody any, dst any) error {

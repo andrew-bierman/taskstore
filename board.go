@@ -737,7 +737,8 @@ func (b *Board) Capabilities(ctx context.Context) (Capabilities, error) {
 
 // List returns tasks matching query from the configured board channel.
 // When query.IncludeComments is true, tasks with non-zero thread replies are
-// hydrated via Comments(id) (Capabilities.BulkComments is false).
+// hydrated via Comments(id), up to 8 tasks at a time
+// (Capabilities.BulkComments is false).
 func (b *Board) List(ctx context.Context, query ListQuery) ([]Task, error) {
 	state := "open"
 	if query.includesClosed() {
@@ -779,20 +780,7 @@ func (b *Board) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 }
 
 func (b *Board) hydrateComments(ctx context.Context, tasks []Task, repliesByID map[string]int) error {
-	for i := range tasks {
-		if repliesByID[tasks[i].ID] == 0 {
-			continue
-		}
-		comments, err := b.Comments(ctx, tasks[i].ID)
-		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				continue
-			}
-			return err
-		}
-		tasks[i].Comments = comments
-	}
-	return nil
+	return hydrateCommentsConcurrently(ctx, tasks, repliesByID, commentHydrationConcurrency, b.Comments)
 }
 
 func (b *Board) listByState(ctx context.Context, state string) ([]Task, map[string]int, error) {
