@@ -42,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     instances sharing a board. Implementations must be safe for concurrent use,
     and the highest `Epoch` wins.
   - A nil `ClaimStore` keeps the previous in-memory behaviour.
+  - `FileBoardClaimStore` (`NewFileBoardClaimStore(path)`) provides a durable
+    JSON-file store with cross-process locking, atomic `0o600` writes,
+    highest-epoch CAS, matching-epoch deletes, and expired-lease pruning.
+  - `BoardAPIError.RetryAfter` parses RFC 9110 `Retry-After` delta-seconds and
+    HTTP-date values from board HTTP error responses.
 - **`Config.CLIArgs` (`cli_args` in YAML/JSON) passes extra arguments to the
   `br`, `bd`, and `tk` CLIs:** each element is handed to the tracker CLI
   verbatim as one argv element — immediately before the adapter's trailing

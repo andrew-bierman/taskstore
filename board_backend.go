@@ -373,6 +373,9 @@ type BoardAPIError struct {
 	Message string
 	// Hint is an optional remediation hint returned by the board server.
 	Hint string
+	// RetryAfter is the delay parsed from the HTTP Retry-After response header
+	// (RFC 9110 delta-seconds or HTTP-date), or zero when absent or invalid.
+	RetryAfter time.Duration
 }
 
 // Error implements error.
@@ -719,14 +722,20 @@ func (b *BoardHTTPBackend) doJSON(ctx context.Context, method, path string, quer
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		retryAfter := parseBoardRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 			return &BoardAPIError{
-				Status:  resp.StatusCode,
-				Code:    "unexpected_redirect",
-				Message: fmt.Sprintf("unexpected redirect from %s %s (check board URL and authentication)", method, path),
+				Status:     resp.StatusCode,
+				Code:       "unexpected_redirect",
+				Message:    fmt.Sprintf("unexpected redirect from %s %s (check board URL and authentication)", method, path),
+				RetryAfter: retryAfter,
 			}
 		}
-		return decodeBoardAPIError(resp.StatusCode, raw)
+		err := decodeBoardAPIError(resp.StatusCode, raw)
+		if apiErr, ok := err.(*BoardAPIError); ok {
+			apiErr.RetryAfter = retryAfter
+		}
+		return err
 	}
 
 	if respOut == nil {
@@ -748,6 +757,39 @@ func (b *BoardHTTPBackend) doJSON(ctx context.Context, method, path string, quer
 // so that a bare {} never passes for a finished call.
 func errBoardIncomplete(method, path, missing string) error {
 	return &AdapterError{Category: "board_api", Cause: fmt.Errorf("board %s %s response has no %s", method, path, missing)}
+}
+
+// parseBoardRetryAfter parses an RFC 9110 Retry-After value: either
+// delay-seconds (non-negative decimal digits) or an HTTP-date. Past, invalid,
+// and out-of-range values yield zero.
+func parseBoardRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	isDigits := true
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			isDigits = false
+			break
+		}
+	}
+	if isDigits {
+		seconds, err := strconv.ParseInt(value, 10, 64)
+		const maxSeconds = int64((1<<63 - 1) / int64(time.Second))
+		if err != nil || seconds < 0 || seconds > maxSeconds {
+			return 0
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	when, err := http.ParseTime(value)
+	if err != nil {
+		return 0
+	}
+	if delay := when.Sub(now); delay > 0 {
+		return delay
+	}
+	return 0
 }
 
 func decodeBoardAPIError(status int, raw []byte) error {
