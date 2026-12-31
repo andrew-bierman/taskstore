@@ -73,10 +73,58 @@ func TestBoardHTTPDefaultClientDoesNotFollowRedirect(t *testing.T) {
 	}
 }
 
+// TestBoardHTTPCrossOriginRedirectStripsCredentials follows a redirect to a
+// different host (different httptest port) with a caller-supplied client and
+// asserts the target sees none of the board's credentials or custom headers.
+func TestBoardHTTPCrossOriginRedirectStripsCredentials(t *testing.T) {
+	var mu sync.Mutex
+	var targetHeaders http.Header
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		targetHeaders = r.Header.Clone()
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tasks":[],"cursor":"0"}`))
+	}))
+	defer target.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/api/board/tasks", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	be, err := NewBoardHTTPBackend(BoardHTTPConfig{
+		// Reach the first server via localhost and redirect to the
+		// 127.0.0.1 server: different hostnames, so the redirect is
+		// cross-origin even though both are loopback.
+		URL: strings.Replace(srv.URL, "127.0.0.1", "localhost", 1) + "/api/board", Token: "tok", Profile: "worker-1",
+		CFAccessClientID: "cid", CFAccessClientSecret: "csec",
+		Headers:    map[string]string{"X-Custom": "custom-value"},
+		HTTPClient: &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error { return nil }},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.ListTasks(context.Background(), BoardTasksQuery{}); err != nil {
+		t.Fatalf("ListTasks following cross-origin redirect: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if targetHeaders == nil {
+		t.Fatal("redirect target never received a request")
+	}
+	for _, h := range []string{"Authorization", "X-Board-Profile", "Cf-Access-Client-Id", "Cf-Access-Client-Secret", "X-Custom"} {
+		if got := targetHeaders.Get(h); got != "" {
+			t.Errorf("cross-origin target received %s=%q, want it stripped", h, got)
+		}
+	}
+}
+
 func TestBoardHTTPLostCompleteTaskResponseRecovers(t *testing.T) {
 	ctx := context.Background()
 	var mu sync.Mutex
 	completeCalls := 0
+	completed := false // server-side state: set by the first /complete
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -89,11 +137,22 @@ func TestBoardHTTPLostCompleteTaskResponseRecovers(t *testing.T) {
 			mu.Lock()
 			completeCalls++
 			first := completeCalls == 1
+			if first {
+				completed = true // the completion lands server-side before the response is lost
+			}
+			landed := completed
 			mu.Unlock()
 			if first {
 				// The task completes server-side, but the response is lost.
 				w.WriteHeader(http.StatusServiceUnavailable)
 				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "unavailable", "message": "try again"}})
+				return
+			}
+			if !landed {
+				// A retry that arrives before any completion must not be
+				// mistaken for a recovery: the first call really landed.
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "not_completed", "message": "no completion recorded"}})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -129,5 +188,8 @@ func TestBoardHTTPLostCompleteTaskResponseRecovers(t *testing.T) {
 	defer mu.Unlock()
 	if completeCalls != 2 {
 		t.Fatalf("complete called %d times, want 2", completeCalls)
+	}
+	if !completed {
+		t.Fatal("server never recorded the first completion; retry success would be vacuous")
 	}
 }
