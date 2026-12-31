@@ -82,9 +82,16 @@ repositories. It is the default adapter.
   - Malformed JSONL lines from bulk export are skipped rather than failing the
     entire hydration pass.
   - Task IDs are strict single argv elements: surrounding whitespace,
-    embedded whitespace/control characters, leading `-`, and path/URL
-    delimiters (`/ \ ? #`) are rejected before spawning `br`.
+    embedded whitespace/control characters, leading `-`, and empty IDs are
+    rejected before spawning `br`. Path/URL delimiters (`/ \ ? #`) are
+    allowed, so `external:` dependency refs such as
+    `external:github:owner/repo#123` pass validation.
   - Negative list limits are rejected with `ErrInvalidConfig`.
+- **Auth / environment**: no environment fallback for the binary or workspace;
+  set `Path` and `Binary` (default `br`) in config. The subprocess environment
+  is controlled by `Env`/`EnvAllow`/`EnvScrub`. `BEADS_DIR` and `BEADS_DB`
+  are consulted only when locating the store for revision fingerprinting
+  (and only when the resolved environment policy exposes them).
 - **Notes**: `Create` rejects non-empty metadata with `ErrUnsupported`.
 
 ## `bd-dolt` (`BDDolt`)
@@ -96,7 +103,8 @@ Shells out to the classic `bd` CLI for Dolt-backed Beads workspaces.
   mode. Partial-ID resolution is followed by an exact-ID check so ambiguous or
   prefix-only references do not silently target the wrong task.
 - **Configuration**: `Path`, `Binary` (default `bd`), `Actor`, `CLIArgs`,
-  `Env*`, `ReadOnly`.
+  `Env*`, `ReadOnly`. No environment fallback for the binary or workspace;
+  the subprocess environment is controlled by `Env`/`EnvAllow`/`EnvScrub`.
 - **Notes**: Requires a working `bd` binary and initialized workspace. Missing
   binaries or workspace errors surface as `*AdapterError` without being
   rewritten as ownership or not-found errors. Read-only mode rejects all
@@ -110,7 +118,8 @@ workspaces.
 - **Capabilities**: status transitions, dependencies, comments, and labels
   supported by `tk`; capability discovery probes `tk help`.
 - **Configuration**: `Path`, `Binary` (default `tk`), `Actor`, `CLIArgs`,
-  `Env*`, `ReadOnly`.
+  `Env*`, `ReadOnly`. No environment fallback for the binary or workspace;
+  the subprocess environment is controlled by `Env`/`EnvAllow`/`EnvScrub`.
 - **Notes**: Tickets are markdown files; revision fingerprinting tracks file
   metadata/content. Output size limits and timeout handling match other CLI
   adapters. Malformed CLI output is reported as `*AdapterError` with
@@ -123,7 +132,9 @@ Runs an external adapter executable implementing taskstore command protocol v1
 adapter, or to wrap existing scripts.
 
 - **Configuration**: `Command` (non-empty argv), `Path`, `Actor`, `Timeout`,
-  `Env*`, `MaxOutputBytes`, `ReadOnly`.
+  `Env*`, `MaxOutputBytes`, `ReadOnly`. No environment fallback for the
+  executable; the subprocess environment is controlled by
+  `Env`/`EnvAllow`/`EnvScrub`.
 - **Protocol**: See the repository README and `examples/custom-adapter` for a
   complete, dependency-free reference implementation in Go. Requests include
   `op` and arguments; responses report results or structured errors. Guarded
@@ -164,6 +175,12 @@ hosted Vercel Board) over HTTP, or directly to an injected `BoardBackend`.
   boards; see `examples/board-sync`).
 - `ClaimStore` — optional persistent store for claim `{epoch, token}`
   credentials so `Heartbeat`, `Release`, and `Close` work across processes.
+- **Environment fallbacks** (all subject to `EnvAllow`/`EnvScrub` when set):
+  `BOARD_URL` for `URL`; `BOARD_TOKEN`, then `VERCEL_AUTH_TOKEN`, for `Token`
+  (never `VERCEL_TOKEN`); `BOARD_NAME` for `Name`; `BOARD_TEAM`, then
+  `VERCEL_ORG_ID`, for `Team`; `CF_ACCESS_CLIENT_ID` and
+  `CF_ACCESS_CLIENT_SECRET` for the Cloudflare Access credentials. `API` has
+  no environment fallback.
 
 ### Capabilities and behavior
 
@@ -199,7 +216,7 @@ Talks to the Omnigent Factory HTTP tickets API
 
 - Decoders require strict, complete JSON objects/arrays: malformed JSON,
   trailing garbage, truncated bodies, `null` envelopes, and non-object list
-  items return `*AdapterError` (category `omnigent_api`) rather than panicking
+  items return `*AdapterError` (category `omnigent_response`) rather than panicking
   or producing partial tasks.
 - Response bodies are capped by `MaxOutputBytes`; oversized bodies fail with
   `ErrOutputLimit`.
@@ -236,6 +253,10 @@ APIs.
 - `StatusMap` — optional case-insensitive overrides/extensions from project
   option names to normalized `Status` values.
 - `Runner` — test-only override for `gh` execution.
+- **Auth / environment**: authentication is delegated entirely to the `gh` CLI
+  (keyring or `GH_TOKEN` in the subprocess environment, which is controlled by
+  `Env`/`EnvAllow`/`EnvScrub`); the adapter stores no token. `Owner` falls
+  back to `GH_PROJECT_OWNER`.
 
 ### Capabilities and limitations
 
@@ -260,6 +281,71 @@ comments.
 - Nullable GraphQL nodes (`fields`, `items`, `fieldValues`, `assignees`,
   `labels`, `comments`) are decoded nil-safely.
 - Context cancellation is checked eagerly between operations.
+
+## Concurrency and claim semantics
+
+Claims are not a single atomic operation in every adapter; what is
+atomic depends on the backend:
+
+- `br-sqlite` and `bd-dolt`: `Claim` first reads the task, rejects a closed
+  task or one already assigned to a different actor with `ErrLostRace`
+  (`*LostRaceError`), then issues the CLI's `--claim` update. A race between
+  the read and the update is surfaced by the CLI result (for `br`, a
+  "cannot claim" failure becomes `ErrLostRace`).
+- `tk`: `Claim` reads the ticket, rejects anything not `open` with
+  `ErrLostRace`, then runs `tk start` and re-reads.
+- `omnigent` and `gh-projects`: `Claim` requires `Actor` (missing actor is
+  `ErrInvalidConfig`), reads the task, rejects closed tasks or tasks owned by
+  another actor with `ErrLostRace`, and then assigns and moves the task to
+  `in_progress` through `Update`. Re-claiming a task already in progress and
+  owned by the same actor is a no-op success.
+- `board`: the claim is taken server-side (`ClaimTask`) with a random token
+  and the configured lease; a lost-race API code becomes `ErrLostRace` with
+  the current owner looked up. The `{epoch, token}` claim is stored in the
+  configured `ClaimStore` (in-memory by default), and `Heartbeat`, `Release`,
+  and `Close` present that epoch/token. If storing the claim fails, `Claim`
+  releases it again rather than returning a claim nobody can release.
+- `command`: claim/release/heartbeat are delegated to the external
+  executable's `claim`, `release`, and `heartbeat` operations; semantics are
+  whatever the implementation reports.
+
+`Heartbeat` verifies the task is still `in_progress` and (where the adapter
+tracks an owner) still owned by the configured actor, returning `ErrNotOwner`
+otherwise. `Release` returns the task to `open` only when the caller owns the
+claim; unclaimed or closed tasks fail with `ErrNotOwner`. `Close` with
+`IfAssignee` re-checks the assignee and returns `ErrLostRace` on mismatch.
+
+## Troubleshooting
+
+- **`ErrInvalidConfig` on construction**: check the adapter-specific
+  requirements first — `br`/`bd`/`tk`/`gh` on `PATH` or `Binary` set, a
+  workspace at `Path`, `Omnigent.ProjectID` (or `OMNIGENT_PROJECT_ID`), a
+  board URL or hosted `Name`/`Team`, and `GHProjects.Owner` /
+  `GHProjects.ProjectNumber`. Then check `EnvAllow`/`EnvScrub`: an
+  over-aggressive allow list can hide a fallback variable the adapter reads.
+- **`ErrInvalidConfig` on a call**: the ID, status, label, or query is
+  malformed for that adapter (empty, whitespace/control characters, leading
+  `-`, or an unsupported status). `br-sqlite` IDs may contain `/`, `\`, `?`,
+  and `#` (needed for `external:` refs); `omnigent` and `board` IDs may not.
+- **`ErrNotFound`**: the ID does not exist, or (for `br`/`bd`) the CLI
+  expanded a partial ID to a different task. Use the exact ID from `List`.
+- **`ErrLostRace`**: another worker claimed or changed the task first. This
+  is expected under concurrency; re-read with `Get` before retrying.
+- **`ErrNotOwner`**: `Heartbeat`/`Release`/`Close` was called for a task
+  owned by someone else, or the task is not in progress. Check `Actor`.
+- **`ErrReadOnly`**: the store was opened with `ReadOnly: true`; mutations are
+  rejected before any backend call.
+- **`ErrOutputLimit`**: the CLI/HTTP response exceeded `MaxOutputBytes`.
+  Raise the limit or narrow the query.
+- **`*AdapterError`**: inspect `Category` (`br_cli`, `bd_cli`, `tk_cli`,
+  `gh_cli`, `board_api`, `omnigent_api`, `omnigent_response`,
+  `gh_projects_api`, `gh_projects_response`, `tracker_request`,
+  `tracker_response`) and `Cause`; sentinels survive via `errors.Is`.
+  `br` lock errors (`SQLITE_BUSY`, `database is locked`) are retried
+  internally; `SQLITE_READONLY` and corrupt-database errors are not.
+- **Stale reads after a write**: `br`/`bd`/`tk` writes go through the CLI,
+  so a second process may not see a change until its next read; there is
+  no client-side cache to invalidate.
 
 ## Errors and diagnostics
 

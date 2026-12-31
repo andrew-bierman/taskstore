@@ -85,23 +85,31 @@ func TestBRSQLiteHardeningValidationAndCorruptJSONL(t *testing.T) {
 	dir := t.TempDir()
 	store, err := NewBRSQLite(Config{Path: dir, Binary: os.Args[0]})
 	if err != nil {
-		// A missing fake binary is fine: validation happens before spawning.
-		if !errors.Is(err, ErrInvalidConfig) {
-			t.Fatal(err)
+		t.Fatal(err)
+	}
+	if _, err := store.List(context.Background(), ListQuery{Limit: -1}); !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("List negative limit = %v, want ErrInvalidConfig", err)
+	}
+	if _, err := store.Ready(context.Background(), ListQuery{Limit: -1}); !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("Ready negative limit = %v, want ErrInvalidConfig", err)
+	}
+	for _, id := range []string{"", " t1", "t1 ", "t 1", "t1\x00", "--help"} {
+		if _, err := store.Get(context.Background(), id); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("Get(%q) = %v, want ErrInvalidConfig", id, err)
 		}
 	}
-	if store != nil {
-		if _, err := store.List(context.Background(), ListQuery{Limit: -1}); !errors.Is(err, ErrInvalidConfig) {
-			t.Errorf("List negative limit = %v, want ErrInvalidConfig", err)
+	// Path/URL delimiters are valid in br IDs: external: dependency refs
+	// such as external:github:owner/repo#123 must pass validation.
+	for _, id := range []string{"a/b", "a\\b", "a?b", "a#b", "external:github:owner/repo#123"} {
+		if err := validateBeadsID(id); err != nil {
+			t.Errorf("validateBeadsID(%q) = %v, want nil", id, err)
 		}
-		if _, err := store.Ready(context.Background(), ListQuery{Limit: -1}); !errors.Is(err, ErrInvalidConfig) {
-			t.Errorf("Ready negative limit = %v, want ErrInvalidConfig", err)
-		}
-		for _, id := range []string{"", " t1", "t1 ", "t 1", "t1\x00", "a/b", "--help"} {
-			if _, err := store.Get(context.Background(), id); !errors.Is(err, ErrInvalidConfig) {
-				t.Errorf("Get(%q) = %v, want ErrInvalidConfig", id, err)
-			}
-		}
+	}
+	if err := store.AddDependency(context.Background(), "t-1", "external:github:owner/repo#123"); errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("AddDependency external ref = %v, want no ErrInvalidConfig", err)
+	}
+	if err := store.RemoveDependency(context.Background(), "t-1", "external:github:owner/repo#123"); errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("RemoveDependency external ref = %v, want no ErrInvalidConfig", err)
 	}
 	jsonl := filepath.Join(dir, "issues.jsonl")
 	content := strings.Join([]string{

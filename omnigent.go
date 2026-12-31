@@ -359,7 +359,7 @@ func (o *Omnigent) updateRaw(ctx context.Context, id string, input UpdateInput) 
 	if input.Title != nil && strings.TrimSpace(*input.Title) == "" {
 		return omnigentTicket{}, fmt.Errorf("%w: title must not be empty", ErrInvalidConfig)
 	}
-	if input.ClearDefer && input.Status != nil && *input.Status == StatusDeferred {
+	if input.ClearDefer && input.Status != nil && normalizeStatus(string(*input.Status)) == StatusDeferred {
 		return omnigentTicket{}, fmt.Errorf("%w: cannot clear the defer and set status deferred together", ErrInvalidConfig)
 	}
 

@@ -323,17 +323,10 @@ func validateCommentBody(body string) error {
 	return nil
 }
 
-// validateTaskID rejects IDs that are empty, contain whitespace or control
-// characters, or would be parsed as a flag by the tracker CLI:
+// validateTaskID rejects an ID the tracker CLI would parse as a flag:
 // `br show --help` prints usage and exits 0, for example.
 func validateTaskID(ids ...string) error {
 	for _, id := range ids {
-		if id == "" || strings.TrimSpace(id) != id {
-			return fmt.Errorf("%w: task id %q must not be empty or have surrounding whitespace", ErrInvalidConfig, id)
-		}
-		if strings.ContainsFunc(id, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
-			return fmt.Errorf("%w: task id %q must not contain whitespace or control characters", ErrInvalidConfig, id)
-		}
 		if strings.HasPrefix(id, "-") {
 			return fmt.Errorf("%w: task id %q must not start with '-'", ErrInvalidConfig, id)
 		}
@@ -342,17 +335,20 @@ func validateTaskID(ids ...string) error {
 }
 
 // validateBeadsID guards IDs passed through the Go API (for example Get and
-// Update) as strictly as status input: no surrounding whitespace, path or
-// control boundary violations, NUL bytes, or flag-like values. IDs returned
-// by the backend are normalized before use, so callers cannot smuggle a
-// whitespace-padded or path-traversing ID past the CLI's partial-ID lookup.
+// Update) for br-sqlite: no empty, whitespace-padded, whitespace- or
+// control-containing, or flag-like values. Path and URL delimiters are
+// allowed: dependency refs such as "external:github:owner/repo#123" are
+// valid br IDs, so rejecting '/', '\\', '?', or '#' would break them.
 func validateBeadsID(ids ...string) error {
 	for _, id := range ids {
+		if id == "" || strings.TrimSpace(id) != id {
+			return fmt.Errorf("%w: task id %q must not be empty or have surrounding whitespace", ErrInvalidConfig, id)
+		}
+		if strings.ContainsFunc(id, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+			return fmt.Errorf("%w: task id %q must not contain whitespace or control characters", ErrInvalidConfig, id)
+		}
 		if err := validateTaskID(id); err != nil {
 			return err
-		}
-		if strings.ContainsAny(id, "/\\?#") {
-			return fmt.Errorf("%w: task id %q must not contain path or URL delimiters", ErrInvalidConfig, id)
 		}
 	}
 	return nil
