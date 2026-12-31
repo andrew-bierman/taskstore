@@ -12,7 +12,8 @@ over multiple task backends—[beads_rust](https://github.com/Dicklesworthstone/
 [ticket](https://github.com/wedow/ticket) (`tk`),
 [@vercel/board](https://www.npmjs.com/package/@vercel/board) (Vercel Board,
 Boardwalk / `boardwalk-cf`, and `board-beads`), Omnigent Factory (`omnigent`),
-GitHub Projects v2 (`gh-projects`), and any custom executable
+GitHub Projects v2 (`gh-projects`), a one-JSON-file-per-task directory
+store (`files`), and any custom executable
 speaking a small JSON protocol over stdio—so your application can switch
 trackers through configuration instead of rewriting CLI or HTTP wrappers.
 
@@ -79,6 +80,7 @@ Two core invariants keep adapters predictable:
 | `omnigent` | Omnigent Factory (`/v1/projects/{id}/tickets`) | HTTP (`net/http`) | No | No | Yes | No | Yes | Yes | Yes | No\* | No |
 | `gh-projects` | GitHub Projects v2 (`gh` GraphQL + repo issues) | `gh api` | No | No | Yes | No | Yes | No | Yes | No\* | No |
 | `command` | Any executable (protocol v1) | JSON over stdin/stdout | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | Dynamic\* | No\* | No\* | No\* | Dynamic\* |
+| `files` | One JSON file per task | Direct file I/O | Yes | No | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 
 \* `BulkComments` indicates whether `List(ctx, ListQuery{IncludeComments: true})`
 hydrates `Task.Comments` without issuing one call per task: `br-sqlite` reads
@@ -217,7 +219,7 @@ block (an omitted `adapter` defaults to `br-sqlite`, and `timeout` defaults to
 
 ```yaml
 task_store:
-  adapter: br-sqlite # br-sqlite (default) | bd-dolt | tk | board | omnigent | gh-projects | command
+  adapter: br-sqlite # br-sqlite (default) | bd-dolt | tk | board | omnigent | gh-projects | command | files
   path: /path/to/repo
   actor: worker-1
   timeout: 30s
@@ -563,6 +565,58 @@ Hosted caveats (the adapter does not retry on its own):
 - Vercel rate-limits per caller and answers `429` with `Retry-After`.
 - Some reads answer `501 not_supported`.
 - A hosted board may omit channel message/thread counts.
+
+## Files Adapter (`files`)
+
+`AdapterFiles` (`adapter: files`) is the dependency-free default for a
+single-machine store: one JSON file per task (`<id>.json`) in a directory,
+with the `Task` model itself as the on-disk record and no extra fields.
+It needs no binary, daemon, or database. Mutations are read-modify-write
+under an exclusive `.lock` file in the directory (flock on Unix), written
+atomically via a temporary file in the same directory followed by rename,
+so concurrent claimers — in-process or across processes — see exactly one
+winner. `Revision` hashes the task files, so it changes on any write.
+
+```go
+store, err := taskstore.Open(taskstore.Config{
+	Adapter: taskstore.AdapterFiles,
+	Path:    ".", // tasks live in ./.tasks unless Files.Dir is set
+	Actor:   "worker-1",
+	Files:   &taskstore.FilesConfig{Dir: "/path/to/tasks"}, // optional
+})
+```
+
+```yaml
+task_store:
+  adapter: files
+  path: .
+  actor: worker-1
+  files:
+    dir: /path/to/tasks # omit for <path>/.tasks
+```
+
+`files` supports every `TaskStore` operation except delete (there is no
+delete in `TaskStore` or protocol v1). It is local-only: `CrossHostClaim`
+is `false`, so two machines sharing a directory over NFS do not get atomic
+claims.
+
+### Protocol gaps: `stop`, `retry`, and hooks
+
+Neither `TaskStore` nor protocol v1 has a `stop` or `retry` verb, and
+there are no lifecycle hooks, so `files` does not invent private paths for
+them. Proposed additive, versioned shape (protocol v2, optional, default
+`false`):
+
+- `stop_task` / `retry_task` RPCs, advertised as `stop_task` / `retry_task`
+  capability flags, with `TaskStore.Stop` / `TaskStore.Retry` methods;
+  `stop` returns a claimed task to `open`, `retry` reopens a closed or
+  deferred task as `open`. Existing v1 adapters ignore the new methods.
+- A `hooks` capability flag plus an `on_event` RPC (`created`, `claimed`,
+  `closed`, …) for adapters that want lifecycle notifications, rather than
+  polling `Revision`.
+
+Until those land, use `Release` for stop-like behaviour and `Update` with
+`Status: open` for retry-like behaviour.
 
 ## Syncing Two Stores (`Sync`)
 

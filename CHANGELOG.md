@@ -10,6 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`files` adapter** (`AdapterFiles`, `Config.Files`): one JSON file per
+  task in a directory (`<path>/.tasks` by default, or `files.dir`), with the
+  `Task` model as the on-disk record. No dependencies, no daemon, no
+  subprocess. Mutations are read-modify-write under an exclusive `.lock`
+  file (flock on Unix) and written atomically via temp file + rename, so
+  concurrent claimers across processes see exactly one winner. Supports
+  every `TaskStore` operation except delete; `Revision` hashes the task
+  files. Local-only (`CrossHostClaim: false`).
+- **Protocol gaps noted for `stop` / `retry` / hooks:** neither `TaskStore`
+  nor protocol v1 defines them, so no private paths were added. Proposed
+  additive v2 shape: `stop_task` / `retry_task` RPCs with capability flags
+  (plus `TaskStore.Stop` / `TaskStore.Retry`), and an optional `hooks` /
+  `on_event` notification mechanism. See README, "Files Adapter".
+
 - **`Sync` reconciles two `TaskStore` values in both directions,** for example a
   GitHub Projects board and an Omnigent project. The pairing and the last
   synced values live in a caller-persisted `SyncState`, so neither store needs
