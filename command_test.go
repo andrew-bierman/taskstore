@@ -30,6 +30,9 @@ func TestMain(m *testing.M) {
 		if mode := os.Getenv("TASKSTORE_FAKE_CLI_MODE"); mode != "" {
 			os.Exit(runFakeCLI(mode, os.Args[1:]))
 		}
+		if len(os.Args) > 1 && os.Args[1] == filesHelperFlag {
+			os.Exit(runFilesHelper(os.Args[2:]))
+		}
 	}
 	if !strings.Contains(os.Getenv("GORACE"), "atexit_sleep_ms") {
 		val := strings.TrimSpace(os.Getenv("GORACE"))

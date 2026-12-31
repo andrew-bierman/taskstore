@@ -4,7 +4,7 @@
 // # Interface and Built-in Adapters
 //
 // Callers interact with tasks through the [TaskStore] interface, opened from a
-// [Config] via [Open] (or loaded from YAML/JSON via [LoadConfig]). Seven
+// [Config] via [Open] (or loaded from YAML/JSON via [LoadConfig]). Eight
 // adapters are built in:
 //
 //   - [AdapterBRSQLite] ([BRSQLite], default): shells out to the beads_rust (br) CLI.
@@ -26,6 +26,10 @@
 //     through the gh CLI. It has no dependencies, metadata, or defer
 //     timestamps, and draft items (no GHProjectsConfig.Repo) have no labels,
 //     assignees, or comments.
+//   - [AdapterFiles] ([Files]): one JSON file per task in a directory
+//     (`<path>/.tasks` by default, or [FilesConfig.Dir]), with no binary,
+//     daemon, or dependencies. Mutations are read-modify-write under an
+//     exclusive directory lock and written atomically via temp file + rename.
 //
 // # Pure-Go CLI, Stdio, and HTTP Model
 //

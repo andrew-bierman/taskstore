@@ -31,6 +31,8 @@ const (
 	AdapterOmnigent AdapterKind = "omnigent"
 	// AdapterGHProjects selects the GitHub Projects v2 adapter via gh GraphQL/REST.
 	AdapterGHProjects AdapterKind = "gh-projects"
+	// AdapterFiles selects the built-in one-JSON-file-per-task adapter.
+	AdapterFiles AdapterKind = "files"
 )
 
 // DefaultTimeout is applied to CLI, command subprocess, and HTTP requests when Config.Timeout <= 0.
@@ -126,6 +128,8 @@ type Config struct {
 	Omnigent *OmnigentConfig `yaml:"omnigent,omitempty" json:"omnigent,omitempty"`
 	// GHProjects configures AdapterGHProjects (GitHub Projects v2 owner, project number, and optional repo).
 	GHProjects *GHProjectsConfig `yaml:"gh_projects,omitempty" json:"gh_projects,omitempty"`
+	// Files configures AdapterFiles (directory holding one JSON file per task).
+	Files *FilesConfig `yaml:"files,omitempty" json:"files,omitempty"`
 	// BRLockTimeout sets the SQLite busy/write-lock timeout the br-sqlite
 	// adapter passes to br; every other adapter ignores it. Values <= 0 keep
 	// the default of 5 seconds. The value is sent to br as
@@ -294,6 +298,8 @@ func Open(cfg Config) (TaskStore, error) {
 		return openAdapter(NewOmnigent(resolved))
 	case AdapterGHProjects:
 		return openAdapter(NewGHProjects(resolved))
+	case AdapterFiles:
+		return openAdapter(NewFiles(resolved))
 	default:
 		return nil, fmt.Errorf("%w: unknown adapter %q", ErrInvalidConfig, resolved.Adapter)
 	}
