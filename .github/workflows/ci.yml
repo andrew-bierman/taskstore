@@ -73,8 +73,12 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Vet
         run: go vet ./...
-      - name: Run unit and contract tests
-        run: go test -race -v -skip '^TestE2E' ./...
+      - name: Verify module checksums
+        run: go mod verify
+      - name: Run unit and contract tests with coverage
+        run: |
+          go test -race -v -skip '^TestE2E' -coverprofile="$RUNNER_TEMP/coverage.out" ./...
+          go tool cover -func="$RUNNER_TEMP/coverage.out" | tail -n 1
       - name: Run E2E tests (br-sqlite, tk, and board)
         run: go test -race -v -run 'TestE2E(BRSQLite|TK|BoardLocalBackend)' ./...
 
