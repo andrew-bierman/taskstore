@@ -32,6 +32,12 @@ func runOnce(ctx context.Context, cfg *syncConfig, state taskstore.SyncState, fi
 	if mirror == taskstore.SyncSideB {
 		hold = cfg.Hold.B
 	}
+	if mirror == taskstore.SyncSideB && cfg.B.Adapter == taskstore.AdapterBoard {
+		b = heldBoard{b, hold}
+	}
+	if mirror == taskstore.SyncSideA && cfg.A.Adapter == taskstore.AdapterBoard {
+		a = heldBoard{a, hold}
+	}
 	var checkpointErr error
 	opts, err := syncOptions(cfg, state, apply, func(s taskstore.SyncState) error {
 		if err := writeSyncState(cfg.State, fingerprint, s); err != nil {

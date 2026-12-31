@@ -102,3 +102,18 @@ Run it on a timer; a dry run is a cheap health check:
 ```
 
 Or a cron line: `*/5 * * * * taskstore sync --config /path/to/sync.yaml --apply >> /path/to/sync.log 2>&1`.
+
+## Board mirrors
+
+When the non-owner side is a board:
+
+- The hold reserves each mirror, so a claim is refused. The board still lists
+  reserved tasks as ready, so a dispatcher sees them and loses the claim.
+- `in_progress` is not shown: on a board that is a claim. It is reported once.
+- Closing on the owner side cancels the mirror. A canceled board task is final,
+  so reopening the owner task is reported once and the mirror stays closed.
+
+On Omnigent the hold must be a project role or a person's email, and tickets
+exist only in Factory projects. Use a project whose Factory settings cannot
+start work for that assignee, and consider `reliability: {enabled: false}` in
+its config so reminders do not wake agents about mirrors.
