@@ -199,10 +199,33 @@ func (b *BRSQLite) run(ctx context.Context, args ...string) ([]byte, error) {
 }
 
 func isTransientBRLock(msg string) bool {
+	msg = strings.ToLower(msg)
+	if isBRDatabaseFailure(msg) && !strings.Contains(msg, "sqlite_busy") &&
+		!strings.Contains(msg, "sqlite_locked") && !strings.Contains(msg, "database is locked") &&
+		!strings.Contains(msg, "database table is locked") {
+		return false
+	}
 	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked") ||
 		strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "sqlite_locked") ||
 		strings.Contains(msg, "write.lock") ||
 		strings.Contains(msg, "temporarily unavailable")
+}
+
+// isBRDatabaseFailure reports whether msg describes a damaged, closed, or
+// read-only SQLite database/WAL/workspace rather than a missing task.
+func isBRDatabaseFailure(msg string) bool {
+	for _, marker := range []string{
+		"sqlite_", "database", "readonly", "read-only", "malformed",
+		"corrupt", "disk i/o", "disk image", "wal file", "wal ", "unable to open",
+		"workspace", "beads_dir", "no workspace", "not a .beads",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // brErrorCodePattern extracts the code of br's structured error from a
@@ -210,27 +233,31 @@ func isTransientBRLock(msg string) bool {
 var brErrorCodePattern = regexp.MustCompile(`"error"\s*:\s*\{\s*"code"\s*:\s*"([a-z_]+)"`)
 
 func mapBRError(msg string, err error) error {
+	lower := strings.ToLower(msg)
+	trimmed := strings.TrimSpace(msg)
 	code := ""
-	if m := brErrorCodePattern.FindStringSubmatch(msg); m != nil {
+	if m := brErrorCodePattern.FindStringSubmatch(lower); m != nil {
 		code = m[1]
 	}
 	// Without a structured code, fall back to the message. With one, "not
 	// found" may only be hint text or describe the workspace, not the task.
-	notFound := strings.Contains(msg, "not found") || strings.Contains(msg, "no issue")
+	notFound := strings.Contains(lower, "not found") || strings.Contains(lower, "no issue")
 	if code != "" {
 		notFound = code == "issue_not_found" || code == "invalid_id" ||
-			(code == "validation_failed" && strings.Contains(msg, " tombstone issue: ")) ||
-			(code == "nothing_to_do" && strings.Contains(msg, "already tombstone"))
+			(code == "validation_failed" && strings.Contains(lower, " tombstone issue: ")) ||
+			(code == "nothing_to_do" && strings.Contains(lower, "already tombstone"))
+	} else if notFound && isBRDatabaseFailure(lower) {
+		notFound = false
 	}
 	switch {
 	case notFound:
-		return fmt.Errorf("%w: %s", ErrNotFound, msg)
-	case strings.Contains(msg, "already claimed") || strings.Contains(msg, "already assigned to") || strings.Contains(msg, "lost_race"):
-		return fmt.Errorf("%w: %s", ErrLostRace, msg)
-	case strings.Contains(msg, "not owner") || (strings.Contains(msg, "cannot close") && strings.Contains(msg, "assignee")):
-		return fmt.Errorf("%w: %s", ErrNotOwner, msg)
+		return fmt.Errorf("%w: %s", ErrNotFound, trimmed)
+	case strings.Contains(lower, "already claimed") || strings.Contains(lower, "already assigned to") || strings.Contains(lower, "lost_race"):
+		return fmt.Errorf("%w: %s", ErrLostRace, trimmed)
+	case strings.Contains(lower, "not owner") || (strings.Contains(lower, "cannot close") && strings.Contains(lower, "assignee")):
+		return fmt.Errorf("%w: %s", ErrNotOwner, trimmed)
 	default:
-		return &AdapterError{Category: "br_cli", Cause: fmt.Errorf("%w: %s", err, strings.TrimSpace(msg))}
+		return &AdapterError{Category: "br_cli", Cause: fmt.Errorf("%w: %s", err, trimmed)}
 	}
 }
 
@@ -284,6 +311,9 @@ func (b *BRSQLite) Revision(ctx context.Context) (string, error) {
 // issuing one subprocess per task. Closed tasks are fetched when
 // query.IncludeClosed is true or query.Statuses contains StatusClosed.
 func (b *BRSQLite) List(ctx context.Context, query ListQuery) ([]Task, error) {
+	if query.Limit < 0 {
+		return nil, fmt.Errorf("%w: list limit must not be negative", ErrInvalidConfig)
+	}
 	args := []string{"list", "--limit", "0"}
 	if query.includesClosed() {
 		args = append(args, "--all")
@@ -493,10 +523,7 @@ func readBRJSONLFields(path string, needIDs map[string]struct{}, needDepCounts m
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
 			var item brJSONLIssue
-			if err := json.Unmarshal(trimmed, &item); err != nil {
-				return nil, err
-			}
-			if item.ID != "" {
+			if err := json.Unmarshal(trimmed, &item); err == nil && item.ID != "" {
 				titleByID[item.ID] = item.Title
 				if _, needed := needIDs[item.ID]; needed {
 					var hf brHydratedFields
@@ -607,6 +634,9 @@ func (b *BRSQLite) loadFieldsViaShow(ctx context.Context, ids []string, depCount
 
 // Ready returns unblocked open tasks from br ready --json.
 func (b *BRSQLite) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
+	if query.Limit < 0 {
+		return nil, fmt.Errorf("%w: list limit must not be negative", ErrInvalidConfig)
+	}
 	// br ready stops at 20 issues by default; 0 lifts the cap, as for list.
 	out, err := b.run(ctx, "ready", "--limit", "0")
 	if err != nil {
@@ -627,7 +657,7 @@ func (b *BRSQLite) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 
 // Get retrieves a single task by ID via br show --json.
 func (b *BRSQLite) Get(ctx context.Context, id string) (Task, error) {
-	if err := validateTaskID(id); err != nil {
+	if err := validateBeadsID(id); err != nil {
 		return Task{}, err
 	}
 	out, err := b.run(ctx, "show", id)
@@ -710,7 +740,7 @@ func (b *BRSQLite) Update(ctx context.Context, id string, input UpdateInput) (Ta
 	if input.Title != nil && strings.TrimSpace(*input.Title) == "" {
 		return Task{}, fmt.Errorf("%w: title must not be empty", ErrInvalidConfig)
 	}
-	if err := validateTaskID(id); err != nil {
+	if err := validateBeadsID(id); err != nil {
 		return Task{}, err
 	}
 	args := brUpdateArgs(id, input)
@@ -885,7 +915,7 @@ func (b *BRSQLite) Close(ctx context.Context, id string, input CloseInput) error
 	if b.readOnly {
 		return fmt.Errorf("%w: Close", ErrReadOnly)
 	}
-	if err := validateTaskID(id); err != nil {
+	if err := validateBeadsID(id); err != nil {
 		return err
 	}
 	if input.IfAssignee != "" {
@@ -918,7 +948,7 @@ func (b *BRSQLite) AddDependency(ctx context.Context, id, dependsOnID string) er
 	if b.readOnly {
 		return fmt.Errorf("%w: AddDependency", ErrReadOnly)
 	}
-	if err := validateTaskID(id, dependsOnID); err != nil {
+	if err := validateBeadsID(id, dependsOnID); err != nil {
 		return err
 	}
 	if err := rejectPartialIDs(ctx, b.Get, id, dependsOnID); err != nil {
@@ -933,7 +963,7 @@ func (b *BRSQLite) RemoveDependency(ctx context.Context, id, dependsOnID string)
 	if b.readOnly {
 		return fmt.Errorf("%w: RemoveDependency", ErrReadOnly)
 	}
-	if err := validateTaskID(id, dependsOnID); err != nil {
+	if err := validateBeadsID(id, dependsOnID); err != nil {
 		return err
 	}
 	if err := rejectPartialIDs(ctx, b.Get, id, dependsOnID); err != nil {
@@ -945,7 +975,7 @@ func (b *BRSQLite) RemoveDependency(ctx context.Context, id, dependsOnID string)
 
 // Dependencies lists dependencies for id.
 func (b *BRSQLite) Dependencies(ctx context.Context, id string) ([]DependencyRef, error) {
-	if err := validateTaskID(id); err != nil {
+	if err := validateBeadsID(id); err != nil {
 		return nil, err
 	}
 	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
@@ -976,7 +1006,7 @@ func (b *BRSQLite) AddLabel(ctx context.Context, id, label string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: AddLabel", ErrReadOnly)
 	}
-	if err := validateTaskID(id); err != nil {
+	if err := validateBeadsID(id); err != nil {
 		return err
 	}
 	if err := validateLabelArg(label); err != nil {
@@ -994,7 +1024,7 @@ func (b *BRSQLite) RemoveLabel(ctx context.Context, id, label string) error {
 	if b.readOnly {
 		return fmt.Errorf("%w: RemoveLabel", ErrReadOnly)
 	}
-	if err := validateTaskID(id); err != nil {
+	if err := validateBeadsID(id); err != nil {
 		return err
 	}
 	if err := validateLabelArg(label); err != nil {
@@ -1015,7 +1045,7 @@ func (b *BRSQLite) AddComment(ctx context.Context, id, body string) error {
 	if err := validateCommentBody(body); err != nil {
 		return err
 	}
-	if err := validateTaskID(id); err != nil {
+	if err := validateBeadsID(id); err != nil {
 		return err
 	}
 	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {
@@ -1027,7 +1057,7 @@ func (b *BRSQLite) AddComment(ctx context.Context, id, body string) error {
 
 // Comments lists comments on a task.
 func (b *BRSQLite) Comments(ctx context.Context, id string) ([]Comment, error) {
-	if err := validateTaskID(id); err != nil {
+	if err := validateBeadsID(id); err != nil {
 		return nil, err
 	}
 	if err := rejectPartialIDs(ctx, b.Get, id); err != nil {

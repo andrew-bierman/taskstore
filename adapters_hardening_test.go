@@ -238,6 +238,18 @@ func TestOmnigentDeferHandling(t *testing.T) {
 	if _, err := store.Update(ctx, "t-1", UpdateInput{Status: &status, ClearDefer: true}); !errors.Is(err, ErrInvalidConfig) {
 		t.Errorf("deferred + ClearDefer: err = %v, want ErrInvalidConfig", err)
 	}
+	// The guard must compare after normalization: case and surrounding
+	// whitespace variants of "deferred" are the same status.
+	for _, raw := range []Status{Status("Deferred"), Status(" DEFERRED "), Status("deferred "), Status(" Deferred")} {
+		if _, err := store.Update(ctx, "t-1", UpdateInput{Status: &raw, ClearDefer: true}); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("ClearDefer + status %q: err = %v, want ErrInvalidConfig", string(raw), err)
+		}
+	}
+	// A non-deferred status with ClearDefer is not a conflict.
+	open := StatusOpen
+	if _, err := store.Update(ctx, "t-1", UpdateInput{Status: &open, ClearDefer: true}); err != nil {
+		t.Errorf("ClearDefer + open: err = %v, want nil", err)
+	}
 }
 
 func TestOmnigentErrorBodyIsTruncated(t *testing.T) {
