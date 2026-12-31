@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -109,6 +113,109 @@ func TestBoardConformanceExpiredLeaseReopenIsLostRace(t *testing.T) {
 	open := StatusOpen
 	if _, err := board.Update(ctx, task.ID, UpdateInput{Status: &open}); !errors.Is(err, ErrLostRace) {
 		t.Fatalf("Update to open after lease expiry = %v, want ErrLostRace", err)
+	}
+}
+
+// TestBoardConformanceExpiredLeaseAllowsReclaimByAnotherActor covers the
+// reclaim path the expiry/recovery suite does not: once the lease lapses, a
+// different actor can claim the task, and the stale owner's heartbeat is
+// rejected instead of silently extending the dead lease.
+func TestBoardConformanceExpiredLeaseAllowsReclaimByAnotherActor(t *testing.T) {
+	ctx := context.Background()
+	mem := newMemBoardBackend()
+	first := newMemBoard(t, mem.forActor("first"))
+	second := newMemBoard(t, mem.forActor("second"))
+	task := mustCreate(t, first, CreateInput{Title: "reclaim me"})
+	if _, err := first.Claim(ctx, task.ID); err != nil {
+		t.Fatalf("first Claim: %v", err)
+	}
+	mem.expireClaim(task.ID)
+	if _, err := second.Claim(ctx, task.ID); err != nil {
+		t.Fatalf("second Claim after expiry: %v", err)
+	}
+	if err := first.Heartbeat(ctx, task.ID); err == nil {
+		t.Fatal("stale owner Heartbeat after reclaim = nil, want an error")
+	}
+	if err := second.Heartbeat(ctx, task.ID); err != nil {
+		t.Fatalf("new owner Heartbeat: %v", err)
+	}
+}
+
+func TestBoardConformanceReservedQueryParametersRejected(t *testing.T) {
+	for _, key := range boardReservedQueryKeys {
+		rawURL := "https://board.example.com/api/board?" + key + "=x"
+		_, err := NewBoardHTTPBackend(BoardHTTPConfig{URL: rawURL})
+		if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), key) {
+			t.Errorf("NewBoardHTTPBackend(%q) = %v, want ErrInvalidConfig naming %q", rawURL, err, key)
+		}
+	}
+	// Non-reserved parameters are accepted and preserved.
+	if _, err := NewBoardHTTPBackend(BoardHTTPConfig{URL: "https://board.example.com/api/board?teamId=team_x&foo=bar"}); err != nil {
+		t.Fatalf("NewBoardHTTPBackend with non-reserved query: %v", err)
+	}
+}
+
+func TestBoardConformanceBaseQueryMergedOnEveryRequest(t *testing.T) {
+	var mu sync.Mutex
+	var seen url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = r.URL.Query()
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tasks":[],"cursor":"0"}`))
+	}))
+	defer srv.Close()
+
+	be, err := NewBoardHTTPBackend(BoardHTTPConfig{URL: srv.URL + "/api/board?teamId=team_x&foo=bar"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.ListTasks(context.Background(), BoardTasksQuery{
+		Channel: "tasks", State: "open", After: "cur", Limit: 5, Labels: []string{"x=y"},
+	}); err != nil {
+		t.Fatalf("ListTasks: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for k, want := range map[string]string{
+		"teamId": "team_x", "foo": "bar", "channel": "tasks",
+		"state": "open", "after": "cur", "limit": "5", "label": "x=y",
+	} {
+		if got := seen.Get(k); got != want {
+			t.Errorf("query %s = %q, want %q (full query %v)", k, got, want, seen)
+		}
+	}
+}
+
+func TestBoardConformanceLabelMetadataPrefixCollisions(t *testing.T) {
+	ctx := context.Background()
+	// Identical label and metadata prefixes are rejected.
+	if _, err := NewBoardWithBackend(newMemBoardBackend().forActor("w"), Config{
+		Actor: "w", Board: &BoardConfig{Channel: "tasks", LabelPrefix: "ns.", MetadataPrefix: "ns."},
+	}); !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("equal prefixes = %v, want ErrInvalidConfig", err)
+	}
+	// Neither prefix may squat the reserved taskstore.* adapter namespace.
+	for _, tc := range []BoardConfig{
+		{Channel: "tasks", LabelPrefix: "taskstore.tag."},
+		{Channel: "tasks", MetadataPrefix: "taskstore.meta."},
+	} {
+		if _, err := NewBoardWithBackend(newMemBoardBackend().forActor("w"), Config{Actor: "w", Board: &tc}); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("prefixes %+v = %v, want ErrInvalidConfig", tc, err)
+		}
+	}
+	// A bare label whose slug lands in the metadata namespace is rejected
+	// instead of decoding back as metadata.
+	board := newBoardWithPrefixes(t, newMemBoardBackend(), "tag.", "tag.meta.")
+	if _, err := board.Create(ctx, CreateInput{Title: "x", Labels: []string{"meta.foo"}}); !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("Create with label in metadata namespace = %v, want ErrInvalidConfig", err)
+	}
+	// A metadata key whose encoded form falls inside the label namespace is
+	// rejected instead of decoding back as a bare tag.
+	board = newBoardWithPrefixes(t, newMemBoardBackend(), "meta.", "meta.x.")
+	if _, err := board.Create(ctx, CreateInput{Title: "x", Metadata: map[string]string{"y": "1"}}); !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("Create with metadata key in label namespace = %v, want ErrInvalidConfig", err)
 	}
 }
 
