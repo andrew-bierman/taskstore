@@ -63,7 +63,15 @@ const (
 	// SyncSkipConflicts leaves both sides untouched and reports the conflict
 	// again on every run until the two values agree.
 	SyncSkipConflicts SyncConflictPolicy = "skip"
+	// SyncFailOnConflict plans the run dry first and, if any field conflicts,
+	// writes nothing and returns an error matching ErrSyncConflict.
+	SyncFailOnConflict SyncConflictPolicy = "fail"
 )
+
+// ErrSyncConflict is returned when SyncOptions.Conflict is
+// SyncFailOnConflict and the dry planning pass found a conflict. The
+// returned SyncResult carries the conflict actions and the unchanged State.
+var ErrSyncConflict = errors.New("sync conflict")
 
 // SyncSnapshot records the synced field values one side held after a sync.
 type SyncSnapshot struct {
@@ -130,6 +138,19 @@ type SyncOptions struct {
 	// DryRun reports the planned actions without writing to either store
 	// and returns State unchanged.
 	DryRun bool
+	// PrepareCreate, when non-nil, transforms every mirror CreateInput
+	// (including retries) before it is sent to the target store.
+	PrepareCreate func(target SyncSide, in CreateInput) CreateInput
+	// Checkpoint, when non-nil, is called after each successful mirror
+	// create or adopt with a state safe to persist (all links processed so
+	// far plus every not-yet-processed link from the previous state). A
+	// checkpoint error aborts further creates. Not called in DryRun.
+	Checkpoint func(SyncState) error
+	// ReportDrift, in a one-way direction, records a SyncActionDrift for
+	// each selected field the non-source side changed since the last sync,
+	// without writing it. If the source also changed the field, the source
+	// still wins and the drift is reported alongside the update.
+	ReportDrift bool
 }
 
 // SyncActionKind classifies a [SyncAction].
@@ -147,7 +168,24 @@ const (
 	SyncActionConflict SyncActionKind = "conflict"
 	// SyncActionOrphan reports that the task on side Target was deleted.
 	SyncActionOrphan SyncActionKind = "orphan"
+	// SyncActionDrift reports that the non-source side changed a field in a
+	// one-way sync (ReportDrift). Nothing is written for it.
+	SyncActionDrift SyncActionKind = "drift"
 )
+
+// SyncChange describes one field value before and after a sync action.
+type SyncChange struct {
+	// Field is the reconciled field.
+	Field SyncField `json:"field"`
+	// From is the current target value for update actions, empty for conflicts.
+	From string `json:"from,omitempty"`
+	// To is the written value for update actions, empty for conflicts.
+	To string `json:"to,omitempty"`
+	// A is the value held by store A for conflict and drift actions.
+	A string `json:"a,omitempty"`
+	// B is the value held by store B for conflict and drift actions.
+	B string `json:"b,omitempty"`
+}
 
 // SyncAction describes one step [Sync] took, planned, or failed.
 type SyncAction struct {
@@ -161,6 +199,12 @@ type SyncAction struct {
 	B string `json:"b,omitempty"`
 	// Fields lists the affected fields for update and conflict actions.
 	Fields []SyncField `json:"fields,omitempty"`
+	// Title is the source task title for create actions.
+	Title string `json:"title,omitempty"`
+	// Changes carries per-field detail: for updates, From is the current
+	// target value and To is the written value; for conflicts and drift,
+	// A and B are the two sides' values. Present in dry runs too.
+	Changes []SyncChange `json:"changes,omitempty"`
 	// Err is the failure for this action, or nil when it succeeded.
 	Err error `json:"-"`
 }
@@ -218,6 +262,24 @@ func Sync(ctx context.Context, a, b TaskStore, opts SyncOptions) (SyncResult, er
 	if err != nil {
 		return res, err
 	}
+	if opts.Conflict == SyncFailOnConflict {
+		planOpts := opts
+		planOpts.DryRun = true
+		planOpts.Conflict = SyncPreferA
+		plan, planErr := Sync(ctx, a, b, planOpts)
+		if planErr != nil {
+			return plan, planErr
+		}
+		conflicts := 0
+		for _, act := range plan.Actions {
+			if act.Kind == SyncActionConflict {
+				conflicts++
+			}
+		}
+		if conflicts > 0 {
+			return SyncResult{State: opts.State, Actions: plan.Actions}, fmt.Errorf("%w: %d conflict(s)", ErrSyncConflict, conflicts)
+		}
+	}
 
 	var tasks [2]map[string]Task
 	var order [2][]Task
@@ -267,6 +329,7 @@ func Sync(ctx context.Context, a, b TaskStore, opts SyncOptions) (SyncResult, er
 			}
 		}
 	}
+	var abort error
 	if opts.Match != nil {
 		taken := make(map[string]bool)
 		rest := unlinked[0][:0:0]
@@ -286,14 +349,20 @@ func Sync(ctx context.Context, a, b TaskStore, opts SyncOptions) (SyncResult, er
 			adopted := run.reconcile(SyncLink{A: ta.ID, B: tb.ID}, ta, tb, true)
 			if !opts.DryRun {
 				links = append(links, adopted)
+				if err := run.checkpoint(SyncState{Links: slices.Clone(links)}); err != nil {
+					abort = err
+					break
+				}
 			}
 		}
 		unlinked[0] = rest
 		unlinked[1] = slices.DeleteFunc(slices.Clone(unlinked[1]), func(tb Task) bool { return taken[tb.ID] })
 	}
 
-	var abort error
 	for src := range unlinked {
+		if abort != nil {
+			break
+		}
 		if (src == 0 && opts.Direction == SyncBToA) || (src == 1 && opts.Direction == SyncAToB) {
 			continue
 		}
@@ -306,6 +375,10 @@ func Sync(ctx context.Context, a, b TaskStore, opts SyncOptions) (SyncResult, er
 			}
 			if link, ok := run.mirror(src, t); ok {
 				links = append(links, link)
+				if err := run.checkpoint(SyncState{Links: slices.Clone(links)}); err != nil {
+					abort = err
+					break
+				}
 			}
 		}
 	}
@@ -337,6 +410,13 @@ type syncRun struct {
 }
 
 func (r *syncRun) record(act SyncAction) { r.actions = append(r.actions, act) }
+
+func (r *syncRun) checkpoint(state SyncState) error {
+	if r.opts.Checkpoint == nil || r.opts.DryRun {
+		return nil
+	}
+	return r.opts.Checkpoint(state)
+}
 
 func (r *syncRun) selected(side SyncSide, t Task) bool {
 	if r.opts.Select != nil {
@@ -450,6 +530,16 @@ func (r *syncRun) reconcile(link SyncLink, ta, tb Task, fresh bool) SyncLink {
 	}
 	var want [2]map[SyncField]string
 	var conflicts []SyncField
+	var drift []SyncField
+	nonSource := -1
+	if r.opts.ReportDrift && !fresh {
+		switch r.opts.Direction {
+		case SyncAToB:
+			nonSource = 1
+		case SyncBToA:
+			nonSource = 0
+		}
+	}
 	// retry leaves field f unsettled after a failed write to side loser, so
 	// the next run sees the winner as changed and writes again. A fresh link
 	// has no bases to keep: both become the loser's current value. So do those
@@ -481,6 +571,9 @@ func (r *syncRun) reconcile(link SyncLink, ta, tb Task, fresh bool) SyncLink {
 		if av == bv {
 			continue
 		}
+		if nonSource >= 0 && cur[nonSource].get(f) != base[nonSource].get(f) {
+			drift = append(drift, f)
+		}
 		aChanged := fresh || av != base[0].get(f)
 		bChanged := fresh || bv != base[1].get(f)
 		winner := -1
@@ -510,13 +603,27 @@ func (r *syncRun) reconcile(link SyncLink, ta, tb Task, fresh bool) SyncLink {
 				want[loser] = make(map[SyncField]string)
 			}
 			want[loser][f] = cur[winner].get(f)
+		} else if nonSource >= 0 && cur[nonSource].get(f) != base[nonSource].get(f) {
+			// Drift only: keep the base so the drift is reported again
+			// until the source changes the field.
+			skip(f)
 		}
 	}
 
 	if len(conflicts) > 0 {
 		act := SyncAction{Kind: SyncActionConflict, A: link.A, B: link.B, Fields: conflicts}
+		for _, f := range conflicts {
+			act.Changes = append(act.Changes, SyncChange{Field: f, A: cur[0].get(f), B: cur[1].get(f)})
+		}
 		if w := r.conflictWinner(ta, tb); w >= 0 {
 			act.Target = syncSide(1 - w)
+		}
+		r.record(act)
+	}
+	if len(drift) > 0 {
+		act := SyncAction{Kind: SyncActionDrift, A: link.A, B: link.B, Fields: drift}
+		for _, f := range drift {
+			act.Changes = append(act.Changes, SyncChange{Field: f, A: cur[0].get(f), B: cur[1].get(f)})
 		}
 		r.record(act)
 	}
@@ -527,8 +634,9 @@ func (r *syncRun) reconcile(link SyncLink, ta, tb Task, fresh bool) SyncLink {
 		}
 		act := SyncAction{Kind: SyncActionUpdate, Target: syncSide(i), A: link.A, B: link.B}
 		for _, f := range r.fields {
-			if _, ok := want[i][f]; ok {
+			if v, ok := want[i][f]; ok {
 				act.Fields = append(act.Fields, f)
+				act.Changes = append(act.Changes, SyncChange{Field: f, From: cur[i].get(f), To: v})
 			}
 		}
 		if !r.opts.DryRun {
@@ -577,7 +685,7 @@ func (r *syncRun) mirror(src int, t Task) (SyncLink, bool) {
 	dst := 1 - src
 	ids := [2]string{}
 	ids[src] = t.ID
-	act := SyncAction{Kind: SyncActionCreate, Target: syncSide(dst), A: ids[0], B: ids[1]}
+	act := SyncAction{Kind: SyncActionCreate, Target: syncSide(dst), A: ids[0], B: ids[1], Title: t.Title}
 	if r.opts.MaxCreates > 0 && r.creates >= r.opts.MaxCreates {
 		act.Err = fmt.Errorf("%w: sync create limit (%d) reached", ErrUnsupported, r.opts.MaxCreates)
 		r.record(act)
@@ -660,6 +768,9 @@ func (r *syncRun) mirror(src int, t Task) (SyncLink, bool) {
 // exists; unlinked, that task would be mirrored back and created again, so
 // create looks for it and reports whether there is a task to link.
 func (r *syncRun) create(dst int, input CreateInput) (Task, bool, error) {
+	if r.opts.PrepareCreate != nil {
+		input = r.opts.PrepareCreate(syncSide(dst), input)
+	}
 	created, err := r.stores[dst].Create(r.ctx, input)
 	if err == nil && created.ID == "" {
 		err = &AdapterError{Category: "sync", Cause: errors.New("created task has no id")}
@@ -802,7 +913,7 @@ func resolveSyncOptions(opts SyncOptions) ([]SyncField, error) {
 		return nil, fmt.Errorf("%w: unknown sync direction %q", ErrInvalidConfig, opts.Direction)
 	}
 	switch opts.Conflict {
-	case SyncPreferA, SyncPreferB, SyncPreferNewer, SyncSkipConflicts:
+	case SyncPreferA, SyncPreferB, SyncPreferNewer, SyncSkipConflicts, SyncFailOnConflict:
 	default:
 		return nil, fmt.Errorf("%w: unknown sync conflict policy %q", ErrInvalidConfig, opts.Conflict)
 	}
