@@ -1599,6 +1599,18 @@ func TestContractAdapters(t *testing.T) {
 		})
 	})
 
+	t.Run("files", func(t *testing.T) {
+		dir := t.TempDir()
+		runTaskStoreContract(t, func(t *testing.T, actor string) TaskStore {
+			t.Helper()
+			s, err := Open(Config{Adapter: AdapterFiles, Path: dir, Actor: actor, Timeout: 10 * time.Second})
+			if err != nil {
+				t.Fatalf("Open files(%s): %v", actor, err)
+			}
+			return s
+		})
+	})
+
 	t.Run("board-direct", func(t *testing.T) {
 		mem := newMemBoardBackend()
 		runTaskStoreContract(t, func(t *testing.T, actor string) TaskStore {

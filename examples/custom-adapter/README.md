@@ -1,10 +1,10 @@
 # Custom Adapter Example
 
-A minimal, zero-dependency implementation of [taskstore command protocol v1](../../PROTOCOL.md) written with only the Go standard library. It stores tasks in a local JSON file (`.taskstore-custom.json` by default), serializes concurrent subprocesses with an exclusive `flock(2)` sidecar lock (`.lock`) on Unix, and implements 13 of the 14 protocol v1 methods:
+A minimal, zero-dependency implementation of [taskstore command protocol v1](../../PROTOCOL.md) written with only the Go standard library. It stores tasks in a local JSON file (`.taskstore-custom.json` by default), serializes concurrent subprocesses with an exclusive `flock(2)` sidecar lock (`.lock`) on Unix, and implements all 14 protocol v1 methods:
 
-`capabilities`, `dispatchable`, `create_task`, `rename_task`, `defer`, `claim`, `release`, `heartbeat`, `close`, `move_task`, `comment`, `get_metadata`, and `put_metadata`.
+`capabilities`, `dispatchable`, `create_task`, `rename_task`, `defer`, `claim`, `release`, `heartbeat`, `close`, `move_task`, `comment`, `get_metadata`, `put_metadata`, and `revision`.
 
-The optional `revision` method is not implemented, so `Capabilities.Revision` is `false` and `Revision()` returns `ErrUnsupported`. On non-Unix platforms `lockStateFile` is a no-op and `capabilities` reports `atomic_claim: false`; replace it with platform file locking (for example, `LockFileEx`) or delegate concurrency control to your backend.
+The `revision` method returns a deterministic SHA-256 token of the JSON store file contents (empty bytes when the file does not yet exist), so `Capabilities.Revision` is `true`. On non-Unix platforms `lockStateFile` is a no-op and `capabilities` reports `atomic_claim: false`; replace it with platform file locking (for example, `LockFileEx`) or delegate concurrency control to your backend.
 
 ## Build
 
