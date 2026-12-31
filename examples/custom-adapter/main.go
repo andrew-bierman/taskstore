@@ -7,6 +7,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -53,6 +55,7 @@ type capabilities struct {
 	MutableLabels  bool `json:"mutable_labels"`
 	Dependencies   bool `json:"dependencies"`
 	ListComments   bool `json:"list_comments"`
+	Revision       bool `json:"revision"`
 }
 
 type blocker struct {
@@ -132,6 +135,7 @@ func handle(path string, req request) (any, *rpcError) {
 			MutableLabels:  true,
 			Dependencies:   false,
 			ListComments:   false,
+			Revision:       true,
 		}, nil
 	}
 
@@ -140,6 +144,14 @@ func handle(path string, req request) (any, *rpcError) {
 		return nil, &rpcError{Code: "storage_error", Message: fmt.Sprintf("lock state: %v", err)}
 	}
 	defer unlock()
+
+	if req.Method == "revision" {
+		rev, err := computeRevision(path)
+		if err != nil {
+			return nil, &rpcError{Code: "storage_error", Message: fmt.Sprintf("compute revision: %v", err)}
+		}
+		return rev, nil
+	}
 
 	state, err := loadState(path)
 	if err != nil {
@@ -466,6 +478,15 @@ func touch(t *issue, now string) {
 	t.UpdatedAt = now
 	rev, _ := strconv.Atoi(t.Revision)
 	t.Revision = strconv.Itoa(rev + 1)
+}
+
+func computeRevision(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
 func decodeParams(raw json.RawMessage, dst any) *rpcError {
