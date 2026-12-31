@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -54,8 +55,10 @@ func NewFiles(cfg Config) (*Files, error) {
 	if dir == "" {
 		dir = filepath.Join(resolved.Path, ".tasks")
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("%w: create files dir %s: %v", ErrInvalidConfig, dir, err)
+	if !resolved.ReadOnly {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("%w: create files dir %s: %v", ErrInvalidConfig, dir, err)
+		}
 	}
 	return &Files{dir: dir, actor: resolved.Actor, readOnly: resolved.ReadOnly}, nil
 }
@@ -70,14 +73,53 @@ func (f *Files) checkReadOnly(op string) error {
 func (f *Files) path(id string) string { return filepath.Join(f.dir, id+".json") }
 
 func validFilesID(id string) bool {
-	return id != "" && id != "." && id != ".." && !strings.ContainsAny(id, "/\\\x00")
+	if id == "" || id == "." || id == ".." || strings.HasSuffix(id, ".") || strings.HasSuffix(id, " ") {
+		return false
+	}
+	for _, r := range id {
+		if r < ' ' || r == 0x7f {
+			return false
+		}
+	}
+	if strings.ContainsAny(id, "/\\:<>|?*\x00") {
+		return false
+	}
+	base := id
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return false
+	}
+	return true
+}
+
+// readFileNoFollow reads a regular file without following a symlink.
+func readFileNoFollow(path string) ([]byte, error) {
+	if info, err := os.Lstat(path); err != nil {
+		return nil, err
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s", os.ErrNotExist, path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|noFollowFlag, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil {
+		return nil, err
+	} else if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s", os.ErrNotExist, path)
+	}
+	return io.ReadAll(f)
 }
 
 func (f *Files) readTask(id string) (Task, error) {
 	if !validFilesID(id) {
 		return Task{}, fmt.Errorf("%w: %q", ErrNotFound, id)
 	}
-	data, err := os.ReadFile(f.path(id))
+	data, err := readFileNoFollow(f.path(id))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return Task{}, fmt.Errorf("%w: %s", ErrNotFound, id)
@@ -149,7 +191,7 @@ func (f *Files) mutate(ctx context.Context, id string, fn func(*Task) error) (Ta
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	unlock, err := lockFilesDir(f.dir)
+	unlock, err := lockFilesDir(ctx, f.dir)
 	if err != nil {
 		return Task{}, &AdapterError{Category: "files", Cause: err}
 	}
@@ -159,6 +201,9 @@ func (f *Files) mutate(ctx context.Context, id string, fn func(*Task) error) (Ta
 		return Task{}, err
 	}
 	if err := fn(&task); err != nil {
+		if errors.Is(err, errNoChange) {
+			return task, nil
+		}
 		return Task{}, err
 	}
 	bumpRevision(&task)
@@ -187,6 +232,8 @@ func (f *Files) Capabilities(ctx context.Context) (Capabilities, error) {
 	}, nil
 }
 
+var errNoChange = errors.New("no change")
+
 func (f *Files) listAll(ctx context.Context) ([]Task, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -200,7 +247,13 @@ func (f *Files) listAll(ctx context.Context) ([]Task, error) {
 	}
 	var tasks []Task
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
+			if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > time.Hour {
+				_ = os.Remove(filepath.Join(f.dir, e.Name()))
+			}
+			continue
+		}
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
 		id := strings.TrimSuffix(e.Name(), ".json")
@@ -209,7 +262,9 @@ func (f *Files) listAll(ctx context.Context) ([]Task, error) {
 		}
 		task, err := f.readTask(id)
 		if err != nil {
-			return nil, err
+			// Skip corrupt, partial, or foreign .json files so one bad
+			// entry does not break every List/Ready call.
+			continue
 		}
 		tasks = append(tasks, task)
 	}
@@ -256,7 +311,11 @@ func (f *Files) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := filterTasks(tasks, query)
+	// Filter blocked tasks before applying Limit, otherwise a blocked
+	// task can consume the limit and hide unblocked ready tasks.
+	unlimited := query
+	unlimited.Limit = 0
+	out := filterTasks(tasks, unlimited)
 	byID := make(map[string]Task, len(tasks))
 	for _, t := range tasks {
 		byID[t.ID] = t
@@ -273,6 +332,9 @@ func (f *Files) Ready(ctx context.Context, query ListQuery) ([]Task, error) {
 		if !blocked {
 			ready = append(ready, t)
 		}
+	}
+	if query.Limit > 0 && len(ready) > query.Limit {
+		ready = ready[:query.Limit]
 	}
 	if query.IncludeComments {
 		return ready, nil
@@ -310,20 +372,33 @@ func (f *Files) Create(ctx context.Context, input CreateInput) (Task, error) {
 		return Task{}, fmt.Errorf("%w: title is required", ErrInvalidConfig)
 	}
 	now := time.Now().UTC()
+	if err := ctx.Err(); err != nil {
+		return Task{}, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	unlock, err := lockFilesDir(f.dir)
+	unlock, err := lockFilesDir(ctx, f.dir)
 	if err != nil {
 		return Task{}, &AdapterError{Category: "files", Cause: err}
 	}
 	defer unlock()
 	var id string
-	for {
-		id = newFilesID(now)
-		if _, err := os.Stat(f.path(id)); errors.Is(err, os.ErrNotExist) {
-			break
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return Task{}, err
+		}
+		id = newFilesID(time.Now().UTC(), attempt)
+		_, err := os.Stat(f.path(id))
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			goto haveID
+		case err == nil:
+			continue
+		default:
+			return Task{}, &AdapterError{Category: "files", Cause: err}
 		}
 	}
+haveID:
 	priority := 0
 	if input.Priority != nil {
 		priority = *input.Priority
@@ -353,12 +428,12 @@ func (f *Files) Create(ctx context.Context, input CreateInput) (Task, error) {
 	return task, nil
 }
 
-func newFilesID(now time.Time) string {
+func newFilesID(now time.Time, attempt int) string {
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err == nil {
 		return fmt.Sprintf("task-%d-%s", now.UnixNano(), hex.EncodeToString(b[:]))
 	}
-	return fmt.Sprintf("task-%d-%d", now.UnixNano(), os.Getpid())
+	return fmt.Sprintf("task-%d-%d-%d", now.UnixNano(), os.Getpid(), attempt)
 }
 
 func (f *Files) Update(ctx context.Context, id string, input UpdateInput) (Task, error) {
@@ -385,6 +460,18 @@ func (f *Files) Update(ctx context.Context, id string, input UpdateInput) (Task,
 			task.Description = *input.Description
 		}
 		if input.Status != nil {
+			switch *input.Status {
+			case StatusClosed:
+				if task.Status != StatusClosed && task.ClosedAt == nil {
+					now := time.Now().UTC()
+					task.ClosedAt = &now
+				}
+			default:
+				if task.Status == StatusClosed {
+					task.ClosedAt = nil
+					task.CloseReason = ""
+				}
+			}
 			task.Status = *input.Status
 		}
 		if input.Priority != nil {
@@ -474,9 +561,15 @@ func (f *Files) AddDependency(ctx context.Context, id, dependsOnID string) error
 	if err := f.checkReadOnly("AddDependency"); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if id == dependsOnID {
+		return fmt.Errorf("%w: task %s cannot depend on itself", ErrInvalidConfig, id)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	unlock, err := lockFilesDir(f.dir)
+	unlock, err := lockFilesDir(ctx, f.dir)
 	if err != nil {
 		return &AdapterError{Category: "files", Cause: err}
 	}
@@ -494,7 +587,10 @@ func (f *Files) AddDependency(ctx context.Context, id, dependsOnID string) error
 	}
 	task.BlockedBy = append(task.BlockedBy, DependencyRef{ID: dependsOnID, Title: blocker.Title, Type: "blocks"})
 	bumpRevision(&task)
-	return f.writeTask(task)
+	if err := f.writeTask(task); err != nil {
+		return &AdapterError{Category: "files", Cause: err}
+	}
+	return nil
 }
 
 func (f *Files) RemoveDependency(ctx context.Context, id, dependsOnID string) error {
@@ -528,9 +624,10 @@ func (f *Files) AddLabel(ctx context.Context, id, label string) error {
 		return err
 	}
 	_, err := f.mutate(ctx, id, func(task *Task) error {
-		if !slices.Contains(task.Labels, label) {
-			task.Labels = append(task.Labels, label)
+		if slices.Contains(task.Labels, label) {
+			return errNoChange
 		}
+		task.Labels = append(task.Labels, label)
 		return nil
 	})
 	return err
@@ -544,6 +641,9 @@ func (f *Files) RemoveLabel(ctx context.Context, id, label string) error {
 		return err
 	}
 	_, err := f.mutate(ctx, id, func(task *Task) error {
+		if !slices.Contains(task.Labels, label) {
+			return errNoChange
+		}
 		task.Labels = slices.DeleteFunc(task.Labels, func(s string) bool { return s == label })
 		return nil
 	})
@@ -613,14 +713,14 @@ func (f *Files) Revision(ctx context.Context) (string, error) {
 	h := sha256.New()
 	var names []string
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
 		names = append(names, e.Name())
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		data, err := os.ReadFile(filepath.Join(f.dir, name))
+		data, err := readFileNoFollow(filepath.Join(f.dir, name))
 		if err != nil {
 			return "", &AdapterError{Category: "files", Cause: err}
 		}

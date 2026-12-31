@@ -568,7 +568,7 @@ Hosted caveats (the adapter does not retry on its own):
 
 ## Files Adapter (`files`)
 
-`AdapterFiles` (`adapter: files`) is the dependency-free default for a
+`AdapterFiles` (`adapter: files`) is a dependency-free option for a
 single-machine store: one JSON file per task (`<id>.json`) in a directory,
 with the `Task` model itself as the on-disk record and no extra fields.
 It needs no binary, daemon, or database. Mutations are read-modify-write
