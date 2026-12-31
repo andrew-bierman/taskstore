@@ -472,7 +472,9 @@ across processes. The highest `Epoch` wins: a `SetClaim` carrying a lower epoch
 than the stored claim must not replace it, and `DeleteClaim` must only remove a
 claim whose epoch still matches. Claim store errors are returned to the caller
 of `Claim`, `Heartbeat`, `Release`, and `Close`. A nil `ClaimStore` keeps the
-default in-memory behaviour.
+default in-memory behaviour. `NewFileBoardClaimStore(path)` returns a durable
+file-backed store with cross-process locking, atomic `0o600` writes, highest-epoch
+CAS, and automatic expired-lease pruning.
 
 ### Closing a Task
 
@@ -562,7 +564,9 @@ Resolution and environment:
 
 Hosted caveats (the adapter does not retry on its own):
 
-- Vercel rate-limits per caller and answers `429` with `Retry-After`.
+- Vercel rate-limits per caller and answers `429` with `Retry-After`; a
+  `*BoardAPIError` carries the parsed delay in `RetryAfter` (delta-seconds or
+  HTTP-date), leaving all retries to the caller.
 - Some reads answer `501 not_supported`.
 - A hosted board may omit channel message/thread counts.
 
