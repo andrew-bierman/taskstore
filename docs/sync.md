@@ -103,6 +103,20 @@ Run it on a timer; a dry run is a cheap health check:
 
 Or a cron line: `*/5 * * * * taskstore sync --config /path/to/sync.yaml --apply >> /path/to/sync.log 2>&1`.
 
+## GitHub Projects as the owner
+
+`gh_projects.query` reads one slice of a project over REST instead of the whole
+board over GraphQL. It needs `read_only: true`, so keep `two_way: false`. An
+item that leaves the filter (archived or removed) is reported as an orphan and
+its mirror is left alone.
+
+```yaml
+a:
+  adapter: gh-projects
+  read_only: true
+  gh_projects: {owner: me, project_number: 5, query: "repo:me/app is:issue"}
+```
+
 ## Board mirrors
 
 When the non-owner side is a board:

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `gh-projects`: `query` reads one filtered slice of a project over REST (no GraphQL); it requires `read_only` (#89).
 - `taskstore sync`: a held board mirror now takes close (canceling it), and status writes it can never take are reported once instead of on every run.
 
 ### Added

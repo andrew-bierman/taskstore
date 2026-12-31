@@ -72,6 +72,10 @@ type GHProjectsConfig struct {
 	// StatusMap optionally overrides or extends the mapping from Project v2
 	// Status option names (case-insensitive) to normalized [Status] values.
 	StatusMap map[string]Status `yaml:"status_map,omitempty" json:"status_map,omitempty"`
+	// Query, when set, is a project filter (for example
+	// "repo:andrew-bierman/hare is:issue") and switches every read to the REST
+	// API, which costs no GraphQL quota. It requires [Config.ReadOnly].
+	Query string `yaml:"query,omitempty" json:"query,omitempty"`
 	// Runner optionally overrides gh CLI execution for testing.
 	Runner ghProjectsRunner `yaml:"-" json:"-"`
 }
@@ -85,6 +89,7 @@ type GHProjects struct {
 	statusField   string
 	priorityField string
 	statusMap     map[string]Status
+	query         string
 	runner        ghProjectsRunner
 	actor         string
 	readOnly      bool
@@ -126,6 +131,16 @@ func NewGHProjects(cfg Config) (*GHProjects, error) {
 		}
 		if !valid {
 			return nil, fmt.Errorf("%w: invalid gh-projects repo %q (expected owner/repo)", ErrInvalidConfig, repo)
+		}
+	}
+
+	query := strings.TrimSpace(hc.Query)
+	if query != "" {
+		if !resolved.ReadOnly {
+			return nil, fmt.Errorf("%w: gh-projects query requires read_only", ErrInvalidConfig)
+		}
+		if !ghRepoPart.MatchString(owner) || owner == "." || owner == ".." {
+			return nil, fmt.Errorf("%w: invalid gh-projects owner %q", ErrInvalidConfig, owner)
 		}
 	}
 
@@ -173,6 +188,7 @@ func NewGHProjects(cfg Config) (*GHProjects, error) {
 		statusField:   statusField,
 		priorityField: priorityField,
 		statusMap:     statusMap,
+		query:         query,
 		runner:        runner,
 		actor:         strings.TrimSpace(resolved.Actor),
 		readOnly:      resolved.ReadOnly,
@@ -259,6 +275,12 @@ type ghProjectsItemContent struct {
 
 // Capabilities probes the GitHub Project v2 board and caches its field metadata.
 func (h *GHProjects) Capabilities(ctx context.Context) (Capabilities, error) {
+	if h.query != "" {
+		if _, _, err := h.restFields(ctx); err != nil {
+			return Capabilities{}, err
+		}
+		return Capabilities{}, nil
+	}
 	if _, err := h.ensureProjectMeta(ctx); err != nil {
 		return Capabilities{}, err
 	}
@@ -878,6 +900,9 @@ func (h *GHProjects) fetchProjectMeta(ctx context.Context, ownerKind string) (*g
 }
 
 func (h *GHProjects) listItems(ctx context.Context) ([]ghProjectsItem, error) {
+	if h.query != "" {
+		return h.restListItems(ctx)
+	}
 	meta, err := h.ensureProjectMeta(ctx)
 	if err != nil {
 		return nil, err
@@ -1006,6 +1031,20 @@ func (h *GHProjects) listItems(ctx context.Context) ([]ghProjectsItem, error) {
 func (h *GHProjects) getItem(ctx context.Context, id string) (ghProjectsItem, error) {
 	if strings.TrimSpace(id) == "" {
 		return ghProjectsItem{}, fmt.Errorf("%w: task id is required", ErrInvalidConfig)
+	}
+	if h.query != "" {
+		// REST cannot look an item up by node ID, and an item outside the
+		// filter is not part of this store.
+		items, err := h.restListItems(ctx)
+		if err != nil {
+			return ghProjectsItem{}, err
+		}
+		for _, item := range items {
+			if item.ID == id {
+				return item, nil
+			}
+		}
+		return ghProjectsItem{}, fmt.Errorf("%w: project item %s not found", ErrNotFound, id)
 	}
 	const query = `query($id: ID!) {
 		node(id: $id) {
