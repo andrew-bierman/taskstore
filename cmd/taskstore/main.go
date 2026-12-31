@@ -68,12 +68,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	cfg.State = statePath
 
-	state, err := loadSyncState(statePath, fingerprint)
-	if err != nil {
-		fmt.Fprintf(stderr, "sync: %v\n", err)
-		return 2
-	}
-
 	unlock, err := acquireLock(statePath + ".lock")
 	if err != nil {
 		fmt.Fprintf(stderr, "sync: lock %s: %v\n", statePath+".lock", err)
@@ -89,6 +83,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	for {
+		// Reload every cycle: the previous one saved new links, and running
+		// from a stale state would mirror the same tasks again.
+		state, err := loadSyncState(statePath, fingerprint)
+		if err != nil {
+			fmt.Fprintf(stderr, "sync: %v\n", err)
+			return 2
+		}
 		code, runErr := runOnce(runCtx, cfg, state, fingerprint, apply, jsonOut, stdout, stderr)
 		if runErr != nil {
 			fmt.Fprintf(stderr, "sync: %v\n", runErr)

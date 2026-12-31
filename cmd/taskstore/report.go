@@ -47,13 +47,14 @@ func runOnce(ctx context.Context, cfg *syncConfig, state taskstore.SyncState, fi
 	if checkpointErr != nil {
 		syncErr = checkpointErr
 	}
-	// Hold check only after an apply.
+	// A dry run only reports; an apply also repairs missing holds.
 	var warnings []string
 	var holdErr error
-	if apply && syncErr == nil {
-		warnings, holdErr = holdCheck(ctx, a, b, cfg, res.State, hold, res.Actions)
+	if syncErr == nil {
+		warnings, holdErr = holdCheck(ctx, a, b, cfg, res.State, hold, res.Actions, apply)
 	}
-	if apply && checkpointErr == nil && holdErr == nil {
+	// Save even when the hold check failed: the sync itself already wrote.
+	if apply && checkpointErr == nil {
 		if err := writeSyncState(cfg.State, fingerprint, res.State); err != nil {
 			return 1, fmt.Errorf("write state: %w", err)
 		}
@@ -78,7 +79,7 @@ func runOnce(ctx context.Context, cfg *syncConfig, state taskstore.SyncState, fi
 			hasConflict = true
 		}
 	}
-	if hasConflict {
+	if hasConflict || doubleDispatch(warnings) {
 		return 3, nil
 	}
 	if err := res.Err(); err != nil {
@@ -87,7 +88,7 @@ func runOnce(ctx context.Context, cfg *syncConfig, state taskstore.SyncState, fi
 	return 0, nil
 }
 
-func holdCheck(ctx context.Context, a, b taskstore.TaskStore, cfg *syncConfig, state taskstore.SyncState, hold string, actions []taskstore.SyncAction) ([]string, error) {
+func holdCheck(ctx context.Context, a, b taskstore.TaskStore, cfg *syncConfig, state taskstore.SyncState, hold string, actions []taskstore.SyncAction, apply bool) ([]string, error) {
 	owner := taskstore.SyncSideA
 	if cfg.Owner == "b" {
 		owner = taskstore.SyncSideB
@@ -133,6 +134,10 @@ func holdCheck(ctx context.Context, a, b taskstore.TaskStore, cfg *syncConfig, s
 		}
 		switch {
 		case strings.TrimSpace(t.Assignee) == "":
+			if !apply {
+				warnings = append(warnings, fmt.Sprintf("NOT HELD: %s has no assignee; --apply sets %q", t.ID, hold))
+				continue
+			}
 			assignee := hold
 			if _, err := mirrorStore.Update(ctx, t.ID, taskstore.UpdateInput{Assignee: &assignee}); err != nil {
 				return warnings, fmt.Errorf("hold check set %s on %s: %w", t.ID, hold, err)
@@ -152,6 +157,15 @@ func holdCheck(ctx context.Context, a, b taskstore.TaskStore, cfg *syncConfig, s
 		}
 	}
 	return warnings, nil
+}
+
+func doubleDispatch(warnings []string) bool {
+	for _, w := range warnings {
+		if strings.HasPrefix(w, "DOUBLE DISPATCH") {
+			return true
+		}
+	}
+	return false
 }
 
 func assigneeMatchesHold(assignee, hold string) bool {

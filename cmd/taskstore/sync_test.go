@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	taskstore "github.com/andrew-bierman/taskstore"
 )
@@ -255,5 +256,27 @@ func TestSyncCommandJSON(t *testing.T) {
 	}
 	if rep.Mode != "DRY RUN" || !rep.DryRun || len(rep.NotSynced) != 5 {
 		t.Fatalf("report = %+v", rep)
+	}
+}
+
+// Each watch cycle must start from the state the previous one saved; reusing
+// the startup state would mirror every task again on the second cycle.
+func TestSyncCommandWatchDoesNotDuplicate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for two 10s watch cycles")
+	}
+	dir := t.TempDir()
+	aDir, bDir := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	seedFiles(t, aDir, "Fix auth")
+	cfg := writeSyncConfig(t, filesConfig(aDir, bDir))
+	ctx, cancel := context.WithTimeout(context.Background(), 13*time.Second)
+	defer cancel()
+	var out, errBuf bytes.Buffer
+	run(ctx, []string{"sync", "--config", cfg, "--apply", "--watch", "--interval", "10s"}, &out, &errBuf)
+	if n := strings.Count(out.String(), "mode: APPLY"); n < 2 {
+		t.Fatalf("watch ran %d cycles: %s %s", n, out.String(), errBuf.String())
+	}
+	if tasks := listFiles(t, bDir); len(tasks) != 1 {
+		t.Fatalf("watch duplicated mirrors: %+v", tasks)
 	}
 }

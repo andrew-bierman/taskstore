@@ -1,13 +1,11 @@
 package main
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,8 +77,8 @@ func validateSyncConfig(cfg *syncConfig) error {
 			return fmt.Errorf("sync.fields contains unknown field %q", f)
 		}
 	}
-	if cfg.MaxCreates != nil && *cfg.MaxCreates < 0 {
-		return fmt.Errorf("sync.max_creates must not be negative")
+	if cfg.MaxCreates != nil && *cfg.MaxCreates < 1 {
+		return fmt.Errorf("sync.max_creates must be at least 1")
 	}
 	if cfg.A.Adapter == "" || cfg.B.Adapter == "" {
 		return fmt.Errorf("sync.a and sync.b must each name an adapter")
@@ -160,7 +158,10 @@ func fingerprintSide(cfg taskstore.Config) fpSide {
 }
 
 func syncFingerprint(cfg *syncConfig) string {
-	raw, _ := json.Marshal([2]fpSide{fingerprintSide(cfg.A), fingerprintSide(cfg.B)})
+	raw, _ := json.Marshal(struct {
+		Owner  string
+		Stores [2]fpSide
+	}{cfg.Owner, [2]fpSide{fingerprintSide(cfg.A), fingerprintSide(cfg.B)}})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
@@ -216,6 +217,10 @@ func writeSyncState(path, fingerprint string, state taskstore.SyncState) error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -263,7 +268,7 @@ func syncOptions(cfg *syncConfig, state taskstore.SyncState, apply bool, checkpo
 	if cfg.TwoWay {
 		opts.Direction = taskstore.SyncBoth
 		switch cfg.Conflict {
-		case "skip":
+		case "", "skip":
 			opts.Conflict = taskstore.SyncSkipConflicts
 		case "owner":
 			if owner == taskstore.SyncSideA {
@@ -281,13 +286,6 @@ func syncOptions(cfg *syncConfig, state taskstore.SyncState, apply bool, checkpo
 			opts.Conflict = taskstore.SyncPreferNewer
 		case "error":
 			opts.Conflict = taskstore.SyncFailOnConflict
-		default:
-			// Default conflict policy: owner wins.
-			if owner == taskstore.SyncSideA {
-				opts.Conflict = taskstore.SyncPreferA
-			} else {
-				opts.Conflict = taskstore.SyncPreferB
-			}
 		}
 	} else {
 		if cfg.Owner == "a" {
@@ -301,6 +299,3 @@ func syncOptions(cfg *syncConfig, state taskstore.SyncState, apply bool, checkpo
 	}
 	return opts, nil
 }
-
-var _ = io.Discard
-var _ = context.Background

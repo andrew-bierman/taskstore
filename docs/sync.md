@@ -26,7 +26,7 @@ sync:
   two_way: false      # false: owner -> mirror only (with drift reporting).
                       # true: field edits on mirrors also flow back;
                       # creation is still owner -> mirror only
-  conflict: skip       # two_way only: skip|owner|mirror|newer|error
+  conflict: skip       # two_way only: skip (default)|owner|mirror|newer|error
   fields: [title, description, status]
   max_creates: 20
   adopt_by_title: false
