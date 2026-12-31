@@ -62,7 +62,7 @@ func (m *memSyncStore) Get(_ context.Context, id string) (Task, error) {
 func (m *memSyncStore) Create(_ context.Context, input CreateInput) (Task, error) {
 	m.seq++
 	m.writes++
-	t := &Task{ID: fmt.Sprintf("%s-%d", m.prefix, m.seq), Title: input.Title, Description: input.Description, Status: StatusOpen}
+	t := &Task{ID: fmt.Sprintf("%s-%d", m.prefix, m.seq), Title: input.Title, Description: input.Description, Status: StatusOpen, Assignee: input.Assignee}
 	if input.Priority != nil {
 		t.Priority = *input.Priority
 	}

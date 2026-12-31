@@ -10,6 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`taskstore sync` command** (`cmd/taskstore`): YAML config with an owner
+  side and a hold assignee for mirrors, dry run by default, `--apply`,
+  `--watch`, `--json`, a fingerprinted atomic state file, and a hold check
+  that reports `DOUBLE DISPATCH` instead of overriding a mirror's assignee.
+  See `docs/sync.md`.
+- **`Sync` action detail and policies:** `SyncAction.Changes` (from -> to
+  for updates, A/B values for conflicts and drift), `SyncAction.Title` for
+  creates, `SyncActionDrift` with `SyncOptions.ReportDrift`,
+  `SyncFailOnConflict` / `ErrSyncConflict`, `SyncOptions.PrepareCreate`,
+  and `SyncOptions.Checkpoint` (called after each successful create/adopt).
+
 - **`files` adapter** (`AdapterFiles`, `Config.Files`): one JSON file per
   task in a directory (`<path>/.tasks` by default, or `files.dir`), with the
   `Task` model as the on-disk record. No dependencies, no daemon, no

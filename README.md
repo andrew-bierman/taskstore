@@ -664,6 +664,16 @@ if err := res.Err(); err != nil {
   side leaves its counterpart alone and is not created again.
 - `SyncOptions.Direction` (`SyncAToB`, `SyncBToA`) makes the sync one-way, and
   `DryRun` reports the planned `SyncResult.Actions` without writing.
+- `SyncOptions.PrepareCreate` transforms every mirror create (including
+  retries), `SyncOptions.Checkpoint` persists state after each successful
+  create/adopt, `SyncOptions.ReportDrift` reports non-source edits in
+  one-way mode, and `SyncFailOnConflict` plans dry first and writes nothing
+  when a conflict exists. Actions carry `Changes` (from -> to for updates,
+  A/B values for conflicts and drift) and `Title` for creates.
+
+The `taskstore sync` command (`cmd/taskstore`) wraps `Sync` with a YAML
+config, a held-assignee safety model, a fingerprinted state file, and
+`--apply` / `--watch` / `--json` modes. See [`docs/sync.md`](docs/sync.md).
 
 Sync is not transactional: it lists both stores, then issues ordinary
 `Create`, `Update`, and `Close` calls. Run one sync per pair of stores at a
