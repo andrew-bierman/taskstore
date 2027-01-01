@@ -63,6 +63,20 @@ must name its `url` or `name` explicitly. Tokens are never printed.
   (adapter plus url/project/path, no secrets). A state file whose
   fingerprint differs, or that is corrupt, is refused instead of merged.
 
+## Releasing a task to a worker
+
+```yaml
+sync:
+  hold: {b: hq-mirror}
+  release: {label: factory, claimant: "lambe@"}
+```
+
+An owner task carrying `label` gets that label on its mirror and the hold is
+lifted, so a worker that claims by label can take it. A claim by an assignee
+starting with `claimant` is not reported as a double dispatch. Removing the
+label from the owner removes it from the mirror and holds the mirror again.
+Both keys are required together.
+
 ## What is not synced
 
 Not synced: claims, assignees, comments, labels, dependencies. Only the
