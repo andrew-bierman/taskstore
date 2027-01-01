@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	taskstore "github.com/andrew-bierman/taskstore"
@@ -133,10 +134,29 @@ func holdCheck(ctx context.Context, a, b taskstore.TaskStore, cfg *syncConfig, s
 	if err != nil {
 		return nil, fmt.Errorf("hold check list: %w", err)
 	}
+	released, err := releasedMirrors(ctx, a, b, cfg, state)
+	if err != nil {
+		return nil, err
+	}
 	var warnings []string
 	for _, t := range tasks {
 		if !linked[t.ID] || t.Status == taskstore.StatusClosed {
 			continue
+		}
+		if label := cfg.Release.Label; label != "" {
+			tagged := slices.Contains(t.Labels, label)
+			if released[t.ID] {
+				if err := release(ctx, mirrorStore, t, label, hold, tagged, apply); err != nil {
+					return warnings, err
+				}
+			} else if tagged && apply {
+				if err := mirrorStore.RemoveLabel(ctx, t.ID, label); err != nil {
+					return warnings, fmt.Errorf("unrelease %s: %w", t.ID, err)
+				}
+			}
+			if strings.HasPrefix(t.Assignee, cfg.Release.Claimant) || (released[t.ID] && (t.Assignee == "" || assigneeMatchesHold(t.Assignee, hold))) {
+				continue
+			}
 		}
 		switch {
 		case strings.TrimSpace(t.Assignee) == "":
@@ -163,6 +183,55 @@ func holdCheck(ctx context.Context, a, b taskstore.TaskStore, cfg *syncConfig, s
 		}
 	}
 	return warnings, nil
+}
+
+// releasedMirrors returns the mirror ids whose owner task carries the release
+// label.
+func releasedMirrors(ctx context.Context, a, b taskstore.TaskStore, cfg *syncConfig, state taskstore.SyncState) (map[string]bool, error) {
+	out := map[string]bool{}
+	if cfg.Release.Label == "" {
+		return out, nil
+	}
+	ownerStore := a
+	if cfg.Owner == "b" {
+		ownerStore = b
+	}
+	tasks, err := ownerStore.List(ctx, taskstore.ListQuery{})
+	if err != nil {
+		return nil, fmt.Errorf("release check list: %w", err)
+	}
+	labelled := map[string]bool{}
+	for _, t := range tasks {
+		labelled[t.ID] = slices.Contains(t.Labels, cfg.Release.Label)
+	}
+	for _, link := range state.Links {
+		if cfg.Owner == "b" && labelled[link.B] {
+			out[link.A] = true
+		} else if cfg.Owner == "a" && labelled[link.A] {
+			out[link.B] = true
+		}
+	}
+	return out, nil
+}
+
+// release tags a mirror for the worker and lifts its hold. The label goes on
+// first, so the task is never unheld and unmarked.
+func release(ctx context.Context, store taskstore.TaskStore, t taskstore.Task, label, hold string, tagged, apply bool) error {
+	if !apply {
+		return nil
+	}
+	if !tagged {
+		if err := store.AddLabel(ctx, t.ID, label); err != nil {
+			return fmt.Errorf("release %s: %w", t.ID, err)
+		}
+	}
+	if t.Status == taskstore.StatusOpen && assigneeMatchesHold(t.Assignee, hold) {
+		none := ""
+		if _, err := store.Update(ctx, t.ID, taskstore.UpdateInput{Assignee: &none}); err != nil {
+			return fmt.Errorf("release %s: %w", t.ID, err)
+		}
+	}
+	return nil
 }
 
 func doubleDispatch(warnings []string) bool {

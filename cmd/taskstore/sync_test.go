@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -278,5 +279,58 @@ func TestSyncCommandWatchDoesNotDuplicate(t *testing.T) {
 	}
 	if tasks := listFiles(t, bDir); len(tasks) != 1 {
 		t.Fatalf("watch duplicated mirrors: %+v", tasks)
+	}
+}
+
+func TestSyncCommandReleaseLabel(t *testing.T) {
+	dir := t.TempDir()
+	aDir, bDir := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	seedFiles(t, aDir, "Hand me over")
+	cfg := writeSyncConfig(t, filesConfig(aDir, bDir)+"  release: {label: factory, claimant: \"lambe@\"}\n")
+	apply := func() {
+		t.Helper()
+		if code, out, errOut := runSync(t, cfg, "--apply"); code != 0 {
+			t.Fatalf("code=%d out=%s err=%s", code, out, errOut)
+		}
+	}
+	apply()
+	if got := listFiles(t, bDir)[0]; got.Assignee != "hold-1" {
+		t.Fatalf("unlabelled mirror is not held: %+v", got)
+	}
+	open := func(d string) taskstore.TaskStore {
+		t.Helper()
+		store, err := taskstore.Open(taskstore.Config{Adapter: taskstore.AdapterFiles, Files: &taskstore.FilesConfig{Dir: d}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	source := listFiles(t, aDir)[0].ID
+	if err := open(aDir).AddLabel(context.Background(), source, "factory"); err != nil {
+		t.Fatal(err)
+	}
+	apply()
+	got := listFiles(t, bDir)[0]
+	if got.Assignee != "" || !slices.Contains(got.Labels, "factory") {
+		t.Fatalf("labelled mirror was not released: %+v", got)
+	}
+	worker := "lambe@host"
+	if _, err := open(bDir).Update(context.Background(), got.ID, taskstore.UpdateInput{Assignee: &worker}); err != nil {
+		t.Fatal(err)
+	}
+	apply()
+	if got := listFiles(t, bDir)[0]; got.Assignee != worker {
+		t.Fatalf("worker claim changed: %+v", got)
+	}
+	none := ""
+	if _, err := open(bDir).Update(context.Background(), got.ID, taskstore.UpdateInput{Assignee: &none}); err != nil {
+		t.Fatal(err)
+	}
+	if err := open(aDir).RemoveLabel(context.Background(), source, "factory"); err != nil {
+		t.Fatal(err)
+	}
+	apply()
+	if got := listFiles(t, bDir)[0]; got.Assignee != "hold-1" || slices.Contains(got.Labels, "factory") {
+		t.Fatalf("unlabelled mirror was not held again: %+v", got)
 	}
 }

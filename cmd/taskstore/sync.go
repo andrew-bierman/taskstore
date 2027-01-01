@@ -19,9 +19,18 @@ type syncHold struct {
 	B string `yaml:"b"`
 }
 
+// syncRelease hands labelled tasks to a worker: an owner task carrying Label
+// gets that label on its mirror and no hold, and a claim by an assignee that
+// starts with Claimant is not a double dispatch.
+type syncRelease struct {
+	Label    string `yaml:"label"`
+	Claimant string `yaml:"claimant"`
+}
+
 type syncConfig struct {
 	Owner        string           `yaml:"owner"`
 	Hold         syncHold         `yaml:"hold"`
+	Release      syncRelease      `yaml:"release"`
 	TwoWay       bool             `yaml:"two_way"`
 	Conflict     string           `yaml:"conflict"`
 	Fields       []string         `yaml:"fields"`
@@ -64,6 +73,9 @@ func validateSyncConfig(cfg *syncConfig) error {
 	}
 	if strings.TrimSpace(hold) == "" {
 		return fmt.Errorf("sync.hold.%s is required: the non-owner side's hold assignee", mirror)
+	}
+	if (cfg.Release.Label == "") != (cfg.Release.Claimant == "") {
+		return fmt.Errorf("sync.release needs both label and claimant")
 	}
 	switch cfg.Conflict {
 	case "", "skip", "owner", "mirror", "newer", "error":
