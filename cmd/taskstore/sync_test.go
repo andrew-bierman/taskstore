@@ -447,10 +447,71 @@ func TestSyncCommandClosesMirrorAfterWorkerStops(t *testing.T) {
 	}
 }
 
+// The board moving to "In progress" must not wake a deferred task, undo a
+// parked one, or be tried again on every run. Closing and reopening still pass.
+func TestSyncCommandLeavesWorkerStatus(t *testing.T) {
+	for _, status := range []taskstore.Status{taskstore.StatusDeferred, taskstore.StatusNeedsHuman} {
+		t.Run(string(status), func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			aDir, bDir := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+			seedFiles(t, aDir, "Work")
+			cfg := writeSyncConfig(t, filesConfig(aDir, bDir)+"  release: {label: factory, claimant: \"lambe@\"}\n")
+			open := func(d string) taskstore.TaskStore {
+				t.Helper()
+				store, err := taskstore.Open(taskstore.Config{Adapter: taskstore.AdapterFiles, Files: &taskstore.FilesConfig{Dir: d}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return store
+			}
+			sync := func(want taskstore.Status) string {
+				t.Helper()
+				code, out, errOut := runSync(t, cfg, "--apply")
+				if code != 0 {
+					t.Fatalf("code=%d out=%s err=%s", code, out, errOut)
+				}
+				if got := listFiles(t, bDir)[0]; got.Status != want || got.Assignee != "lambe@host" {
+					t.Fatalf("mirror %s for %q, want %s\n%s", got.Status, got.Assignee, want, out)
+				}
+				return out
+			}
+			source := listFiles(t, aDir)[0].ID
+			if err := open(aDir).AddLabel(ctx, source, "factory"); err != nil {
+				t.Fatal(err)
+			}
+			if code, out, errOut := runSync(t, cfg, "--apply"); code != 0 {
+				t.Fatalf("code=%d out=%s err=%s", code, out, errOut)
+			}
+			worker, running, opened := "lambe@host", taskstore.StatusInProgress, taskstore.StatusOpen
+			if _, err := open(bDir).Update(ctx, listFiles(t, bDir)[0].ID, taskstore.UpdateInput{Assignee: &worker, Status: &status}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := open(aDir).Update(ctx, source, taskstore.UpdateInput{Status: &running}); err != nil {
+				t.Fatal(err)
+			}
+			if out := sync(status); !strings.Contains(out, "its worker sets its status") {
+				t.Fatalf("not reported: %s", out)
+			}
+			if out := sync(status); strings.Contains(out, "its worker sets its status") {
+				t.Fatalf("tried again: %s", out)
+			}
+			if err := open(aDir).Close(ctx, source, taskstore.CloseInput{}); err != nil {
+				t.Fatal(err)
+			}
+			sync(taskstore.StatusClosed)
+			if _, err := open(aDir).Update(ctx, source, taskstore.UpdateInput{Status: &opened}); err != nil {
+				t.Fatal(err)
+			}
+			sync(taskstore.StatusOpen)
+		})
+	}
+}
+
 func TestOnlyRunning(t *testing.T) {
 	running := fmt.Errorf("mirror x: %w", errMirrorRunning)
 	other := errors.New("disk full")
-	if !onlyRunning(errors.Join(fmt.Errorf("sync update: %w", errors.Join(running)), running)) {
+	if !onlyRunning(errors.Join(fmt.Errorf("sync update: %w", errors.Join(running)), running, fmt.Errorf("mirror y: %w", errWorkerStatus))) {
 		t.Error("running mirrors count as a failure")
 	}
 	if onlyRunning(errors.Join(running, fmt.Errorf("sync update: %w", errors.Join(running, other)))) {
