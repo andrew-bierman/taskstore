@@ -110,7 +110,8 @@ func holdCheck(ctx context.Context, a, b taskstore.TaskStore, cfg *syncConfig, s
 	}
 	statusWritten := map[string]bool{}
 	for _, act := range actions {
-		if act.Kind == taskstore.SyncActionUpdate && act.Target == mirror {
+		// A refused write changed nothing, so whoever holds the task keeps it.
+		if act.Kind == taskstore.SyncActionUpdate && act.Target == mirror && act.Err == nil {
 			for _, f := range act.Fields {
 				if f == taskstore.SyncStatus {
 					if mirror == taskstore.SyncSideB {

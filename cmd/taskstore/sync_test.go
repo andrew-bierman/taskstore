@@ -457,3 +457,26 @@ func TestOnlyRunning(t *testing.T) {
 		t.Error("another failure is hidden")
 	}
 }
+
+// A refused close is not a status write: the hold check must not hand the task
+// to the hold, or the next run would force it closed.
+func TestHoldCheckLeavesRefusedCloseAlone(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	files, err := taskstore.Open(taskstore.Config{Adapter: taskstore.AdapterFiles, Files: &taskstore.FilesConfig{Dir: dir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := files.Create(ctx, taskstore.CreateInput{Title: "x", Assignee: "sam"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := []taskstore.SyncAction{{Kind: taskstore.SyncActionUpdate, Target: taskstore.SyncSideB, A: "1", B: task.ID, Fields: []taskstore.SyncField{taskstore.SyncStatus}, Err: errors.New("not owner")}}
+	state := taskstore.SyncState{Links: []taskstore.SyncLink{{A: "1", B: task.ID}}}
+	if _, err := holdCheck(ctx, files, files, &syncConfig{Owner: "a"}, state, "hq-mirror", refused, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := files.Get(ctx, task.ID); err != nil || got.Assignee != "sam" {
+		t.Fatalf("assignee=%q err=%v, want sam", got.Assignee, err)
+	}
+}
