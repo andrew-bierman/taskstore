@@ -33,11 +33,11 @@ func runOnce(ctx context.Context, cfg *syncConfig, state taskstore.SyncState, fi
 	if mirror == taskstore.SyncSideB {
 		hold = cfg.Hold.B
 	}
-	if mirror == taskstore.SyncSideB && cfg.B.Adapter == taskstore.AdapterBoard {
-		b = heldBoard{b, hold}
+	if mirror == taskstore.SyncSideB {
+		b = asMirror(b, cfg.B.Adapter, hold, cfg.Release.Claimant)
 	}
-	if mirror == taskstore.SyncSideA && cfg.A.Adapter == taskstore.AdapterBoard {
-		a = heldBoard{a, hold}
+	if mirror == taskstore.SyncSideA {
+		a = asMirror(a, cfg.A.Adapter, hold, cfg.Release.Claimant)
 	}
 	var checkpointErr error
 	opts, err := syncOptions(cfg, state, apply, func(s taskstore.SyncState) error {
@@ -89,7 +89,7 @@ func runOnce(ctx context.Context, cfg *syncConfig, state taskstore.SyncState, fi
 	if hasConflict || doubleDispatch(warnings) {
 		return 3, nil
 	}
-	if err := res.Err(); err != nil {
+	if err := res.Err(); err != nil && !onlyRunning(err) {
 		return 1, err
 	}
 	return 0, nil
@@ -110,7 +110,8 @@ func holdCheck(ctx context.Context, a, b taskstore.TaskStore, cfg *syncConfig, s
 	}
 	statusWritten := map[string]bool{}
 	for _, act := range actions {
-		if act.Kind == taskstore.SyncActionUpdate && act.Target == mirror {
+		// A refused write changed nothing, so whoever holds the task keeps it.
+		if act.Kind == taskstore.SyncActionUpdate && act.Target == mirror && act.Err == nil {
 			for _, f := range act.Fields {
 				if f == taskstore.SyncStatus {
 					if mirror == taskstore.SyncSideB {

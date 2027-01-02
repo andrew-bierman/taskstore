@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -332,5 +334,149 @@ func TestSyncCommandReleaseLabel(t *testing.T) {
 	apply()
 	if got := listFiles(t, bDir)[0]; got.Assignee != "hold-1" || slices.Contains(got.Labels, "factory") {
 		t.Fatalf("unlabelled mirror was not held again: %+v", got)
+	}
+}
+
+// strictStore refuses, as beads does, to close a task held by someone else.
+type strictStore struct{ taskstore.TaskStore }
+
+func (s strictStore) Close(ctx context.Context, id string, in taskstore.CloseInput) error {
+	t, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if t.Assignee != "" && !in.Force {
+		return errors.New("not owner: cannot close " + id)
+	}
+	return s.TaskStore.Close(ctx, id, in)
+}
+
+func TestHeldMirrorClose(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, assignee string
+		status         taskstore.Status
+		closed         bool
+		running        bool
+	}{
+		{"held", "hq-mirror", taskstore.StatusOpen, true, false},
+		{"held, shown as in progress", "hq-mirror", taskstore.StatusInProgress, true, false},
+		{"parked by its worker", "lambe@host/repo", taskstore.StatusNeedsHuman, true, false},
+		{"worker running", "lambe@host/repo", taskstore.StatusInProgress, false, true},
+		{"held by someone else", "sam", taskstore.StatusOpen, false, false},
+		{"nobody", "", taskstore.StatusOpen, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			files, err := taskstore.Open(taskstore.Config{Adapter: taskstore.AdapterFiles, Files: &taskstore.FilesConfig{Dir: dir}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			task, err := files.Create(ctx, taskstore.CreateInput{Title: "x"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := files.Update(ctx, task.ID, taskstore.UpdateInput{Assignee: &tc.assignee, Status: &tc.status}); err != nil {
+				t.Fatal(err)
+			}
+			err = asMirror(strictStore{files}, taskstore.AdapterBDDolt, "hq-mirror", "lambe@").Close(ctx, task.ID, taskstore.CloseInput{})
+			got, getErr := files.Get(ctx, task.ID)
+			if getErr != nil {
+				t.Fatal(getErr)
+			}
+			if (got.Status == taskstore.StatusClosed) != tc.closed || (err == nil) != tc.closed || errors.Is(err, errMirrorRunning) != tc.running {
+				t.Fatalf("status=%s err=%v", got.Status, err)
+			}
+		})
+	}
+}
+
+// A task whose worker runs stays open without failing the run, and closes on a
+// later run once the worker has parked it.
+func TestSyncCommandClosesMirrorAfterWorkerStops(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	aDir, bDir := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	seedFiles(t, aDir, "Work")
+	cfg := writeSyncConfig(t, filesConfig(aDir, bDir)+"  release: {label: factory, claimant: \"lambe@\"}\n")
+	open := func(d string) taskstore.TaskStore {
+		t.Helper()
+		store, err := taskstore.Open(taskstore.Config{Adapter: taskstore.AdapterFiles, Files: &taskstore.FilesConfig{Dir: d}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	apply := func() string {
+		t.Helper()
+		code, out, errOut := runSync(t, cfg, "--apply")
+		if code != 0 {
+			t.Fatalf("code=%d out=%s err=%s", code, out, errOut)
+		}
+		return out
+	}
+	source := listFiles(t, aDir)[0].ID
+	if err := open(aDir).AddLabel(ctx, source, "factory"); err != nil {
+		t.Fatal(err)
+	}
+	apply()
+	mirror := listFiles(t, bDir)[0].ID
+	set := func(status taskstore.Status) {
+		t.Helper()
+		worker := "lambe@host"
+		if _, err := open(bDir).Update(ctx, mirror, taskstore.UpdateInput{Assignee: &worker, Status: &status}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(taskstore.StatusInProgress)
+	if err := open(aDir).Close(ctx, source, taskstore.CloseInput{}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // tried again on every run
+		if out := apply(); !strings.Contains(out, "left open while its worker runs") {
+			t.Fatalf("skip not reported: %s", out)
+		}
+	}
+	if got := listFiles(t, bDir)[0]; got.Status != taskstore.StatusInProgress || got.Assignee != "lambe@host" {
+		t.Fatalf("running task changed: %+v", got)
+	}
+	set(taskstore.StatusNeedsHuman)
+	apply()
+	if got := listFiles(t, bDir)[0]; got.Status != taskstore.StatusClosed {
+		t.Fatalf("parked mirror not closed: %+v", got)
+	}
+}
+
+func TestOnlyRunning(t *testing.T) {
+	running := fmt.Errorf("mirror x: %w", errMirrorRunning)
+	other := errors.New("disk full")
+	if !onlyRunning(errors.Join(fmt.Errorf("sync update: %w", errors.Join(running)), running)) {
+		t.Error("running mirrors count as a failure")
+	}
+	if onlyRunning(errors.Join(running, fmt.Errorf("sync update: %w", errors.Join(running, other)))) {
+		t.Error("another failure is hidden")
+	}
+}
+
+// A refused close is not a status write: the hold check must not hand the task
+// to the hold, or the next run would force it closed.
+func TestHoldCheckLeavesRefusedCloseAlone(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	files, err := taskstore.Open(taskstore.Config{Adapter: taskstore.AdapterFiles, Files: &taskstore.FilesConfig{Dir: dir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := files.Create(ctx, taskstore.CreateInput{Title: "x", Assignee: "sam"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := []taskstore.SyncAction{{Kind: taskstore.SyncActionUpdate, Target: taskstore.SyncSideB, A: "1", B: task.ID, Fields: []taskstore.SyncField{taskstore.SyncStatus}, Err: errors.New("not owner")}}
+	state := taskstore.SyncState{Links: []taskstore.SyncLink{{A: "1", B: task.ID}}}
+	if _, err := holdCheck(ctx, files, files, &syncConfig{Owner: "a"}, state, "hq-mirror", refused, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := files.Get(ctx, task.ID); err != nil || got.Assignee != "sam" {
+		t.Fatalf("assignee=%q err=%v, want sam", got.Assignee, err)
 	}
 }

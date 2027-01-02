@@ -77,6 +77,11 @@ starting with `claimant` is not reported as a double dispatch. Removing the
 label from the owner removes it from the mirror and holds the mirror again.
 Both keys are required together.
 
+When the owner task closes, its mirror closes too if the hold owns it or the
+worker has stopped (any status but `in_progress`). While the worker runs, the
+mirror stays open, the run says so without failing, and the next run tries
+again. A mirror held by anyone else is never forced.
+
 ## What is not synced
 
 Not synced: claims, assignees, comments, labels, dependencies. Only the
