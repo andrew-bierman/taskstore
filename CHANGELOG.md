@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `taskstore sync`: a status change at the source no longer overwrites the status of a task its worker holds, such as a deferred one.
 - `taskstore sync`: a mirror held for the worker or by the hold now closes with its source, unless its worker is running (#93).
 - `taskstore sync`: `release: {label, claimant}` hands labelled tasks to a worker instead of holding them, and accepts the worker's claim.
 - `gh-projects`: `query` reads one filtered slice of a project over REST (no GraphQL); it requires `read_only` (#89).

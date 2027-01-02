@@ -77,6 +77,10 @@ starting with `claimant` is not reported as a double dispatch. Removing the
 label from the owner removes it from the mirror and holds the mirror again.
 Both keys are required together.
 
+Once the worker holds the mirror, its status is the worker's: a status change
+on the owner side is reported once and not written, so it cannot wake a
+deferred task or undo a parked one. Closing and reopening still pass.
+
 When the owner task closes, its mirror closes too if the hold owns it or the
 worker has stopped (any status but `in_progress`). While the worker runs, the
 mirror stays open, the run says so without failing, and the next run tries
